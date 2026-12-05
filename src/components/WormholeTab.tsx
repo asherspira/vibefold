@@ -71,6 +71,12 @@ import {
   disposeOverlayGroup,
   syncWormholeOverlayGroup,
 } from '../utils/wormholeOverlay3d';
+import {
+  AdaptiveRenderScaleMonitor,
+  computeEffectivePixelRatio,
+  DEFAULT_RENDER_QUALITY,
+  MIN_RENDER_QUALITY,
+} from '../utils/wormholePerfMonitor';
 
 const DEFAULT_POSITION: [number, number, number] = [0, 0, 3];
 const DEFAULT_RADIUS = 1;
@@ -79,7 +85,8 @@ const DEFAULT_SHAPE_SCALE: [number, number, number] = [1, 1, 1];
 const DEFAULT_GRAVITY = 0.5;
 const DEFAULT_STEPS = 80;
 const DEFAULT_MAX_CROSSINGS = 8;
-const DEFAULT_QUALITY = 0.85;
+const DEFAULT_QUALITY = DEFAULT_RENDER_QUALITY;
+const MIN_QUALITY = MIN_RENDER_QUALITY;
 
 const ACCENT = {
   track: 'accent-fuchsia-400',
@@ -399,6 +406,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const isPlayingAnimRef = useRef(false);
   const animProgressRef = useRef(0);
   const isRenderingMovieRef = useRef(false);
+  const perfMonitorRef = useRef<AdaptiveRenderScaleMonitor>(new AdaptiveRenderScaleMonitor());
   const dirtyRef = useRef(true);
   const overlayDirtyRef = useRef(true);
 
@@ -455,15 +463,22 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     const onContextLost = (event: Event) => {
       event.preventDefault();
+      perfMonitorRef.current.markIdleOrPaused();
       setShaderError('WebGL context lost. Waiting for GPU recovery…');
     };
     const onContextRestored = () => {
       setShaderError(null);
+      perfMonitorRef.current.markIdleOrPaused();
       dirtyRef.current = true;
       overlayDirtyRef.current = true;
     };
+    const onVisibilityChange = () => {
+      perfMonitorRef.current.markIdleOrPaused();
+    };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    perfMonitorRef.current.reset();
 
     const isSoftwareGl = detectSoftwareGl(renderer);
     const maxGpuTexSize = renderer.capabilities.maxTextureSize || 2048;
@@ -665,9 +680,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const applySize = () => {
       const width = container.clientWidth || 1;
       const height = container.clientHeight || 1;
-      const scale = clamp(qualityRef.current, 0.35, 1);
-      const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5) * scale;
-      renderer.setPixelRatio(Math.max(pixelRatio, 0.35));
+      const pixelRatio = computeEffectivePixelRatio(
+        qualityRef.current,
+        window.devicePixelRatio || 1
+      );
+      renderer.setPixelRatio(pixelRatio);
       renderer.setSize(width, height, false);
       renderer.domElement.style.width = '100%';
       renderer.domElement.style.height = '100%';
@@ -1077,8 +1094,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (disposed) return;
       frameId = requestAnimationFrame(renderFrame);
 
-      if (isRenderingMovieRef.current) return;
-      if (document.hidden) return;
+      if (isRenderingMovieRef.current) {
+        perfMonitorRef.current.markIdleOrPaused();
+        return;
+      }
+      if (document.hidden) {
+        perfMonitorRef.current.markIdleOrPaused();
+        return;
+      }
 
       const deltaSeconds = clamp((time - lastTime) / 1000, 0.001, 0.1);
       lastTime = time;
@@ -1113,13 +1136,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const kbMoved = handleKeyboardInput(deltaSeconds);
         const moved = controls.update();
         transitIfInside();
-        if (!moved && !kbMoved && !dirtyRef.current) return;
+        const needsStartupProbe = perfMonitorRef.current.needsStartupProbeFrame();
+        if (!moved && !kbMoved && !dirtyRef.current && !needsStartupProbe) {
+          perfMonitorRef.current.markIdleOrPaused();
+          return;
+        }
       }
 
       dirtyRef.current = false;
 
       syncShaderUniforms();
       renderViewportPasses(true);
+
+      if (perfMonitorRef.current.recordRenderedFrame(time, qualityRef.current)) {
+        qualityRef.current = MIN_QUALITY;
+        applySize();
+        setQuality(MIN_QUALITY);
+      }
 
       if (time - lastHudTime > 120) {
         lastHudTime = time;
@@ -1325,6 +1358,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       renderer.domElement.removeEventListener('touchmove', onCanvasTouchMove);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
@@ -1423,6 +1457,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setWorkspaceSelection({ kind: 'universe', id: 'A' });
     setMaxSteps(DEFAULT_STEPS);
     setMaxCrossings(DEFAULT_MAX_CROSSINGS);
+    perfMonitorRef.current.reset();
+    qualityRef.current = DEFAULT_QUALITY;
     setQuality(DEFAULT_QUALITY);
     roomRef.current = 0;
     setRoom(0);
@@ -2438,15 +2474,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         <div className="flex flex-col gap-1 border-t border-fuchsia-500/20 pt-2.5">
           <SliderRow
             label="Render scale"
-            min={0.35}
+            min={MIN_QUALITY}
             max={1}
             step={0.05}
             value={quality}
             display={`${Math.round(quality * 100)}%`}
-            onChange={setQuality}
+            onChange={(nextQuality) => {
+              perfMonitorRef.current.setManualOverride(nextQuality > MIN_QUALITY + 1e-3);
+              setQuality(nextQuality);
+            }}
           />
           <p className="text-[10px] leading-snug text-slate-500">
-            Resolution cap for the ray integrator. Pixel ratio is also limited to 1.5. Rays bend with the throat distance and escape outbound past the cluster boundary.
+            Resolution cap for the ray integrator (automatically drops to 35% if frame rate falls below ~3 fps). Pixel ratio is limited to 1.5 and tapers down at low scale.
           </p>
         </div>
 
