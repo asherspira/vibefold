@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   glueDirectionThroughThroat,
+  parseWormholeShape,
+  TETRA_LOBE_AXES,
   throatCrossing,
   throatTransitionQuaternion,
   wormholeNormal,
   wormholeSdf,
+  wormholeShapeIdToName,
   WORMHOLE_SHAPES,
 } from './wormholeSdf.ts';
 
@@ -24,7 +27,7 @@ test('the sphere distance is |p| - r, and the bend denominator matches the old f
   assert.ok(Math.abs(normal[0]) < 1e-3);
 });
 
-test('every throat is centrally symmetric, so the antipode stays on the surface', () => {
+test('centrosymmetric throats satisfy f(-p) = f(p), and tetrahedral lobes have exact Td symmetry', () => {
   let seed = 0x12345678;
   const rand = () => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -33,6 +36,7 @@ test('every throat is centrally symmetric, so the antipode stays on the surface'
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   for (const shape of WORMHOLE_SHAPES) {
+    if (shape.id === 6) continue;
     for (let i = 0; i < 40; i++) {
       const x = (rand() * 2 - 1) * 3;
       const y = (rand() * 2 - 1) * 3;
@@ -41,6 +45,17 @@ test('every throat is centrally symmetric, so the antipode stays on the surface'
       const b = wormholeSdf(shape.id, -x, -y, -z, radius);
       assert.ok(Math.abs(a - b) < 1e-6, `${shape.label} f(${x},${y},${z})`);
     }
+  }
+  // Exact tetrahedral symmetry: all 4 lobes have identical SDF at matching axial radii,
+  // plus exact mirror symmetry across both YZ (x -> -x) and XY (z -> -z) planes,
+  // and 90-degree improper rotoreflection S4: (x, y, z) -> (z, -y, x) maps v0,v1 <-> v2,v3.
+  for (let i = 0; i < 40; i++) {
+    const x = (rand() * 2 - 1) * 3;
+    const y = (rand() * 2 - 1) * 3;
+    const z = (rand() * 2 - 1) * 3;
+    const f = wormholeSdf(6, x, y, z, radius);
+    assert.ok(Math.abs(f - wormholeSdf(6, -x, y, z, radius)) < 1e-6, 'Tetrahedral R_x symmetry');
+    assert.ok(Math.abs(f - wormholeSdf(6, z, -y, x, radius)) < 1e-6, 'Tetrahedral S4 rotoreflection symmetry');
   }
 });
 
@@ -63,6 +78,18 @@ test('known samples sit inside, outside, or on each surface', () => {
   assert.ok(wormholeSdf(5, 0, 0, 0, radius) < 0);
   assert.ok(Math.abs(wormholeSdf(5, 0, 1.5, 0, radius)) < 1e-6);
   assert.ok(Math.abs(wormholeSdf(5, 1, 0, 0, radius)) < 1e-6);
+
+  // Tetrahedral 4-lobe equipotential: origin & lobe midpoints are clearly outside (4 separate lobes),
+  // and each of the 4 tetrahedral lobe interiors is strictly inside.
+  assert.ok(wormholeSdf(6, 0, 0, 0, radius) > 0.14);
+  assert.ok(wormholeSdf(6, 0, 0.7, 0, radius) > 0.25);
+  for (const [vx, vy, vz] of TETRA_LOBE_AXES) {
+    assert.ok(wormholeSdf(6, 0.98 * vx, 0.98 * vy, 0.98 * vz, radius) < -0.35);
+    assert.ok(wormholeSdf(6, 1.5 * vx, 1.5 * vy, 1.5 * vz, radius) > 0.05);
+  }
+  assert.equal(wormholeShapeIdToName(6), 'tetrahedral');
+  assert.equal(parseWormholeShape('tetrahedral'), 6);
+  assert.equal(parseWormholeShape('6'), 6);
 });
 
 test('the distances are Lipschitz, so a step shorter than f cannot cross the surface', () => {

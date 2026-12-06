@@ -13,8 +13,8 @@
 
 export const WORMHOLE_VERTEX_SHADER = /* glsl */ `
 void main() {
-  // PlaneGeometry(2, 2) is already in clip space. Bypass the camera so the
-  // quad cannot be clipped by the near plane.
+  // Fullscreen triangle vertices are already in clip space. Bypass the camera
+  // so geometry cannot be clipped by the near plane.
   gl_Position = vec4(position.xy, 0.0, 1.0);
 }
 `;
@@ -127,7 +127,7 @@ MouthParams fetchMouth(int mIdx) {
   return m;
 }
 
-// Proportions match wormholeSdf.ts. Each field is even: f(-p) = f(p).
+// Proportions match wormholeSdf.ts. Each field is XY-plane symmetric: f(x, y, -z) = f(x, y, z).
 float sdBox(vec3 p, vec3 b) {
   vec3 q = abs(p) - b;
   return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
@@ -172,6 +172,44 @@ float sdBicone(vec3 p, float h, float r) {
   return (abs(p.y) <= h && rho <= limit) ? -d : d;
 }
 
+float sdTetraLobe(vec3 p, vec3 axis, float y1, float y2, float r1, float r2) {
+  float proj = dot(p, axis);
+  float rho = length(p - axis * proj);
+  float h = y2 - y1;
+  float qy = proj - y1;
+  float b = (r1 - r2) / h;
+  float a = sqrt(max(1.0 - b * b, 0.0));
+  float k = -rho * b + qy * a;
+  if (k < 0.0) return length(vec2(rho, qy)) - r1;
+  if (k > a * h) return length(vec2(rho, qy - h)) - r2;
+  return rho * a + qy * b - r1;
+}
+
+// 3D equipotential surface of four separate teardrop lobes with exact tetrahedral symmetry
+// aligned to preserve f(x, y, -z) = f(x, y, z) portal gluing.
+float sdTetraEquipotential(vec3 p, float radius) {
+  const float S23 = 0.81649658093; // sqrt(2/3)
+  const float S13 = 0.57735026919; // sqrt(1/3)
+  float y1 = 0.30 * radius;
+  float y2 = 0.98 * radius;
+  float r1 = 0.045 * radius;
+  float r2 = 0.43 * radius;
+  float beta = 14.0 / radius;
+
+  float d0 = sdTetraLobe(p, vec3( S23,  S13,  0.0), y1, y2, r1, r2);
+  float d1 = sdTetraLobe(p, vec3(-S23,  S13,  0.0), y1, y2, r1, r2);
+  float d2 = sdTetraLobe(p, vec3( 0.0, -S13,  S23), y1, y2, r1, r2);
+  float d3 = sdTetraLobe(p, vec3( 0.0, -S13, -S23), y1, y2, r1, r2);
+
+  float m = min(min(d0, d1), min(d2, d3));
+  float sum =
+    exp(-beta * (d0 - m)) +
+    exp(-beta * (d1 - m)) +
+    exp(-beta * (d2 - m)) +
+    exp(-beta * (d3 - m));
+  return m - log(sum) / beta;
+}
+
 float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
   float r = max(radius, 0.001);
   vec3 s = max(shapeScale, vec3(0.05));
@@ -182,6 +220,7 @@ float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
   if (shape == 3) return sMin * sdTorus(q, r, 0.36 * r);
   if (shape == 4) return sMin * sdOctahedron(q, 1.55 * r);
   if (shape == 5) return sMin * sdBicone(q, 1.5 * r, r);
+  if (shape == 6) return sMin * sdTetraEquipotential(q, r);
   return sMin * (length(q) - r);
 }
 
@@ -326,29 +365,30 @@ vec3 diagnosticRegionColor(int uIdx, int crossings, bool hitCap) {
   return hslToRgb(hue, sat, lum);
 }
 
-float gridLine(float coord, float cells) {
+float gridLine(float coord, float cells, float derivCoord) {
   float x = coord * cells;
   float distToLine = min(fract(x), 1.0 - fract(x));
-  // fwidth jumps by a full turn where equirectangular u wraps 1 -> 0.
-  float width = max(min(fwidth(x), 0.5) * 1.35, 0.018);
+  // Cap filter width strictly below 0.5 (0.32 * 1.35 = 0.432) so extreme derivative
+  // jumps across discontinuities can never light up the black centers of grid cells.
+  float fw = clamp(derivCoord * cells, 0.0, 0.32);
+  float width = max(fw * 1.35, 0.018);
   return 1.0 - smoothstep(width * 0.15, width, distToLine);
 }
 
 // Longitude (U) uses verticalColor, latitude (V) uses horizontalColor, with optional
 // per-line color overrides fetched from uGridLineOverrides for spatial landmarks/waypoints.
 vec3 proceduralGrid(
-  vec3 dir,
+  vec2 uv,
+  vec2 uvDeriv,
   int safeUIdx,
-  vec2 rot,
   vec2 cells,
   vec3 verticalColor,
   vec3 horizontalColor
 ) {
-  vec2 uv = directionToEquirect(dir, rot);
   float cols = max(cells.x, 1.0);
   float rows = max(cells.y, 1.0);
-  float vertical = gridLine(uv.x, cols);
-  float horizontal = gridLine(uv.y, rows);
+  float vertical = gridLine(uv.x, cols, uvDeriv.x);
+  float horizontal = gridLine(uv.y, rows, uvDeriv.y);
 
   vec3 lonCol = verticalColor;
   if (vertical > 0.001) {
@@ -403,10 +443,18 @@ vec3 sampleSkyLayer(vec2 uv, int layer, int isHdr, float exposure) {
 vec3 sampleUniverse(vec3 dir, int uIdx) {
   int safeIdx = clamp(uIdx, 0, max(uUniverseCount - 1, 0));
   UniverseParams u = fetchUniverse(safeIdx);
+  vec2 uv = directionToEquirect(dir, u.rot);
+  // Evaluate unwrapped screen-space derivatives unconditionally in uniform control
+  // flow before branching between procedural grid and sky texture modes.
+  float duDx = dFdx(uv.x);
+  duDx -= round(duDx);
+  float duDy = dFdy(uv.x);
+  duDy -= round(duDy);
+  vec2 uvDeriv = vec2(abs(duDx) + abs(duDy), fwidth(uv.y));
   if (u.skyMode == 0 || u.texLayer < 0) {
-    return proceduralGrid(dir, safeIdx, u.rot, u.gridCells, u.colorLon, u.colorLat);
+    return proceduralGrid(uv, uvDeriv, safeIdx, u.gridCells, u.colorLon, u.colorLat);
   }
-  return sampleSkyLayer(directionToEquirect(dir, u.rot), u.texLayer, u.isHdr, u.exposure);
+  return sampleSkyLayer(uv, u.texLayer, u.isHdr, u.exposure);
 }
 
 void main() {

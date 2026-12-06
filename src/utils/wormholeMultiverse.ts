@@ -1056,6 +1056,8 @@ export function getShapeBoundingMultiplier(shape: WormholeShapeId): number {
       return 1.55;
     case 5: // Bicone height 1.5, radius 1.0
       return 1.5;
+    case 6: // Tetrahedral equipotential lobes extend to ~1.41
+      return 1.42;
     case 0:
     default:
       return 1.0;

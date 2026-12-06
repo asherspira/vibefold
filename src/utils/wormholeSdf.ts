@@ -12,6 +12,11 @@ export const WORMHOLE_SHAPES = [
   { id: 3, label: 'Torus', title: 'Ring with the hole facing the default view. The hole is outside the throat.' },
   { id: 4, label: 'Octahedron', title: 'Regular octahedron, eight triangular faces.' },
   { id: 5, label: 'Cone', title: 'Double cone, symmetric across both the XY and XZ planes.' },
+  {
+    id: 6,
+    label: 'Tetrahedral',
+    title: '3D equipotential surface of four separate teardrop lobes with tetrahedral symmetry.',
+  },
 ] as const;
 
 export type WormholeShapeId = (typeof WORMHOLE_SHAPES)[number]['id'];
@@ -25,6 +30,7 @@ const SHAPE_NAME_BY_ID: Record<WormholeShapeId, WormholeShapeName> = {
   3: 'torus',
   4: 'octahedron',
   5: 'cone',
+  6: 'tetrahedral',
 };
 
 const SHAPE_ID_BY_NAME: Record<string, WormholeShapeId> = {
@@ -39,6 +45,12 @@ const SHAPE_ID_BY_NAME: Record<string, WormholeShapeId> = {
   cone: 5,
   'double-cone': 5,
   'double cone': 5,
+  tetrahedral: 6,
+  tetrahedron: 6,
+  tetra: 6,
+  'tetra-lobes': 6,
+  teardrop: 6,
+  equipotential: 6,
 };
 
 export function wormholeShapeIdToName(id: WormholeShapeId): WormholeShapeName {
@@ -47,7 +59,7 @@ export function wormholeShapeIdToName(id: WormholeShapeId): WormholeShapeName {
 
 /**
  * Parses a wormhole shape from either a human-readable name (e.g. "torus", "Cuboid")
- * or a legacy numeric ID (0..5). Returns null if the value is not a recognized shape.
+ * or a legacy numeric ID (0..6). Returns null if the value is not a recognized shape.
  */
 export function parseWormholeShape(value: unknown): WormholeShapeId | null {
   if (typeof value === 'string') {
@@ -55,12 +67,12 @@ export function parseWormholeShape(value: unknown): WormholeShapeId | null {
     if (normalized in SHAPE_ID_BY_NAME) {
       return SHAPE_ID_BY_NAME[normalized];
     }
-    if (/^[0-5]$/.test(normalized)) {
+    if (/^[0-6]$/.test(normalized)) {
       return Number(normalized) as WormholeShapeId;
     }
     return null;
   }
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5) {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 6) {
     return value as WormholeShapeId;
   }
   return null;
@@ -138,6 +150,74 @@ function sdBicone(px: number, py: number, pz: number, height: number, radius: nu
   return inside ? -Math.min(upper, lower) : Math.min(upper, lower);
 }
 
+// Regular tetrahedron unit axes aligned so both the XY plane (z -> -z) and YZ plane (x -> -x)
+// are exact mirror symmetry planes, preserving R_z portal gluing while keeping all 6 pairwise
+// dot products equal to -1/3 (exact 109.4712° tetrahedral symmetry).
+const TETRA_S23 = 0.816496580927726; // sqrt(2/3)
+const TETRA_S13 = 0.5773502691896257; // sqrt(1/3)
+
+export const TETRA_LOBE_AXES: readonly (readonly [number, number, number])[] = [
+  [TETRA_S23, TETRA_S13, 0],
+  [-TETRA_S23, TETRA_S13, 0],
+  [0, -TETRA_S13, TETRA_S23],
+  [0, -TETRA_S13, -TETRA_S23],
+];
+
+// Exact SDF of a single teardrop lobe (round cone from narrow inner tip y1/r1 to bulbous outer head y2/r2)
+// oriented along unit axis (vx, vy, vz).
+function sdTetraLobe(
+  px: number,
+  py: number,
+  pz: number,
+  vx: number,
+  vy: number,
+  vz: number,
+  y1: number,
+  y2: number,
+  r1: number,
+  r2: number
+): number {
+  const proj = px * vx + py * vy + pz * vz;
+  const rx = px - proj * vx;
+  const ry = py - proj * vy;
+  const rz = pz - proj * vz;
+  const rho = Math.hypot(rx, ry, rz);
+
+  const h = y2 - y1;
+  const qy = proj - y1;
+  const b = (r1 - r2) / h;
+  const a = Math.sqrt(Math.max(1 - b * b, 0));
+  const k = -rho * b + qy * a;
+  if (k < 0) return Math.hypot(rho, qy) - r1;
+  if (k > a * h) return Math.hypot(rho, qy - h) - r2;
+  return rho * a + qy * b - r1;
+}
+
+// 3D equipotential surface sum_k exp(-beta * d_k(p)) = 1 of four separate teardrop lobes
+// arranged with exact tetrahedral symmetry around the origin. Log-sum-exp guarantees
+// strict 1-Lipschitz distance (|grad f| <= 1 everywhere) and C^infinity smooth gravity
+// across the Voronoi symmetry planes between lobes.
+function sdTetraEquipotential(px: number, py: number, pz: number, radius: number): number {
+  const y1 = 0.30 * radius;
+  const y2 = 0.98 * radius;
+  const r1 = 0.045 * radius;
+  const r2 = 0.43 * radius;
+  const beta = 14.0 / radius;
+
+  const d0 = sdTetraLobe(px, py, pz, TETRA_S23, TETRA_S13, 0, y1, y2, r1, r2);
+  const d1 = sdTetraLobe(px, py, pz, -TETRA_S23, TETRA_S13, 0, y1, y2, r1, r2);
+  const d2 = sdTetraLobe(px, py, pz, 0, -TETRA_S13, TETRA_S23, y1, y2, r1, r2);
+  const d3 = sdTetraLobe(px, py, pz, 0, -TETRA_S13, -TETRA_S23, y1, y2, r1, r2);
+
+  const m = Math.min(d0, d1, d2, d3);
+  const sum =
+    Math.exp(-beta * (d0 - m)) +
+    Math.exp(-beta * (d1 - m)) +
+    Math.exp(-beta * (d2 - m)) +
+    Math.exp(-beta * (d3 - m));
+  return m - Math.log(sum) / beta;
+}
+
 export type ShapeScale = readonly [number, number, number];
 
 export const DEFAULT_SHAPE_SCALE: [number, number, number] = [1, 1, 1];
@@ -163,6 +243,7 @@ export function wormholeSdf(
   if (shape === 3) return sMin * sdTorus(qx, qy, qz, r, 0.36 * r);
   if (shape === 4) return sMin * sdOctahedron(qx, qy, qz, 1.55 * r);
   if (shape === 5) return sMin * sdBicone(qx, qy, qz, 1.5 * r, r);
+  if (shape === 6) return sMin * sdTetraEquipotential(qx, qy, qz, r);
   return sMin * (Math.hypot(qx, qy, qz) - r);
 }
 

@@ -5,7 +5,7 @@ import type {
   WormholeEdge,
   WormholeMouthPlacement,
 } from './wormholeMultiverse';
-import type { WormholeShapeId } from './wormholeSdf';
+import { TETRA_LOBE_AXES, type WormholeShapeId } from './wormholeSdf';
 
 /**
  * Creates a wireframe LineSegments geometry matching wormholeSdf.ts proportions
@@ -52,6 +52,58 @@ function createUnitShapeWireframeGeometry(shape: WormholeShapeId): THREE.BufferG
       const edges = new THREE.EdgesGeometry(lathe, 18);
       lathe.dispose();
       return edges;
+    }
+    case 6: {
+      // 3D tetrahedral equipotential: four separate teardrop lobes along TETRA_LOBE_AXES
+      const y1 = 0.30;
+      const y2 = 0.98;
+      const r1 = 0.045;
+      const r2 = 0.43;
+      const sinA = (r2 - r1) / (y2 - y1);
+      const alpha = Math.asin(sinA);
+      const profile: THREE.Vector2[] = [];
+      // Inner rounded teardrop tip
+      for (let i = 0; i <= 3; i++) {
+        const theta = -Math.PI * 0.5 + (i / 3) * (Math.PI * 0.5 - alpha);
+        profile.push(
+          new THREE.Vector2(Math.max(r1 * Math.cos(theta), 0.0001), y1 + r1 * Math.sin(theta))
+        );
+      }
+      // Outer bulbous hemisphere
+      for (let i = 0; i <= 6; i++) {
+        const theta = -alpha + (i / 6) * (Math.PI * 0.5 + alpha);
+        profile.push(
+          new THREE.Vector2(Math.max(r2 * Math.cos(theta), 0.0001), y2 + r2 * Math.sin(theta))
+        );
+      }
+
+      const unitLathe = new THREE.LatheGeometry(profile, 14);
+      const unitWire = new THREE.WireframeGeometry(unitLathe);
+      unitLathe.dispose();
+      const basePos = unitWire.getAttribute('position');
+      const vertsPerLobe = basePos.count;
+      const merged = new Float32Array(vertsPerLobe * 3 * TETRA_LOBE_AXES.length);
+      const upVec = new THREE.Vector3(0, 1, 0);
+      const axisVec = new THREE.Vector3();
+      const quat = new THREE.Quaternion();
+      const tmp = new THREE.Vector3();
+
+      for (let l = 0; l < TETRA_LOBE_AXES.length; l++) {
+        const [ax, ay, az] = TETRA_LOBE_AXES[l];
+        axisVec.set(ax, ay, az).normalize();
+        quat.setFromUnitVectors(upVec, axisVec);
+        const offset = l * vertsPerLobe * 3;
+        for (let i = 0; i < vertsPerLobe; i++) {
+          tmp.set(basePos.getX(i), basePos.getY(i), basePos.getZ(i)).applyQuaternion(quat);
+          merged[offset + i * 3] = tmp.x;
+          merged[offset + i * 3 + 1] = tmp.y;
+          merged[offset + i * 3 + 2] = tmp.z;
+        }
+      }
+      unitWire.dispose();
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(merged, 3));
+      return geo;
     }
     case 0:
     default: {

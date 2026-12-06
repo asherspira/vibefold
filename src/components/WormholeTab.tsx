@@ -545,7 +545,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     const quadScene = new THREE.Scene();
     const quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+    // Single oversized clip-space triangle avoids the interior bottom-left -> top-right
+    // diagonal seam of a two-triangle PlaneGeometry(2, 2), preventing 2x2 quad helper
+    // derivative artifacts across the screen.
+    const fullscreenTriGeo = new THREE.BufferGeometry();
+    fullscreenTriGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]),
+        3
+      )
+    );
+    const quad = new THREE.Mesh(fullscreenTriGeo, material);
     quad.frustumCulled = false;
     quadScene.add(quad);
 
