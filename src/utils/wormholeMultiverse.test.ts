@@ -634,6 +634,7 @@ test('createCatastropheLabGraph presets and createCatastropheGenerator produce v
     'triple-point': { x: 'Temperature', y: 'Pressure' },
     'capital-sink': { x: 'Market Access', y: 'Regulation' },
     'butterfly-pocket': { x: 'Polarization', y: 'Tension' },
+    'au-housing-credit': { x: 'Cash Rate', y: 'Credit Flow (Inv / FHB)' },
   };
 
   const allPresets = [
@@ -644,6 +645,7 @@ test('createCatastropheLabGraph presets and createCatastropheGenerator produce v
     'triple-point',
     'capital-sink',
     'butterfly-pocket',
+    'au-housing-credit',
   ] as const;
 
   assert.equal(CATASTROPHE_PRESETS.length, allPresets.length);
@@ -651,6 +653,10 @@ test('createCatastropheLabGraph presets and createCatastropheGenerator produce v
   for (const preset of allPresets) {
     const meta = CATASTROPHE_PRESETS.find((p) => p.id === preset);
     assert.ok(meta, `missing CATASTROPHE_PRESETS metadata for ${preset}`);
+    assert.ok(meta.xAxis.max > meta.xAxis.min, `preset ${preset} xAxis max must exceed min`);
+    assert.ok(meta.yAxis.max > meta.yAxis.min, `preset ${preset} yAxis max must exceed min`);
+    assert.equal(meta.xAxis.label, meta.axisLabels.x);
+    assert.equal(meta.yAxis.label, meta.axisLabels.y);
     if (expectedAxes[preset]) {
       assert.deepEqual(meta.axisLabels, expectedAxes[preset]);
     }
@@ -664,6 +670,25 @@ test('createCatastropheLabGraph presets and createCatastropheGenerator produce v
       assert.deepEqual(wh.mouthA.position, wh.mouthB.position);
     }
   }
+
+  // Verify AU Housing Credit domain calibration & generator placement in the 2.5%–4.5% band
+  const auMeta = CATASTROPHE_PRESETS.find((p) => p.id === 'au-housing-credit')!;
+  assert.equal(auMeta.xAxis.unit, '%');
+  assert.equal(auMeta.xAxis.min, 0.25);
+  assert.equal(auMeta.xAxis.max, 7.5);
+  assert.equal(auMeta.xAxis.decimals, 2);
+  assert.equal(auMeta.yAxis.unit, '$B/mo');
+  assert.equal(auMeta.yAxis.min, 5.0);
+  assert.equal(auMeta.yAxis.max, 40.0);
+  assert.equal(auMeta.yAxis.decimals, 1);
+
+  const auGraph = createCatastropheLabGraph('au-housing-credit');
+  assert.equal(auGraph.wormholes.length, 2);
+  const sinkX = auGraph.wormholes[0].mouthA.position[0];
+  const wallX = auGraph.wormholes[1].mouthA.position[0];
+  const toRate = (simX: number) => 0.25 + ((simX + 4) / 8) * (7.5 - 0.25);
+  assert.ok(toRate(sinkX) >= 2.4 && toRate(sinkX) <= 3.0, `expected sink near ~2.5%, got ${toRate(sinkX)}%`);
+  assert.ok(toRate(wallX) >= 4.0 && toRate(wallX) <= 4.6, `expected wall near ~4.4%, got ${toRate(wallX)}%`);
 
   const baseGraph = createCatastropheLabGraph('cusp-fold');
   const added = createCatastropheGenerator(baseGraph, 2);

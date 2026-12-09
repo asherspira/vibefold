@@ -30,7 +30,6 @@ import {
 import {
   CatastrophePanel,
   type CatastropheLayersState,
-  type ControlAxisLabels,
 } from './CatastrophePanel';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
 import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
@@ -69,9 +68,11 @@ import {
   type SerializedCameraKeyframe,
   type UniverseNode,
   type UniverseSkyMode,
+  type WormholeEdge,
 } from '../utils/wormholeMultiverse';
 import {
   createParticle,
+  evalCatastropheField2D,
   getRegimeParticleColors,
   MAX_CATASTROPHE_PARTICLES,
   spawnWavefrontBurst,
@@ -79,6 +80,37 @@ import {
   type CatastropheInteractionMode,
   type CatastropheParticle,
 } from '../utils/catastropheParticles';
+import {
+  DEFAULT_CALIBRATION_SPAN,
+  formatAxisDelta,
+  formatAxisValue,
+  simDeltaToReal,
+  simToReal,
+  WORLD_ANCHOR_MAX,
+  WORLD_ANCHOR_MIN,
+  type ControlAxisDomains,
+} from '../utils/catastropheDomain';
+import {
+  BRUSH_FALLOFF_PROFILES,
+  clearTargetVectorGrid,
+  computeSolverFrameBudget,
+  countExcludedPaintedCells,
+  countPaintedCells,
+  createAutoSeededGraph,
+  createTargetVectorGrid,
+  evaluateBrushFalloff,
+  extractSparseTargets,
+  getFalloffHalfPowerRadius,
+  groomTargetVectorGrid,
+  interpolateCatastropheGraphs,
+  InverseSdfSolver,
+  SOLVER_PACE_CONFIGS,
+  TARGET_VECTOR_GRID_SIZE,
+  type BrushFalloffProfile,
+  type SolverPace,
+  type SolverSeedMode,
+  type TargetVectorGrid,
+} from '../utils/catastropheSolver';
 import {
   packDataTextureToHalfFloatLayer,
   packImageToHalfFloatLayer,
@@ -373,15 +405,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [orthoScale, setOrthoScale] = useState<number>(4.0);
   const [controlCenter, setControlCenter] = useState<[number, number]>([0, 0]);
   const [controlGridDensity, setControlGridDensity] = useState<number>(1.5);
-  const [axisLabels, setAxisLabels] = useState<ControlAxisLabels>({
-    x: 'Control α',
-    y: 'Control β',
-  });
+  const [axisDomains, setAxisDomains] = useState<ControlAxisDomains>(() => ({
+    x: { ...CATASTROPHE_PRESETS[0].xAxis },
+    y: { ...CATASTROPHE_PRESETS[0].yAxis },
+  }));
   const [catastropheLayers, setCatastropheLayers] = useState<CatastropheLayersState>({
     cartesianGrid: true,
     displacementVectors: true,
     bifurcationFolds: true,
     phaseRegimes: true,
+    calcBoundary: true,
   });
 
   // Catastrophe Lab interactive particle probes & emitter state
@@ -391,10 +424,41 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [particleSpeed, setParticleSpeed] = useState<number>(1.0);
   const [particleDamping, setParticleDamping] = useState<number>(0.75);
   const [particleCount, setParticleCount] = useState<number>(0);
+  const [catastropheReadout, setCatastropheReadout] = useState<{
+    source: 'hover' | 'launch' | 'particle';
+    worldX: number;
+    worldY: number;
+    driftX: number;
+    driftY: number;
+    regimeId?: string;
+  } | null>(null);
   const particleCanvasRef = useRef<HTMLCanvasElement>(null);
   const particlesRef = useRef<CatastropheParticle[]>([]);
   const particleBurstIndexRef = useRef<number>(0);
   const particleOverlayDirtyRef = useRef<boolean>(true);
+
+  // Catastrophe Lab vector grooming brush & live inverse SDF solver state
+  const [brushRadius, setBrushRadius] = useState<number>(1.35);
+  const [brushStrength, setBrushStrength] = useState<number>(0.65);
+  const [brushFalloff, setBrushFalloff] = useState<BrushFalloffProfile>('parabolic');
+  const [paintedCellCount, setPaintedCellCount] = useState<number>(0);
+  const [excludedPaintedCellCount, setExcludedPaintedCellCount] = useState<number>(0);
+  const [solverSeedMode, setSolverSeedMode] = useState<SolverSeedMode>('optimize-existing');
+  const [solverPace, setSolverPace] = useState<SolverPace>('normal');
+  const [isSolving, setIsSolving] = useState<boolean>(false);
+  const [solverFitError, setSolverFitError] = useState<number | null>(null);
+  const [solverEvaluations, setSolverEvaluations] = useState<number>(0);
+  const targetGridRef = useRef<TargetVectorGrid>(createTargetVectorGrid());
+  const solverRef = useRef<InverseSdfSolver | null>(null);
+  const isSolvingRef = useRef<boolean>(false);
+  const solverBestGraphRef = useRef<MultiverseGraph | null>(null);
+  const solverElapsedSecRef = useRef<number>(0);
+  const solverSettlingRef = useRef<boolean>(false);
+  const solverSettleRemainingRef = useRef<number>(0);
+  const brushRadiusRef = useRef<number>(brushRadius);
+  const brushStrengthRef = useRef<number>(brushStrength);
+  const brushFalloffRef = useRef<BrushFalloffProfile>(brushFalloff);
+  const solverPaceRef = useRef<SolverPace>(solverPace);
 
   // Global raymarcher & observer state
   const [maxSteps, setMaxSteps] = useState(DEFAULT_STEPS);
@@ -450,10 +514,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const orthoScaleRef = useRef<number>(orthoScale);
   const controlCenterRef = useRef<[number, number]>(controlCenter);
   const controlGridDensityRef = useRef<number>(controlGridDensity);
+  const axisDomainsRef = useRef<ControlAxisDomains>(axisDomains);
   const catastropheLayersRef = useRef<CatastropheLayersState>(catastropheLayers);
   const catastropheInteractionModeRef = useRef<CatastropheInteractionMode>(
     catastropheInteractionMode
   );
+  const selectedGeneratorIdRef = useRef<string | null>(selectedGeneratorId);
   const particlesRunningRef = useRef<boolean>(particlesRunning);
   const particleSpeedRef = useRef<number>(particleSpeed);
   const particleDampingRef = useRef<number>(particleDamping);
@@ -477,15 +543,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const overlayDirtyRef = useRef(true);
 
   appModeRef.current = appMode;
-  catastropheGraphRef.current = catastropheGraph;
+  if (!isSolvingRef.current && !solverSettlingRef.current) {
+    catastropheGraphRef.current = catastropheGraph;
+  }
   orthoScaleRef.current = orthoScale;
   controlCenterRef.current = controlCenter;
   controlGridDensityRef.current = controlGridDensity;
+  axisDomainsRef.current = axisDomains;
   catastropheLayersRef.current = catastropheLayers;
   catastropheInteractionModeRef.current = catastropheInteractionMode;
+  selectedGeneratorIdRef.current = selectedGeneratorId;
   particlesRunningRef.current = particlesRunning;
   particleSpeedRef.current = particleSpeed;
   particleDampingRef.current = particleDamping;
+  brushRadiusRef.current = brushRadius;
+  brushStrengthRef.current = brushStrength;
+  brushFalloffRef.current = brushFalloff;
+  solverPaceRef.current = solverPace;
+  isSolvingRef.current = isSolving;
   particleOverlayDirtyRef.current = true;
   graphRef.current = graph;
   overlapsRef.current = overlaps;
@@ -723,6 +798,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       curClientY: number;
     } | null = null;
 
+    let brushStrokeState: {
+      pointerId: number;
+      lastWorldX: number;
+      lastWorldY: number;
+    } | null = null;
+    let brushHoverWorld: [number, number] | null = null;
+
+    let generatorDragState: {
+      pointerId: number;
+      generatorId: string;
+      offsetX: number;
+      offsetY: number;
+    } | null = null;
+    let hoveredGeneratorId: string | null = null;
+
     const clientToControlWorld = (clientX: number, clientY: number): [number, number] => {
       const rect = container.getBoundingClientRect();
       const w = Math.max(rect.width, 1);
@@ -737,9 +827,67 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       ];
     };
 
+    const hitTestGenerator = (clientX: number, clientY: number): WormholeEdge | null => {
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(rect.width, 1);
+      const h = Math.max(rect.height, 1);
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      const scale = orthoScaleRef.current;
+      const [cx, cy] = controlCenterRef.current;
+      const pxPerUnit = (h * 0.5) / Math.max(scale, 1e-4);
+
+      const gens = catastropheGraphRef.current.wormholes;
+      let bestGen: WormholeEdge | null = null;
+      let bestScore = Infinity;
+
+      for (let i = 0; i < gens.length; i++) {
+        const gen = gens[i];
+        const gx = w * 0.5 + (gen.mouthA.position[0] - cx) * pxPerUnit;
+        const gy = h * 0.5 - (gen.mouthA.position[1] - cy) * pxPerUnit;
+        const dPx = Math.hypot(lx - gx, ly - gy);
+        const footprintR = gen.radius * Math.max(gen.scale[0], gen.scale[1]) * 0.52 * pxPerUnit;
+        const hitR = Math.max(18, Math.min(40, footprintR));
+        const inLabelBox =
+          Math.abs(lx - gx) <= 44 && ly >= gy + 4 && ly <= gy + 26;
+
+        if (dPx <= hitR || inLabelBox) {
+          const score =
+            (dPx <= hitR ? dPx : dPx * 0.85) -
+            (gen.id === selectedGeneratorIdRef.current ? 4 : 0);
+          if (score < bestScore) {
+            bestScore = score;
+            bestGen = gen;
+          }
+        }
+      }
+      return bestGen;
+    };
+
     const onCatastrophePointerDown = (event: PointerEvent) => {
       if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
       if (event.button !== 0) return;
+
+      if (catastropheInteractionModeRef.current === 'brush') {
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        brushHoverWorld = [wx, wy];
+        brushStrokeState = {
+          pointerId: event.pointerId,
+          lastWorldX: wx,
+          lastWorldY: wy,
+        };
+        if (isSolvingRef.current || solverSettlingRef.current) {
+          isSolvingRef.current = false;
+          solverRef.current = null;
+          solverSettlingRef.current = false;
+          solverSettleRemainingRef.current = 0;
+          solverBestGraphRef.current = null;
+          setIsSolving(false);
+        }
+        renderer.domElement.setPointerCapture(event.pointerId);
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
 
       if (catastropheInteractionModeRef.current === 'fire') {
         const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
@@ -759,6 +907,33 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      // In Pan mode: clicking a fold generator handle selects & drags it directly
+      const hitGen = hitTestGenerator(event.clientX, event.clientY);
+      if (hitGen) {
+        if (isSolvingRef.current || solverSettlingRef.current) {
+          isSolvingRef.current = false;
+          solverRef.current = null;
+          solverSettlingRef.current = false;
+          solverSettleRemainingRef.current = 0;
+          solverBestGraphRef.current = null;
+          setIsSolving(false);
+        }
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        selectedGeneratorIdRef.current = hitGen.id;
+        setSelectedGeneratorId(hitGen.id);
+        hoveredGeneratorId = hitGen.id;
+        generatorDragState = {
+          pointerId: event.pointerId,
+          generatorId: hitGen.id,
+          offsetX: hitGen.mouthA.position[0] - wx,
+          offsetY: hitGen.mouthA.position[1] - wy,
+        };
+        renderer.domElement.style.cursor = 'grabbing';
+        renderer.domElement.setPointerCapture(event.pointerId);
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
       isPanningCatastrophe = true;
       panPointerId = event.pointerId;
       panLastX = event.clientX;
@@ -766,7 +941,98 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       renderer.domElement.setPointerCapture(event.pointerId);
     };
 
+    let pointerHoveringCatastrophe = false;
+    let lastCatastropheHudUpdate = 0;
+
     const onCatastrophePointerMove = (event: PointerEvent) => {
+      if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
+      pointerHoveringCatastrophe = true;
+
+      if (catastropheInteractionModeRef.current === 'brush') {
+        if (hoveredGeneratorId !== null) {
+          hoveredGeneratorId = null;
+          renderer.domElement.style.cursor = '';
+        }
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        brushHoverWorld = [wx, wy];
+        if (brushStrokeState && event.pointerId === brushStrokeState.pointerId) {
+          const touched = groomTargetVectorGrid(
+            targetGridRef.current,
+            brushStrokeState.lastWorldX,
+            brushStrokeState.lastWorldY,
+            wx,
+            wy,
+            brushRadiusRef.current,
+            brushStrengthRef.current,
+            brushFalloffRef.current
+          );
+          if (touched > 0) {
+            brushStrokeState.lastWorldX = wx;
+            brushStrokeState.lastWorldY = wy;
+            setPaintedCellCount(countPaintedCells(targetGridRef.current));
+            setExcludedPaintedCellCount(countExcludedPaintedCells(targetGridRef.current));
+          }
+        }
+        particleOverlayDirtyRef.current = true;
+        const now = performance.now();
+        if (now - lastCatastropheHudUpdate >= 40) {
+          lastCatastropheHudUpdate = now;
+          const field = evalCatastropheField2D(catastropheGraphRef.current, 0, wx, wy);
+          setCatastropheReadout({
+            source: 'hover',
+            worldX: wx,
+            worldY: wy,
+            driftX: field.ax,
+            driftY: field.ay,
+          });
+        }
+        return;
+      }
+
+      if (brushHoverWorld !== null) {
+        brushHoverWorld = null;
+        particleOverlayDirtyRef.current = true;
+      }
+
+      if (generatorDragState && event.pointerId === generatorDragState.pointerId) {
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const nx = clamp(wx + generatorDragState.offsetX, -14, 14);
+        const ny = clamp(wy + generatorDragState.offsetY, -14, 14);
+        const dragId = generatorDragState.generatorId;
+        const cur = catastropheGraphRef.current;
+        const nextGraph: MultiverseGraph = {
+          ...cur,
+          wormholes: cur.wormholes.map((w) => {
+            if (w.id !== dragId) return w;
+            const nextPos: [number, number, number] = [nx, ny, w.mouthA.position[2]];
+            return {
+              ...w,
+              mouthA: { ...w.mouthA, position: nextPos },
+              mouthB: { ...w.mouthB, position: [...nextPos] },
+            };
+          }),
+        };
+        catastropheGraphRef.current = nextGraph;
+        setCatastropheGraph(nextGraph);
+        setCatastrophePreset('custom');
+        dirtyRef.current = true;
+        particleOverlayDirtyRef.current = true;
+
+        const now = performance.now();
+        if (now - lastCatastropheHudUpdate >= 32) {
+          lastCatastropheHudUpdate = now;
+          const field = evalCatastropheField2D(nextGraph, 0, nx, ny);
+          setCatastropheReadout({
+            source: 'hover',
+            worldX: nx,
+            worldY: ny,
+            driftX: field.ax,
+            driftY: field.ay,
+          });
+        }
+        return;
+      }
+
       if (slingshotState && event.pointerId === slingshotState.pointerId) {
         const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
         slingshotState.curWorldX = wx;
@@ -774,27 +1040,107 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         slingshotState.curClientX = event.clientX;
         slingshotState.curClientY = event.clientY;
         particleOverlayDirtyRef.current = true;
+        const now = performance.now();
+        if (now - lastCatastropheHudUpdate >= 32) {
+          lastCatastropheHudUpdate = now;
+          const vx = clamp((wx - slingshotState.startWorldX) * 2.4, -14, 14);
+          const vy = clamp((wy - slingshotState.startWorldY) * 2.4, -14, 14);
+          setCatastropheReadout({
+            source: 'launch',
+            worldX: slingshotState.startWorldX,
+            worldY: slingshotState.startWorldY,
+            driftX: vx,
+            driftY: vy,
+          });
+        }
         return;
       }
 
-      if (!isPanningCatastrophe || event.pointerId !== panPointerId) return;
-      const height = Math.max(container.clientHeight, 1);
-      const scalePerPx = (2 * orthoScaleRef.current) / height;
-      const dx = -(event.clientX - panLastX) * scalePerPx;
-      const dy = (event.clientY - panLastY) * scalePerPx;
-      panLastX = event.clientX;
-      panLastY = event.clientY;
-      const nextCenter: [number, number] = [
-        clamp(controlCenterRef.current[0] + dx, -16, 16),
-        clamp(controlCenterRef.current[1] + dy, -16, 16),
-      ];
-      controlCenterRef.current = nextCenter;
-      setControlCenter(nextCenter);
-      dirtyRef.current = true;
-      particleOverlayDirtyRef.current = true;
+      if (isPanningCatastrophe && event.pointerId === panPointerId) {
+        const height = Math.max(container.clientHeight, 1);
+        const scalePerPx = (2 * orthoScaleRef.current) / height;
+        const dx = -(event.clientX - panLastX) * scalePerPx;
+        const dy = (event.clientY - panLastY) * scalePerPx;
+        panLastX = event.clientX;
+        panLastY = event.clientY;
+        const nextCenter: [number, number] = [
+          clamp(controlCenterRef.current[0] + dx, -16, 16),
+          clamp(controlCenterRef.current[1] + dy, -16, 16),
+        ];
+        controlCenterRef.current = nextCenter;
+        setControlCenter(nextCenter);
+        dirtyRef.current = true;
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
+      if (catastropheInteractionModeRef.current === 'pan') {
+        const hitGen = hitTestGenerator(event.clientX, event.clientY);
+        const nextHoverId = hitGen?.id ?? null;
+        if (nextHoverId !== hoveredGeneratorId) {
+          hoveredGeneratorId = nextHoverId;
+          renderer.domElement.style.cursor = nextHoverId ? 'grab' : '';
+          particleOverlayDirtyRef.current = true;
+        }
+      } else if (hoveredGeneratorId !== null) {
+        hoveredGeneratorId = null;
+        renderer.domElement.style.cursor = '';
+        particleOverlayDirtyRef.current = true;
+      }
+
+      const now = performance.now();
+      if (now - lastCatastropheHudUpdate >= 36) {
+        lastCatastropheHudUpdate = now;
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const field = evalCatastropheField2D(catastropheGraphRef.current, 0, wx, wy);
+        setCatastropheReadout({
+          source: 'hover',
+          worldX: wx,
+          worldY: wy,
+          driftX: field.ax,
+          driftY: field.ay,
+        });
+      }
+    };
+
+    const onCatastrophePointerLeave = () => {
+      pointerHoveringCatastrophe = false;
+      if (brushHoverWorld !== null) {
+        brushHoverWorld = null;
+        particleOverlayDirtyRef.current = true;
+      }
+      if (hoveredGeneratorId !== null && !generatorDragState) {
+        hoveredGeneratorId = null;
+        renderer.domElement.style.cursor = '';
+        particleOverlayDirtyRef.current = true;
+      }
+      if (particlesRef.current.length === 0) {
+        setCatastropheReadout(null);
+      }
     };
 
     const onCatastrophePointerUp = (event: PointerEvent) => {
+      if (generatorDragState && event.pointerId === generatorDragState.pointerId) {
+        generatorDragState = null;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        const stillHover = hitTestGenerator(event.clientX, event.clientY);
+        hoveredGeneratorId = stillHover?.id ?? null;
+        renderer.domElement.style.cursor = stillHover ? 'grab' : '';
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
+      if (brushStrokeState && event.pointerId === brushStrokeState.pointerId) {
+        brushStrokeState = null;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
       if (slingshotState && event.pointerId === slingshotState.pointerId) {
         const dragPx = Math.hypot(
           slingshotState.curClientX - slingshotState.startClientX,
@@ -839,6 +1185,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const onCatastropheWheel = (event: WheelEvent) => {
       if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
       event.preventDefault();
+
+      // In Brush Field mode: Scroll adjusts Radius, Shift+Scroll adjusts Strength, Ctrl/Cmd+Scroll zooms viewport
+      if (catastropheInteractionModeRef.current === 'brush' && !event.ctrlKey && !event.metaKey) {
+        brushHoverWorld = clientToControlWorld(event.clientX, event.clientY);
+        const rawDelta =
+          Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+        if (event.shiftKey) {
+          const nextStrength = clamp(brushStrengthRef.current - rawDelta * 0.0006, 0.1, 1.0);
+          brushStrengthRef.current = nextStrength;
+          setBrushStrength(nextStrength);
+        } else {
+          const nextRadius = clamp(
+            brushRadiusRef.current * Math.exp(-rawDelta * 0.0012),
+            0.5,
+            3.0
+          );
+          brushRadiusRef.current = nextRadius;
+          setBrushRadius(nextRadius);
+        }
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
       const nextScale = clamp(orthoScaleRef.current * Math.exp(event.deltaY * 0.0012), 1.0, 12.0);
       orthoScaleRef.current = nextScale;
       setOrthoScale(nextScale);
@@ -848,6 +1217,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     renderer.domElement.addEventListener('pointerdown', onCatastrophePointerDown);
     renderer.domElement.addEventListener('pointermove', onCatastrophePointerMove);
+    renderer.domElement.addEventListener('pointerleave', onCatastrophePointerLeave);
     renderer.domElement.addEventListener('pointerup', onCatastrophePointerUp);
     renderer.domElement.addEventListener('pointercancel', onCatastrophePointerUp);
     renderer.domElement.addEventListener('wheel', onCatastropheWheel, { passive: false });
@@ -983,7 +1353,306 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const halfH = height * 0.5;
       const toPxX = (wx: number) => halfW + ((wx - cx) / scale) * halfH;
       const toPxY = (wy: number) => halfH - ((wy - cy) / scale) * halfH;
+      const pxPerUnit = halfH / scale;
+      const dom = axisDomainsRef.current;
 
+      // 1. Fixed World-Space Anchored Chart Frame at Sim [-4.0, +4.0] × [-4.0, +4.0]
+      const boxLeft = toPxX(WORLD_ANCHOR_MIN);
+      const boxRight = toPxX(WORLD_ANCHOR_MAX);
+      const boxTop = toPxY(WORLD_ANCHOR_MAX);
+      const boxBottom = toPxY(WORLD_ANCHOR_MIN);
+      const boxW = boxRight - boxLeft;
+      const boxH = boxBottom - boxTop;
+
+      if (
+        catastropheLayersRef.current.calcBoundary &&
+        boxRight > -40 &&
+        boxLeft < width + 40 &&
+        boxBottom > -40 &&
+        boxTop < height + 40
+      ) {
+        ctx.save();
+
+        // Subtle red exclusion wash outside the [-4, +4] calculation bounding box
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.05)';
+        ctx.beginPath();
+        ctx.rect(0, 0, width, height);
+        ctx.rect(boxLeft, boxTop, boxW, boxH);
+        ctx.fill('evenodd');
+
+        // Subtle origin crosshairs anchored to Sim (0, 0)
+        const midX = toPxX(0);
+        const midY = toPxY(0);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 5]);
+        ctx.beginPath();
+        ctx.moveTo(boxLeft, midY);
+        ctx.lineTo(boxRight, midY);
+        ctx.moveTo(midX, boxTop);
+        ctx.lineTo(midX, boxBottom);
+        ctx.stroke();
+
+        // Faint dashed red calculation exclusion perimeter around [-4, +4]
+        ctx.strokeStyle = 'rgba(248, 113, 113, 0.56)';
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([6, 5]);
+        ctx.strokeRect(boxLeft, boxTop, boxW, boxH);
+        ctx.setLineDash([]);
+
+        // Crisp muted-red corner registration brackets
+        const cornerLen = 9;
+        ctx.strokeStyle = 'rgba(248, 113, 113, 0.78)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(boxLeft, boxTop + cornerLen);
+        ctx.lineTo(boxLeft, boxTop);
+        ctx.lineTo(boxLeft + cornerLen, boxTop);
+        ctx.moveTo(boxRight - cornerLen, boxTop);
+        ctx.lineTo(boxRight, boxTop);
+        ctx.lineTo(boxRight, boxTop + cornerLen);
+        ctx.moveTo(boxLeft, boxBottom - cornerLen);
+        ctx.lineTo(boxLeft, boxBottom);
+        ctx.lineTo(boxLeft + cornerLen, boxBottom);
+        ctx.moveTo(boxRight - cornerLen, boxBottom);
+        ctx.lineTo(boxRight, boxBottom);
+        ctx.lineTo(boxRight, boxBottom - cornerLen);
+        ctx.stroke();
+
+        // Major world-space ticks & real-world labels on bottom (X) and left (Y) frame edges
+        const majorTicks = [-4, -2, 0, 2, 4];
+        ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.lineWidth = 1;
+
+        for (let tIdx = 0; tIdx < majorTicks.length; tIdx++) {
+          const tick = majorTicks[tIdx];
+          const isMid = tick === 0;
+          const tickLen = isMid ? 6 : 4.5;
+
+          // X-axis tick along bottom frame edge
+          const tx = toPxX(tick);
+          if (tx >= -40 && tx <= width + 40 && boxBottom >= -24 && boxBottom <= height + 24) {
+            ctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
+            ctx.beginPath();
+            ctx.moveTo(tx, boxBottom);
+            ctx.lineTo(tx, boxBottom + tickLen);
+            ctx.stroke();
+
+            const xLabel = formatAxisValue(
+              simToReal(tick, DEFAULT_CALIBRATION_SPAN, dom.x),
+              dom.x
+            );
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+            const labelW = ctx.measureText(xLabel).width;
+            ctx.fillRect(tx - labelW * 0.5 - 3, boxBottom + tickLen + 1, labelW + 6, 12);
+            ctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
+            ctx.fillText(xLabel, tx, boxBottom + tickLen + 2);
+          }
+
+          // Y-axis tick along left frame edge
+          const ty = toPxY(tick);
+          if (ty >= -24 && ty <= height + 24 && boxLeft >= -60 && boxLeft <= width + 60) {
+            ctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
+            ctx.beginPath();
+            ctx.moveTo(boxLeft - tickLen, ty);
+            ctx.lineTo(boxLeft, ty);
+            ctx.stroke();
+
+            const yLabel = formatAxisValue(
+              simToReal(tick, DEFAULT_CALIBRATION_SPAN, dom.y),
+              dom.y
+            );
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+            const labelW = ctx.measureText(yLabel).width;
+            ctx.fillRect(boxLeft - tickLen - labelW - 7, ty - 6, labelW + 6, 12);
+            ctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
+            ctx.fillText(yLabel, boxLeft - tickLen - 4, ty);
+          }
+        }
+
+        // Subtle anchor & calculation exclusion labels along the top frame edge
+        if (boxTop >= 0 && boxTop <= height + 30) {
+          ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textBaseline = 'bottom';
+          if (boxLeft >= -40 && boxLeft <= width + 40) {
+            ctx.textAlign = 'left';
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+            ctx.fillText(
+              `CALC BOUNDS [${WORLD_ANCHOR_MIN.toFixed(0)}, +${WORLD_ANCHOR_MAX.toFixed(0)}]`,
+              boxLeft + 2,
+              boxTop - 4
+            );
+          }
+          if (boxRight >= 40 && boxRight <= width + 60 && boxW >= 210) {
+            ctx.textAlign = 'right';
+            ctx.fillStyle = 'rgba(252, 165, 165, 0.72)';
+            ctx.fillText('OUTSIDE EXCLUDED FROM SOLVER', boxRight - 2, boxTop - 4);
+          }
+        }
+
+        ctx.restore();
+      }
+
+      // 2. Painted Target Vector Field Overlay (full visible area; dimmer outside calculation bounds)
+      const targetGrid = targetGridRef.current;
+      const cellPx = targetGrid.cellSize * pxPerUnit;
+      const maxArrowPx = Math.max(8, Math.min(34, cellPx * 0.92));
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const cell of targetGrid.cells.values()) {
+        if (cell.weight < 0.02) continue;
+
+        const px = toPxX(cell.x);
+        const py = toPxY(cell.y);
+        if (px < -28 || px > width + 28 || py < -28 || py > height + 28) continue;
+
+        const tvx = cell.vx;
+        const tvy = cell.vy;
+        const mag = Math.hypot(tvx, tvy);
+        if (mag < 1e-4) continue;
+
+        const ux = tvx / mag;
+        const uy = -tvy / mag; // +Y world is -Y canvas
+        const lenPx = Math.min(maxArrowPx, 7 + mag * 4.4);
+        const halfLen = lenPx * 0.5;
+        const x0 = px - ux * halfLen;
+        const y0 = py - uy * halfLen;
+        const x1 = px + ux * halfLen;
+        const y1 = py + uy * halfLen;
+
+        const inBounds = cell.inBounds;
+        const alpha = inBounds
+          ? 0.32 + Math.min(1, cell.weight) * 0.62
+          : 0.16 + Math.min(1, cell.weight) * 0.28;
+        ctx.strokeStyle = inBounds
+          ? `rgba(244, 114, 182, ${alpha.toFixed(3)})`
+          : `rgba(248, 113, 113, ${alpha.toFixed(3)})`;
+        ctx.lineWidth = inBounds ? 1.45 : 1.15;
+        ctx.setLineDash(inBounds ? [3, 2] : [2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Crisp arrowhead
+        const headLen = Math.min(6.5, lenPx * 0.42);
+        const headW = headLen * 0.56;
+        ctx.fillStyle = inBounds
+          ? `rgba(249, 168, 212, ${Math.min(1, alpha + 0.1).toFixed(3)})`
+          : `rgba(252, 165, 165, ${Math.min(0.55, alpha + 0.08).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x1 - ux * headLen - uy * headW, y1 - uy * headLen + ux * headW);
+        ctx.lineTo(x1 - ux * headLen + uy * headW, y1 - uy * headLen - ux * headW);
+        ctx.closePath();
+        ctx.fill();
+
+        // Anchor cell dot
+        ctx.fillStyle = inBounds
+          ? `rgba(244, 114, 182, ${(alpha * 0.75).toFixed(3)})`
+          : `rgba(248, 113, 113, ${(alpha * 0.65).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x0, y0, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // 2.5. Interactive Fold Generator Handles & Name Tags
+      const generators = catastropheGraphRef.current.wormholes;
+      if (generators.length > 0) {
+        ctx.save();
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        for (let i = 0; i < generators.length; i++) {
+          const gen = generators[i];
+          const gx = toPxX(gen.mouthA.position[0]);
+          const gy = toPxY(gen.mouthA.position[1]);
+          if (gx < -80 || gx > width + 80 || gy < -60 || gy > height + 60) continue;
+
+          const ft = gen.fieldType ?? 0;
+          const rgb = ft === 1 ? '251, 191, 36' : ft === 2 ? '251, 113, 133' : '56, 189, 248';
+          const isSelected = gen.id === selectedGeneratorIdRef.current;
+          const isHovered = gen.id === hoveredGeneratorId;
+          const isDragging = generatorDragState?.generatorId === gen.id;
+          const active = isSelected || isHovered || isDragging;
+
+          // Subtle footprint halo on selected/hovered/dragged generator
+          if (active) {
+            const haloR = Math.max(
+              15,
+              gen.radius * Math.max(gen.scale[0], gen.scale[1]) * 0.72 * pxPerUnit
+            );
+            ctx.strokeStyle = `rgba(${rgb}, ${isDragging ? 0.7 : isSelected ? 0.45 : 0.35})`;
+            ctx.lineWidth = isDragging ? 1.4 : 1.05;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.arc(gx, gy, haloR, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Center CAD grab handle
+          const nodeR = isDragging ? 8 : isSelected ? 7 : isHovered ? 6.5 : 5;
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+          ctx.beginPath();
+          ctx.arc(gx, gy, nodeR, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.strokeStyle = `rgba(${rgb}, ${active ? 0.96 : 0.72})`;
+          ctx.lineWidth = active ? 1.75 : 1.25;
+          ctx.beginPath();
+          ctx.arc(gx, gy, nodeR, 0, Math.PI * 2);
+          ctx.stroke();
+
+          if (active) {
+            const tickOut = nodeR + 3.5;
+            ctx.strokeStyle = `rgba(${rgb}, 0.72)`;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(gx - tickOut, gy);
+            ctx.lineTo(gx - nodeR - 1, gy);
+            ctx.moveTo(gx + nodeR + 1, gy);
+            ctx.lineTo(gx + tickOut, gy);
+            ctx.moveTo(gx, gy - tickOut);
+            ctx.lineTo(gx, gy - nodeR - 1);
+            ctx.moveTo(gx, gy + nodeR + 1);
+            ctx.lineTo(gx, gy + tickOut);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = `rgba(${rgb}, ${active ? 1.0 : 0.88})`;
+          ctx.beginPath();
+          ctx.arc(gx, gy, active ? 2.4 : 1.9, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Name tag tucked cleanly below handle
+          const displayName = (gen.name || '').trim() || gen.id;
+          const labelW = ctx.measureText(displayName).width;
+          const pillW = labelW + 10;
+          const pillH = 14;
+          const pillY = gy + nodeR + 10;
+          ctx.fillStyle = active ? 'rgba(2, 6, 23, 0.88)' : 'rgba(2, 6, 23, 0.68)';
+          ctx.fillRect(gx - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
+          ctx.strokeStyle = `rgba(${rgb}, ${active ? 0.78 : 0.34})`;
+          ctx.lineWidth = active ? 1 : 0.8;
+          ctx.strokeRect(gx - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
+          ctx.fillStyle = active ? 'rgba(248, 250, 252, 0.96)' : 'rgba(226, 232, 240, 0.82)';
+          ctx.fillText(displayName, gx, pillY + 0.5);
+        }
+
+        ctx.restore();
+      }
+
+      // 3. Particle Probe Trails & Heads
       const list = particlesRef.current;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -1087,7 +1756,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           ctx.closePath();
           ctx.fill();
 
-          // Velocity magnitude readout
+          // Real-world calibrated launch vector readout
           const launchVx = clamp(
             (slingshotState.curWorldX - slingshotState.startWorldX) * 2.4,
             -14,
@@ -1098,11 +1767,93 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             -14,
             14
           );
-          const launchSpeed = Math.hypot(launchVx, launchVy);
+          const dom = axisDomainsRef.current;
+          const dvxReal = simDeltaToReal(launchVx, DEFAULT_CALIBRATION_SPAN, dom.x);
+          const dvyReal = simDeltaToReal(launchVy, DEFAULT_CALIBRATION_SPAN, dom.y);
           ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.fillStyle = 'rgba(254, 243, 199, 0.95)';
-          ctx.fillText(`|v| ${launchSpeed.toFixed(1)}`, ex + 8, ey - 6);
+          ctx.fillStyle = 'rgba(254, 243, 199, 0.96)';
+          ctx.fillText(
+            `Δ ${formatAxisDelta(dvxReal, dom.x)}, ${formatAxisDelta(dvyReal, dom.y)}`,
+            ex + 8,
+            ey - 6
+          );
         }
+      }
+
+      // 4. Live Brush Cursor Overlay with Falloff Gradient Preview when Brush Field tool is active
+      if (catastropheInteractionModeRef.current === 'brush' && brushHoverWorld) {
+        const bx = toPxX(brushHoverWorld[0]);
+        const by = toPxY(brushHoverWorld[1]);
+        const rPx = Math.max(10, brushRadiusRef.current * pxPerUnit);
+        const falloff = brushFalloffRef.current;
+        const strength = brushStrengthRef.current;
+        const activeStroke = Boolean(brushStrokeState);
+
+        ctx.save();
+
+        // Radial gradient previewing the active Blender-style falloff profile & strength
+        const grad = ctx.createRadialGradient(bx, by, 0, bx, by, rPx);
+        const peakAlpha = (activeStroke ? 0.34 : 0.24) * (0.35 + 0.65 * strength);
+        const stops = [0, 0.2, 0.4, 0.6, 0.8, 0.95, 1.0];
+        for (const s of stops) {
+          const w = s === 1.0 && falloff !== 'constant' ? 0 : evaluateBrushFalloff(s, falloff);
+          const a = Math.max(0, Math.min(0.45, w * peakAlpha));
+          grad.addColorStop(s, `rgba(244, 114, 182, ${a.toFixed(3)})`);
+        }
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(bx, by, rPx, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle inner half-power contour ring (f(d) = 0.5) showing falloff concentration
+        const halfRatio = getFalloffHalfPowerRadius(falloff);
+        const innerR = rPx * halfRatio;
+        if (innerR >= 5 && falloff !== 'constant') {
+          ctx.strokeStyle = activeStroke
+            ? 'rgba(251, 207, 232, 0.55)'
+            : 'rgba(249, 168, 212, 0.34)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.arc(bx, by, innerR, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Crisp outer brush footprint reticle
+        ctx.strokeStyle = activeStroke
+          ? 'rgba(244, 114, 182, 0.96)'
+          : 'rgba(244, 114, 182, 0.78)';
+        ctx.lineWidth = activeStroke ? 1.6 : 1.25;
+        ctx.beginPath();
+        ctx.arc(bx, by, rPx, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Center focal dot
+        ctx.fillStyle = 'rgba(253, 242, 248, 0.95)';
+        ctx.beginPath();
+        ctx.arc(bx, by, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Compact live readout tag next to reticle (radius, strength, falloff profile)
+        const falloffShort =
+          BRUSH_FALLOFF_PROFILES.find((p) => p.id === falloff)?.shortLabel ?? falloff;
+        const badgeText = `R ${brushRadiusRef.current.toFixed(2)} · ${Math.round(
+          strength * 100
+        )}% · ${falloffShort}`;
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const textW = ctx.measureText(badgeText).width;
+        const tagX = clamp(bx + rPx * 0.72 + 8, 8, Math.max(8, width - textW - 18));
+        const tagY = clamp(by - rPx * 0.72 - 4, 18, Math.max(18, height - 10));
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.76)';
+        ctx.fillRect(tagX - 4, tagY - 10, textW + 8, 14);
+        ctx.strokeStyle = 'rgba(244, 114, 182, 0.45)';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(tagX - 4, tagY - 10, textW + 8, 14);
+        ctx.fillStyle = 'rgba(251, 207, 232, 0.95)';
+        ctx.fillText(badgeText, tagX, tagY);
+
+        ctx.restore();
       }
 
       ctx.restore();
@@ -1542,6 +2293,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     let lastAnimUiSync = 0;
+    let lastSolverUiSync = 0;
 
     const renderFrame = (time: number) => {
       if (disposed) return;
@@ -1592,6 +2344,62 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           setAnimProgress(nextT);
         }
       } else if (isCatastrophe) {
+        // Dual-state smooth live inverse SDF solver: optimizer updates solverBestGraphRef while
+        // visual catastropheGraphRef glides organically toward it via frame-rate independent damping.
+        if (isSolvingRef.current && solverRef.current) {
+          solverElapsedSecRef.current += deltaSeconds;
+          const paceCfg = SOLVER_PACE_CONFIGS[solverPaceRef.current];
+          const frameBudget = computeSolverFrameBudget(
+            solverElapsedSecRef.current,
+            solverPaceRef.current
+          );
+          const stepRes = solverRef.current.step(frameBudget);
+          solverBestGraphRef.current = stepRes.bestGraph;
+
+          const interp = interpolateCatastropheGraphs(
+            catastropheGraphRef.current,
+            stepRes.bestGraph,
+            deltaSeconds,
+            paceCfg.smoothSpeed
+          );
+          catastropheGraphRef.current = interp.graph;
+          if (stepRes.improved || interp.maxDelta > 4e-4) {
+            dirtyRef.current = true;
+          }
+
+          if (time - lastSolverUiSync >= 65) {
+            lastSolverUiSync = time;
+            setCatastropheGraph(interp.graph);
+            setSolverFitError(stepRes.bestError);
+            setSolverEvaluations(stepRes.evaluations);
+          }
+        } else if (solverSettlingRef.current && solverBestGraphRef.current) {
+          // Graceful ~0.35s settle glide after clicking Stop before committing final exact best state
+          solverSettleRemainingRef.current -= deltaSeconds;
+          const paceCfg = SOLVER_PACE_CONFIGS[solverPaceRef.current];
+          const targetGraph = solverBestGraphRef.current;
+          const interp = interpolateCatastropheGraphs(
+            catastropheGraphRef.current,
+            targetGraph,
+            deltaSeconds,
+            paceCfg.settleSpeed
+          );
+          if (interp.maxDelta < 1.5e-3 || solverSettleRemainingRef.current <= 0) {
+            catastropheGraphRef.current = targetGraph;
+            solverSettlingRef.current = false;
+            solverSettleRemainingRef.current = 0;
+            solverBestGraphRef.current = null;
+            setCatastropheGraph(targetGraph);
+          } else {
+            catastropheGraphRef.current = interp.graph;
+            if (time - lastSolverUiSync >= 65) {
+              lastSolverUiSync = time;
+              setCatastropheGraph(interp.graph);
+            }
+          }
+          dirtyRef.current = true;
+        }
+
         // Step lightweight CPU particles & redraw 2D trail overlay independently of shader dirty state
         const list = particlesRef.current;
         let particlesMoved = false;
@@ -1604,6 +2412,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           });
           if (list.length !== prevCount) {
             setParticleCount(list.length);
+            if (list.length === 0 && !pointerHoveringCatastrophe) {
+              setCatastropheReadout(null);
+            }
+          }
+          if (!pointerHoveringCatastrophe && !slingshotState && list.length > 0 && time - lastCatastropheHudUpdate >= 65) {
+            lastCatastropheHudUpdate = time;
+            const latest = list[list.length - 1];
+            const regimeId =
+              catastropheGraphRef.current.universes[latest.universeIdx]?.id ?? `R${latest.universeIdx}`;
+            setCatastropheReadout({
+              source: 'particle',
+              worldX: latest.x,
+              worldY: latest.y,
+              driftX: latest.vx,
+              driftY: latest.vy,
+              regimeId,
+            });
           }
           particlesMoved = true;
         }
@@ -1850,6 +2675,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       renderer.domElement.removeEventListener('touchmove', onCanvasTouchMove);
       renderer.domElement.removeEventListener('pointerdown', onCatastrophePointerDown);
       renderer.domElement.removeEventListener('pointermove', onCatastrophePointerMove);
+      renderer.domElement.removeEventListener('pointerleave', onCatastrophePointerLeave);
       renderer.domElement.removeEventListener('pointerup', onCatastrophePointerUp);
       renderer.domElement.removeEventListener('pointercancel', onCatastrophePointerUp);
       renderer.domElement.removeEventListener('wheel', onCatastropheWheel);
@@ -2188,12 +3014,34 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
   const isCatastropheMode = appMode === 'catastrophe';
 
+  const stopCatastropheSolver = (graceful: boolean = false) => {
+    const finalBest = solverRef.current?.getBestGraph() ?? solverBestGraphRef.current;
+    if (isSolvingRef.current || solverRef.current) {
+      isSolvingRef.current = false;
+      solverRef.current = null;
+      setIsSolving(false);
+    }
+    if (graceful && finalBest) {
+      solverBestGraphRef.current = finalBest;
+      solverSettlingRef.current = true;
+      solverSettleRemainingRef.current = 0.35;
+      dirtyRef.current = true;
+    } else {
+      solverSettlingRef.current = false;
+      solverSettleRemainingRef.current = 0;
+      solverBestGraphRef.current = null;
+    }
+  };
+
   const handleSwitchAppMode = (nextMode: 'explorer' | 'catastrophe') => {
     setModeMenuOpen(false);
     if (nextMode === appMode) return;
     if (nextMode === 'catastrophe' && isPlayingAnimRef.current) {
       isPlayingAnimRef.current = false;
       setIsPlayingAnim(false);
+    }
+    if (nextMode === 'explorer') {
+      stopCatastropheSolver(false);
     }
     appModeRef.current = nextMode;
     setAppMode(nextMode);
@@ -2203,27 +3051,79 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   };
 
   const handleSelectCatastrophePreset = (preset: CatastropheLabPresetId) => {
+    stopCatastropheSolver(false);
     const nextGraph = createCatastropheLabGraph(preset);
     const meta = CATASTROPHE_PRESETS.find((p) => p.id === preset);
+    catastropheGraphRef.current = nextGraph;
     setCatastrophePreset(preset);
     setCatastropheGraph(nextGraph);
     setSelectedGeneratorId(nextGraph.wormholes[0]?.id ?? null);
     if (meta) {
-      setAxisLabels({ x: meta.axisLabels.x, y: meta.axisLabels.y });
+      setAxisDomains({
+        x: { ...meta.xAxis },
+        y: { ...meta.yAxis },
+      });
     }
     setOrthoScale(4.0);
     setControlCenter([0, 0]);
     particlesRef.current = [];
     particleBurstIndexRef.current = 0;
     setParticleCount(0);
+    setCatastropheReadout(null);
+    setSolverFitError(null);
+    setSolverEvaluations(0);
     particleOverlayDirtyRef.current = true;
     dirtyRef.current = true;
   };
 
   const handleChangeCatastropheGraph = (nextGraph: MultiverseGraph) => {
+    stopCatastropheSolver(false);
+    catastropheGraphRef.current = nextGraph;
     setCatastrophePreset('custom');
     setCatastropheGraph(nextGraph);
     dirtyRef.current = true;
+  };
+
+  const handleClearPaintedField = () => {
+    stopCatastropheSolver(false);
+    clearTargetVectorGrid(targetGridRef.current);
+    setPaintedCellCount(0);
+    setExcludedPaintedCellCount(0);
+    setSolverFitError(null);
+    setSolverEvaluations(0);
+    particleOverlayDirtyRef.current = true;
+  };
+
+  const handleToggleSolveField = () => {
+    if (isSolvingRef.current) {
+      stopCatastropheSolver(true);
+      return;
+    }
+
+    const samples = extractSparseTargets(targetGridRef.current);
+    if (samples.length === 0) return;
+
+    solverSettlingRef.current = false;
+    solverSettleRemainingRef.current = 0;
+
+    let startGraph = catastropheGraphRef.current;
+    if (solverSeedMode === 'auto-seed' || startGraph.wormholes.length === 0) {
+      startGraph = createAutoSeededGraph(startGraph, samples);
+      catastropheGraphRef.current = startGraph;
+      setCatastropheGraph(startGraph);
+      setSelectedGeneratorId(startGraph.wormholes[0]?.id ?? null);
+      dirtyRef.current = true;
+    }
+
+    const solver = new InverseSdfSolver(startGraph, samples);
+    solverRef.current = solver;
+    solverBestGraphRef.current = solver.getBestGraph();
+    solverElapsedSecRef.current = 0;
+    isSolvingRef.current = true;
+    setCatastrophePreset('custom');
+    setIsSolving(true);
+    setSolverFitError(solver.getBestError());
+    setSolverEvaluations(0);
   };
 
   const handleResetControlView = () => {
@@ -2262,6 +3162,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     particlesRef.current = [];
     particleBurstIndexRef.current = 0;
     setParticleCount(0);
+    setCatastropheReadout((prev) => (prev?.source === 'particle' ? null : prev));
     particleOverlayDirtyRef.current = true;
   };
 
@@ -2271,14 +3172,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ref={containerRef}
         className={`absolute inset-0 z-0 touch-none select-none ${
           isCatastropheMode
-            ? catastropheInteractionMode === 'fire'
+            ? catastropheInteractionMode === 'brush'
               ? 'cursor-crosshair'
-              : 'cursor-grab active:cursor-grabbing'
+              : catastropheInteractionMode === 'fire'
+                ? 'cursor-crosshair'
+                : 'cursor-grab active:cursor-grabbing'
             : ''
         }`}
       />
 
-      {/* Catastrophe Lab 2D Particle Probe & Trail Overlay Canvas (strictly hidden in Explorer) */}
+      {/* Catastrophe Lab 2D Particle Probe, Chart Frame & Brush Overlay Canvas (strictly hidden in Explorer) */}
       <canvas
         ref={particleCanvasRef}
         aria-hidden="true"
@@ -2303,8 +3206,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onResetControlView={handleResetControlView}
           gridDensity={controlGridDensity}
           onChangeGridDensity={setControlGridDensity}
-          axisLabels={axisLabels}
-          onChangeAxisLabels={setAxisLabels}
+          axisDomains={axisDomains}
+          onChangeAxisDomains={setAxisDomains}
           layers={catastropheLayers}
           onChangeLayers={setCatastropheLayers}
           interactionMode={catastropheInteractionMode}
@@ -2318,6 +3221,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onChangeParticleSpeed={setParticleSpeed}
           particleDamping={particleDamping}
           onChangeParticleDamping={setParticleDamping}
+          brushRadius={brushRadius}
+          onChangeBrushRadius={setBrushRadius}
+          brushStrength={brushStrength}
+          onChangeBrushStrength={setBrushStrength}
+          brushFalloff={brushFalloff}
+          onChangeBrushFalloff={setBrushFalloff}
+          paintedCellCount={paintedCellCount}
+          excludedPaintedCellCount={excludedPaintedCellCount}
+          totalGridCells={TARGET_VECTOR_GRID_SIZE * TARGET_VECTOR_GRID_SIZE}
+          onClearPaintedField={handleClearPaintedField}
+          solverSeedMode={solverSeedMode}
+          onChangeSolverSeedMode={setSolverSeedMode}
+          solverPace={solverPace}
+          onChangeSolverPace={setSolverPace}
+          isSolving={isSolving}
+          onToggleSolveField={handleToggleSolveField}
+          solverFitError={solverFitError}
+          solverEvaluations={solverEvaluations}
           onToggleUi={toggleUi}
         />
       )}
@@ -3300,27 +4221,155 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </span>
       </div>
 
-      {/* Catastrophe Lab Minimal Control-Plane Axis Readouts */}
+      {/* Catastrophe Lab Calibrated Axis Rulers & Live Domain Telemetry */}
       {isCatastropheMode && showControlsOverlay && (
         <>
+          {catastropheReadout && (
+            <div
+              aria-live="polite"
+              className="pointer-events-none absolute right-4 top-4 z-10 hidden max-w-[calc(100%-24rem)] items-center gap-2 rounded border border-slate-800/90 bg-[#080c14]/90 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 tabular-nums sm:flex"
+            >
+              {catastropheReadout.source === 'particle' && catastropheReadout.regimeId && (
+                <span className="text-cyan-300">
+                  Probe [{catastropheReadout.regimeId}]
+                </span>
+              )}
+              {catastropheReadout.source === 'launch' && (
+                <span className="text-amber-300">Launch</span>
+              )}
+              <span>
+                <span className="text-slate-400">
+                  {axisDomains.x.label.trim() || 'X'}:
+                </span>{' '}
+                <span className="text-slate-100">
+                  {formatAxisValue(
+                    simToReal(
+                      catastropheReadout.worldX,
+                      DEFAULT_CALIBRATION_SPAN,
+                      axisDomains.x
+                    ),
+                    axisDomains.x
+                  )}
+                </span>
+              </span>
+              <span className="text-slate-600">|</span>
+              <span>
+                <span className="text-slate-400">
+                  {axisDomains.y.label.trim() || 'Y'}:
+                </span>{' '}
+                <span className="text-slate-100">
+                  {formatAxisValue(
+                    simToReal(
+                      catastropheReadout.worldY,
+                      DEFAULT_CALIBRATION_SPAN,
+                      axisDomains.y
+                    ),
+                    axisDomains.y
+                  )}
+                </span>
+              </span>
+              <span className="text-slate-600">|</span>
+              <span>
+                <span className="text-slate-400">
+                  {catastropheReadout.source === 'launch' ? 'Vec:' : 'Drift:'}
+                </span>{' '}
+                <span className="text-amber-300">
+                  {formatAxisDelta(
+                    simDeltaToReal(
+                      catastropheReadout.driftX,
+                      DEFAULT_CALIBRATION_SPAN,
+                      axisDomains.x
+                    ),
+                    axisDomains.x
+                  )}
+                  ,{' '}
+                  {formatAxisDelta(
+                    simDeltaToReal(
+                      catastropheReadout.driftY,
+                      DEFAULT_CALIBRATION_SPAN,
+                      axisDomains.y
+                    ),
+                    axisDomains.y
+                  )}
+                </span>
+              </span>
+            </div>
+          )}
+
           <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 font-mono text-[10px] text-slate-400/90 tabular-nums sm:flex">
-            <span>{(controlCenter[0] - orthoScale).toFixed(2)}</span>
-            <span className="h-px w-8 bg-slate-700/80" />
-            <span className="uppercase tracking-wider text-slate-200">
-              {axisLabels.x.trim() || 'X Control'}
+            <span>
+              {formatAxisValue(
+                simToReal(
+                  controlCenter[0] - orthoScale,
+                  DEFAULT_CALIBRATION_SPAN,
+                  axisDomains.x
+                ),
+                axisDomains.x
+              )}
             </span>
             <span className="h-px w-8 bg-slate-700/80" />
-            <span>{(controlCenter[0] + orthoScale).toFixed(2)}</span>
+            <span className="uppercase tracking-wider text-slate-200">
+              {axisDomains.x.label.trim() || 'X Control'}
+            </span>
+            <span className="text-cyan-300/90">
+              {formatAxisValue(
+                simToReal(
+                  controlCenter[0],
+                  DEFAULT_CALIBRATION_SPAN,
+                  axisDomains.x
+                ),
+                axisDomains.x
+              )}
+            </span>
+            <span className="h-px w-8 bg-slate-700/80" />
+            <span>
+              {formatAxisValue(
+                simToReal(
+                  controlCenter[0] + orthoScale,
+                  DEFAULT_CALIBRATION_SPAN,
+                  axisDomains.x
+                ),
+                axisDomains.x
+              )}
+            </span>
           </div>
 
           <div className="pointer-events-none absolute right-4 top-1/2 z-10 hidden -translate-y-1/2 flex-col items-center gap-2 font-mono text-[10px] text-slate-400/90 tabular-nums sm:flex">
-            <span>{(controlCenter[1] + orthoScale).toFixed(2)}</span>
-            <span className="h-6 w-px bg-slate-700/80" />
-            <span className="uppercase tracking-wider text-slate-200 [writing-mode:vertical-rl]">
-              {axisLabels.y.trim() || 'Y Control'}
+            <span>
+              {formatAxisValue(
+                simToReal(
+                  controlCenter[1] + orthoScale,
+                  DEFAULT_CALIBRATION_SPAN,
+                  axisDomains.y
+                ),
+                axisDomains.y
+              )}
             </span>
             <span className="h-6 w-px bg-slate-700/80" />
-            <span>{(controlCenter[1] - orthoScale).toFixed(2)}</span>
+            <span className="uppercase tracking-wider text-slate-200 [writing-mode:vertical-rl]">
+              {axisDomains.y.label.trim() || 'Y Control'}
+            </span>
+            <span className="text-cyan-300/90">
+              {formatAxisValue(
+                simToReal(
+                  controlCenter[1],
+                  DEFAULT_CALIBRATION_SPAN,
+                  axisDomains.y
+                ),
+                axisDomains.y
+              )}
+            </span>
+            <span className="h-6 w-px bg-slate-700/80" />
+            <span>
+              {formatAxisValue(
+                simToReal(
+                  controlCenter[1] - orthoScale,
+                  DEFAULT_CALIBRATION_SPAN,
+                  axisDomains.y
+                ),
+                axisDomains.y
+              )}
+            </span>
           </div>
         </>
       )}

@@ -1,5 +1,7 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Brush,
+  Cpu,
   Crosshair,
   EyeOff,
   Grid,
@@ -10,7 +12,9 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Scan,
   Sparkles,
+  Square,
   Trash2,
   Waves,
 } from 'lucide-react';
@@ -27,17 +31,30 @@ import {
   type WormholeEdge,
 } from '../utils/wormholeMultiverse';
 import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
+import {
+  BRUSH_FALLOFF_PROFILES,
+  SOLVER_PACE_OPTIONS,
+  type BrushFalloffProfile,
+  type SolverPace,
+  type SolverSeedMode,
+} from '../utils/catastropheSolver';
+import {
+  DEFAULT_CALIBRATION_SPAN,
+  formatAxisValue,
+  inferAxisDecimals,
+  simToReal,
+  WORLD_ANCHOR_MAX,
+  WORLD_ANCHOR_MIN,
+  type AxisDomain,
+  type ControlAxisDomains,
+} from '../utils/catastropheDomain';
 
 export interface CatastropheLayersState {
   cartesianGrid: boolean;
   displacementVectors: boolean;
   bifurcationFolds: boolean;
   phaseRegimes: boolean;
-}
-
-export interface ControlAxisLabels {
-  x: string;
-  y: string;
+  calcBoundary: boolean;
 }
 
 interface CatastrophePanelProps {
@@ -54,8 +71,8 @@ interface CatastrophePanelProps {
   onResetControlView: () => void;
   gridDensity: number;
   onChangeGridDensity: (density: number) => void;
-  axisLabels: ControlAxisLabels;
-  onChangeAxisLabels: (labels: ControlAxisLabels) => void;
+  axisDomains: ControlAxisDomains;
+  onChangeAxisDomains: (domains: ControlAxisDomains) => void;
   layers: CatastropheLayersState;
   onChangeLayers: (layers: CatastropheLayersState) => void;
   interactionMode: CatastropheInteractionMode;
@@ -69,6 +86,24 @@ interface CatastrophePanelProps {
   onChangeParticleSpeed: (speed: number) => void;
   particleDamping: number;
   onChangeParticleDamping: (damping: number) => void;
+  brushRadius: number;
+  onChangeBrushRadius: (radius: number) => void;
+  brushStrength: number;
+  onChangeBrushStrength: (strength: number) => void;
+  brushFalloff: BrushFalloffProfile;
+  onChangeBrushFalloff: (falloff: BrushFalloffProfile) => void;
+  paintedCellCount: number;
+  excludedPaintedCellCount: number;
+  totalGridCells: number;
+  onClearPaintedField: () => void;
+  solverSeedMode: SolverSeedMode;
+  onChangeSolverSeedMode: (mode: SolverSeedMode) => void;
+  solverPace: SolverPace;
+  onChangeSolverPace: (pace: SolverPace) => void;
+  isSolving: boolean;
+  onToggleSolveField: () => void;
+  solverFitError: number | null;
+  solverEvaluations: number;
   onToggleUi: () => void;
 }
 
@@ -119,6 +154,118 @@ const LabSlider: React.FC<LabSliderProps> = ({
   </div>
 );
 
+interface AxisDomainEditorProps {
+  axisTitle: string;
+  domain: AxisDomain;
+  onChange: (next: AxisDomain) => void;
+}
+
+const AxisDomainEditor: React.FC<AxisDomainEditorProps> = ({
+  axisTitle,
+  domain,
+  onChange,
+}) => {
+  const [minText, setMinText] = useState<string>(String(domain.min));
+  const [maxText, setMaxText] = useState<string>(String(domain.max));
+
+  useEffect(() => {
+    setMinText(String(domain.min));
+  }, [domain.min]);
+
+  useEffect(() => {
+    setMaxText(String(domain.max));
+  }, [domain.max]);
+
+  const countTypedDecimals = (raw: string): number => {
+    const dot = raw.indexOf('.');
+    if (dot < 0) return 0;
+    const frac = raw.slice(dot + 1).replace(/[^0-9]/g, '');
+    return Math.min(4, frac.length);
+  };
+
+  const commitMin = (raw: string) => {
+    setMinText(raw);
+    const parsed = Number(raw);
+    if (raw.trim() !== '' && Number.isFinite(parsed)) {
+      const decimals = Math.max(
+        inferAxisDecimals(parsed, domain.max),
+        countTypedDecimals(raw)
+      );
+      onChange({ ...domain, min: parsed, decimals });
+    }
+  };
+
+  const commitMax = (raw: string) => {
+    setMaxText(raw);
+    const parsed = Number(raw);
+    if (raw.trim() !== '' && Number.isFinite(parsed)) {
+      const decimals = Math.max(
+        inferAxisDecimals(domain.min, parsed),
+        countTypedDecimals(raw)
+      );
+      onChange({ ...domain, max: parsed, decimals });
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1 rounded border border-slate-800/80 bg-slate-950/60 p-1.5">
+      <span className="font-mono text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+        {axisTitle}
+      </span>
+      <div className="grid grid-cols-[1fr_4.25rem] gap-1">
+        <input
+          type="text"
+          value={domain.label}
+          maxLength={28}
+          aria-label={`${axisTitle} Label`}
+          placeholder="Label"
+          onChange={(e) => onChange({ ...domain, label: e.target.value })}
+          className="min-w-0 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 outline-none transition focus:border-cyan-500/70"
+        />
+        <input
+          type="text"
+          value={domain.unit}
+          maxLength={12}
+          aria-label={`${axisTitle} Unit`}
+          placeholder="Unit"
+          onChange={(e) => onChange({ ...domain, unit: e.target.value })}
+          className="min-w-0 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200 placeholder:text-slate-600 outline-none transition focus:border-cyan-500/70"
+        />
+      </div>
+      <div className="flex flex-col gap-1">
+        <label className="flex items-center justify-between gap-1.5 rounded border border-slate-800/90 bg-slate-950 px-1.5 py-0.5 focus-within:border-cyan-500/70">
+          <span className="shrink-0 font-mono text-[8.5px] text-slate-400 tabular-nums">
+            Sim {WORLD_ANCHOR_MIN.toFixed(1)} → <span className="uppercase text-slate-300">Min</span>
+          </span>
+          <input
+            type="text"
+            inputMode="decimal"
+            aria-label={`${axisTitle} Min`}
+            value={minText}
+            onChange={(e) => commitMin(e.target.value)}
+            onBlur={() => setMinText(String(domain.min))}
+            className="w-20 min-w-0 bg-transparent text-right font-mono text-[10px] text-slate-100 tabular-nums outline-none"
+          />
+        </label>
+        <label className="flex items-center justify-between gap-1.5 rounded border border-slate-800/90 bg-slate-950 px-1.5 py-0.5 focus-within:border-cyan-500/70">
+          <span className="shrink-0 font-mono text-[8.5px] text-slate-400 tabular-nums">
+            Sim +{WORLD_ANCHOR_MAX.toFixed(1)} → <span className="uppercase text-slate-300">Max</span>
+          </span>
+          <input
+            type="text"
+            inputMode="decimal"
+            aria-label={`${axisTitle} Max`}
+            value={maxText}
+            onChange={(e) => commitMax(e.target.value)}
+            onBlur={() => setMaxText(String(domain.max))}
+            className="w-20 min-w-0 bg-transparent text-right font-mono text-[10px] text-slate-100 tabular-nums outline-none"
+          />
+        </label>
+      </div>
+    </div>
+  );
+};
+
 export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   visible,
   graph,
@@ -133,8 +280,8 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   onResetControlView,
   gridDensity,
   onChangeGridDensity,
-  axisLabels,
-  onChangeAxisLabels,
+  axisDomains,
+  onChangeAxisDomains,
   layers,
   onChangeLayers,
   interactionMode,
@@ -148,6 +295,24 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   onChangeParticleSpeed,
   particleDamping,
   onChangeParticleDamping,
+  brushRadius,
+  onChangeBrushRadius,
+  brushStrength,
+  onChangeBrushStrength,
+  brushFalloff,
+  onChangeBrushFalloff,
+  paintedCellCount,
+  excludedPaintedCellCount,
+  totalGridCells,
+  onClearPaintedField,
+  solverSeedMode,
+  onChangeSolverSeedMode,
+  solverPace,
+  onChangeSolverPace,
+  isSolving,
+  onToggleSolveField,
+  solverFitError,
+  solverEvaluations,
   onToggleUi,
 }) => {
   const selectedGen = useMemo<WormholeEdge | null>(() => {
@@ -284,7 +449,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
               key={preset.id}
               type="button"
               onClick={() => onSelectPreset(preset.id)}
-              title={`${preset.description} (${preset.axisLabels.x} × ${preset.axisLabels.y})`}
+              title={`${preset.description} (${preset.xAxis.label} ${formatAxisValue(preset.xAxis.min, preset.xAxis)}–${formatAxisValue(preset.xAxis.max, preset.xAxis)} × ${preset.yAxis.label} ${formatAxisValue(preset.yAxis.min, preset.yAxis)}–${formatAxisValue(preset.yAxis.max, preset.yAxis)})`}
               className={`truncate whitespace-nowrap rounded border px-2 py-1 text-left text-[10px] font-medium transition ${
                 activePreset === preset.id
                   ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
@@ -297,27 +462,33 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
         </div>
       </div>
 
-      {/* Particle Probes & Emitter */}
+      {/* Vector Brush & Inverse SDF Solver */}
       <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
         <div className="flex items-center justify-between">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Particle Probes
+            Vector Brush &amp; Solver
           </span>
-          <span className="font-mono text-[9px] text-cyan-400 tabular-nums">
-            {particleCount} active
+          <span className="font-mono text-[9px] text-pink-300 tabular-nums">
+            {paintedCellCount}/{totalGridCells}
+            {excludedPaintedCellCount > 0 ? (
+              <span className="text-rose-400/90"> (+{excludedPaintedCellCount} excl)</span>
+            ) : (
+              ' cells'
+            )}
           </span>
         </div>
 
-        <div className="grid grid-cols-2 gap-1">
+        {/* Unified 3-Way Control-Plane Interaction Tool */}
+        <div className="grid grid-cols-3 gap-1">
           <button
             type="button"
             onClick={() => onChangeInteractionMode('pan')}
-            className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-medium transition ${
+            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
               interactionMode === 'pan'
                 ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
                 : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
             }`}
-            title="Drag viewport to pan the control plane"
+            title="Drag viewport to pan around the anchored chart frame"
           >
             <Hand className="h-3 w-3 shrink-0" />
             <span>Pan</span>
@@ -325,7 +496,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           <button
             type="button"
             onClick={() => onChangeInteractionMode('fire')}
-            className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-medium transition ${
+            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
               interactionMode === 'fire'
                 ? 'border-amber-400/90 bg-amber-950/60 text-amber-100'
                 : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
@@ -335,6 +506,190 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             <Crosshair className="h-3 w-3 shrink-0" />
             <span>Fire Probe</span>
           </button>
+          <button
+            type="button"
+            onClick={() => onChangeInteractionMode('brush')}
+            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+              interactionMode === 'brush'
+                ? 'border-pink-400/90 bg-pink-950/60 text-pink-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Drag anywhere on the visible canvas to groom target vectors (outside [-4, +4] is excluded from solver)"
+          >
+            <Brush className="h-3 w-3 shrink-0" />
+            <span>Brush Field</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <LabSlider
+            label="Brush Radius"
+            min={0.5}
+            max={3.0}
+            step={0.05}
+            value={brushRadius}
+            display={brushRadius.toFixed(2)}
+            onChange={onChangeBrushRadius}
+          />
+          <LabSlider
+            label="Brush Strength"
+            min={0.1}
+            max={1.0}
+            step={0.05}
+            value={brushStrength}
+            display={`${Math.round(brushStrength * 100)}%`}
+            accent="amber"
+            onChange={onChangeBrushStrength}
+          />
+        </div>
+
+        {/* Blender-Style Brush Falloff Profile */}
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-slate-400">
+            Brush Falloff
+          </span>
+          <select
+            value={brushFalloff}
+            aria-label="Brush Falloff"
+            onChange={(e) =>
+              onChangeBrushFalloff(e.target.value as BrushFalloffProfile)
+            }
+            className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-pink-200 outline-none transition focus:border-pink-400/70"
+          >
+            {BRUSH_FALLOFF_PROFILES.map((p) => (
+              <option key={p.id} value={p.id} title={p.description}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {interactionMode === 'brush' && (
+          <p className="font-mono text-[8.5px] leading-snug text-slate-500">
+            Scroll: radius · Shift+Scroll: strength · Ctrl+Scroll: zoom
+          </p>
+        )}
+
+        {/* Solver Pace Control */}
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 font-mono text-[9px] uppercase tracking-wider text-slate-400">
+            Solver Pace
+          </span>
+          <div className="grid flex-1 grid-cols-3 gap-1">
+            {SOLVER_PACE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onChangeSolverPace(opt.id)}
+                className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                  solverPace === opt.id
+                    ? 'border-cyan-400/80 bg-cyan-950/60 text-cyan-100'
+                    : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                }`}
+                title={`${opt.label}: ${opt.initialBudget}→${opt.targetBudget} trials/frame, smooth damping ${opt.smoothSpeed}`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Solver Seed Strategy */}
+        <div className="grid grid-cols-2 gap-1">
+          <button
+            type="button"
+            onClick={() => onChangeSolverSeedMode('optimize-existing')}
+            disabled={isSolving}
+            className={`truncate whitespace-nowrap rounded border px-1.5 py-1 text-[9.5px] font-medium transition disabled:opacity-50 ${
+              solverSeedMode === 'optimize-existing'
+                ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Optimize the current SDF generators in place"
+          >
+            Optimize Existing
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeSolverSeedMode('auto-seed')}
+            disabled={isSolving}
+            className={`truncate whitespace-nowrap rounded border px-1.5 py-1 text-[9.5px] font-medium transition disabled:opacity-50 ${
+              solverSeedMode === 'auto-seed'
+                ? 'border-pink-400/80 bg-pink-950/50 text-pink-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Auto-seed 1 Attractor, 1 Repeller, and 1 Cusp/Fold around painted vectors before solving"
+          >
+            Auto-Seed 3 Shapes
+          </button>
+        </div>
+
+        {/* Solve / Stop + Clear Painted Field */}
+        <div className="grid grid-cols-[1fr_auto] gap-1">
+          <button
+            type="button"
+            onClick={onToggleSolveField}
+            disabled={!isSolving && paintedCellCount === 0}
+            className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              isSolving
+                ? 'border-rose-400/90 bg-rose-950/70 text-rose-100 hover:border-rose-300'
+                : 'border-pink-400/80 bg-pink-950/55 text-pink-100 hover:border-pink-300 hover:bg-pink-900/55'
+            }`}
+            title={
+              isSolving
+                ? 'Stop live inverse SDF optimization'
+                : 'Run live simulated annealing to fit 3D SDFs to the painted vectors'
+            }
+          >
+            {isSolving ? (
+              <>
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span>Stop Solver</span>
+              </>
+            ) : (
+              <>
+                <Cpu className="h-3 w-3 shrink-0" />
+                <span>Solve Field</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onClearPaintedField}
+            disabled={paintedCellCount === 0 && excludedPaintedCellCount === 0 && !isSolving}
+            className="flex items-center justify-center gap-1 whitespace-nowrap rounded border border-slate-800 bg-slate-900/80 px-2 py-1 text-[10px] font-medium text-slate-300 transition hover:border-slate-700 hover:text-rose-300 disabled:opacity-40"
+            title="Clear painted target vector grid"
+          >
+            <Trash2 className="h-3 w-3 shrink-0" />
+            <span>Clear</span>
+          </button>
+        </div>
+
+        {(solverFitError !== null || isSolving) && (
+          <div className="flex items-center justify-between rounded border border-slate-800/80 bg-slate-950/80 px-2 py-1 font-mono text-[9.5px] tabular-nums">
+            <span className="text-slate-400">
+              Fit Error <span className="text-slate-500">(MSE)</span>
+            </span>
+            <span className="flex items-center gap-2">
+              <span className={isSolving ? 'text-pink-300' : 'text-emerald-300'}>
+                {solverFitError !== null ? solverFitError.toFixed(4) : '—'}
+              </span>
+              <span className="text-slate-500">{solverEvaluations} evals</span>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Particle Probes & Emitter */}
+      <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Particle Probes
+          </span>
+          <span className="font-mono text-[9px] text-cyan-400 tabular-nums">
+            {particleCount} active
+          </span>
         </div>
 
         <div className="grid grid-cols-[1fr_auto_auto] gap-1">
@@ -399,12 +754,6 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             onChange={onChangeParticleDamping}
           />
         </div>
-
-        <p className="font-mono text-[9px] leading-snug text-slate-500">
-          {interactionMode === 'fire'
-            ? 'Click to drop probe · Drag to slingshot · Trail snaps color on regime crossing'
-            : 'Switch to Fire Probe to click-drop or slingshot particles into the field'}
-        </p>
       </div>
 
       {/* Visual Layers */}
@@ -478,6 +827,25 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             <Layers className="h-3 w-3 shrink-0" />
             <span>Phase Regimes</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onChangeLayers({ ...layers, calcBoundary: !layers.calcBoundary })
+            }
+            className={`col-span-2 flex items-center justify-between gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+              layers.calcBoundary
+                ? 'border-rose-500/70 bg-rose-950/40 text-rose-100'
+                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Show or hide the dashed red calculation bounding box [-4, +4] marking what is excluded from solving"
+          >
+            <span className="flex items-center gap-1.5">
+              <Scan className="h-3 w-3 shrink-0" />
+              <span>Calc Exclusion Bounds</span>
+            </span>
+            <span className="font-mono text-[8.5px] opacity-75">[-4, +4]</span>
+          </button>
         </div>
       </div>
 
@@ -499,39 +867,21 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <label className="flex flex-col gap-0.5">
-            <span className="font-mono text-[9px] uppercase text-slate-400">
-              X Variable
-            </span>
-            <input
-              type="text"
-              value={axisLabels.x}
-              maxLength={24}
-              onChange={(e) =>
-                onChangeAxisLabels({ ...axisLabels, x: e.target.value })
-              }
-              className="rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none transition focus:border-cyan-500/70"
-            />
-          </label>
-          <label className="flex flex-col gap-0.5">
-            <span className="font-mono text-[9px] uppercase text-slate-400">
-              Y Variable
-            </span>
-            <input
-              type="text"
-              value={axisLabels.y}
-              maxLength={24}
-              onChange={(e) =>
-                onChangeAxisLabels({ ...axisLabels, y: e.target.value })
-              }
-              className="rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none transition focus:border-cyan-500/70"
-            />
-          </label>
+        <div className="flex flex-col gap-1.5">
+          <AxisDomainEditor
+            axisTitle="X Variable"
+            domain={axisDomains.x}
+            onChange={(nextX) => onChangeAxisDomains({ ...axisDomains, x: nextX })}
+          />
+          <AxisDomainEditor
+            axisTitle="Y Variable"
+            domain={axisDomains.y}
+            onChange={(nextY) => onChangeAxisDomains({ ...axisDomains, y: nextY })}
+          />
         </div>
 
         <LabSlider
-          label="Control Span (Ortho Scale)"
+          label="Viewport Zoom (Ortho Span)"
           min={1.2}
           max={9.0}
           step={0.05}
@@ -539,6 +889,10 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           display={`±${orthoScale.toFixed(2)}`}
           onChange={onChangeOrthoScale}
         />
+
+        <p className="font-mono text-[8.5px] leading-snug text-slate-500">
+          Min/Max stay anchored to the fixed Sim [-4.0, +4.0] chart box while panning or zooming.
+        </p>
 
         <LabSlider
           label="Cartesian Grid Density"
@@ -644,9 +998,36 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           </div>
         )}
 
+        {graph.wormholes.length > 0 && (
+          <p className="font-mono text-[8.5px] leading-snug text-slate-500">
+            Click &amp; drag generator handles on canvas in Pan mode to select or move.
+          </p>
+        )}
+
         {/* Selected Generator Inspector */}
         {selectedGen && (
           <div className="flex flex-col gap-2.5 border-t border-slate-800/70 pt-2.5">
+            {/* Generator Name */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0 text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                Name
+              </span>
+              <input
+                type="text"
+                value={selectedGen.name}
+                maxLength={32}
+                aria-label="Generator Name"
+                placeholder="Generator name"
+                onChange={(e) =>
+                  updateGenerator(selectedGen.id, (gen) => ({
+                    ...gen,
+                    name: e.target.value,
+                  }))
+                }
+                className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-100 placeholder:text-slate-600 outline-none transition focus:border-cyan-500/70"
+              />
+            </div>
+
             {/* Field Potential Mode */}
             <div className="flex flex-col gap-1">
               <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
@@ -751,21 +1132,35 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
                 Position (Control Plane)
               </span>
               <LabSlider
-                label="X"
-                min={-5}
-                max={5}
+                label={`X (${axisDomains.x.label.trim() || 'X'})`}
+                min={Math.min(-8, Math.floor(selectedGen.mouthA.position[0]))}
+                max={Math.max(8, Math.ceil(selectedGen.mouthA.position[0]))}
                 step={0.05}
                 value={selectedGen.mouthA.position[0]}
-                display={selectedGen.mouthA.position[0].toFixed(2)}
+                display={formatAxisValue(
+                  simToReal(
+                    selectedGen.mouthA.position[0],
+                    DEFAULT_CALIBRATION_SPAN,
+                    axisDomains.x
+                  ),
+                  axisDomains.x
+                )}
                 onChange={(v) => updateSelectedPosition(0, v)}
               />
               <LabSlider
-                label="Y"
-                min={-5}
-                max={5}
+                label={`Y (${axisDomains.y.label.trim() || 'Y'})`}
+                min={Math.min(-8, Math.floor(selectedGen.mouthA.position[1]))}
+                max={Math.max(8, Math.ceil(selectedGen.mouthA.position[1]))}
                 step={0.05}
                 value={selectedGen.mouthA.position[1]}
-                display={selectedGen.mouthA.position[1].toFixed(2)}
+                display={formatAxisValue(
+                  simToReal(
+                    selectedGen.mouthA.position[1],
+                    DEFAULT_CALIBRATION_SPAN,
+                    axisDomains.y
+                  ),
+                  axisDomains.y
+                )}
                 onChange={(v) => updateSelectedPosition(1, v)}
               />
               <LabSlider
@@ -890,11 +1285,22 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
 
       {/* Footer note */}
       <p className="border-t border-slate-800/80 pt-2 font-mono text-[9px] leading-relaxed text-slate-500 tabular-nums">
-        {interactionMode === 'fire'
-          ? 'Click to drop · Drag to launch'
-          : 'Drag viewport to pan'}{' '}
-        · Scroll to zoom · Center ({controlCenter[0].toFixed(2)},{' '}
-        {controlCenter[1].toFixed(2)})
+        {interactionMode === 'brush'
+          ? 'Drag to groom target vectors'
+          : interactionMode === 'fire'
+            ? 'Click to drop · Drag to launch'
+            : 'Drag viewport to pan'}{' '}
+        · Scroll to zoom · Center (
+        {formatAxisValue(
+          simToReal(controlCenter[0], DEFAULT_CALIBRATION_SPAN, axisDomains.x),
+          axisDomains.x
+        )}
+        ,{' '}
+        {formatAxisValue(
+          simToReal(controlCenter[1], DEFAULT_CALIBRATION_SPAN, axisDomains.y),
+          axisDomains.y
+        )}
+        )
       </p>
     </aside>
   );

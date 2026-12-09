@@ -11,7 +11,7 @@ import {
   type MultiverseGraph,
 } from './wormholeMultiverse.ts';
 
-export type CatastropheInteractionMode = 'pan' | 'fire';
+export type CatastropheInteractionMode = 'pan' | 'fire' | 'brush';
 
 export interface ParticleTrailSample {
   x: number;
@@ -77,7 +77,7 @@ const CUSP_FORCE_MULTIPLIER = 2.6;
 const MAX_ACCEL_MAG = 28.0;
 const MAX_SPEED = 18.0;
 
-interface CompiledMouth {
+export interface CompiledMouth {
   key: string;
   wormholeId: string;
   universeIdx: number;
@@ -92,7 +92,7 @@ interface CompiledMouth {
   effectiveR: number;
 }
 
-function compileMouthsForUniverse(
+export function compileMouthsForUniverse(
   graph: MultiverseGraph,
   universeIdx: number
 ): CompiledMouth[] {
@@ -251,25 +251,22 @@ export interface CatastropheFieldEvaluation {
 }
 
 /**
- * Evaluates total 2D control-plane acceleration (ax, ay) and nearest throat SDF
- * at (x, y, z = 0) in the specified regime universe.
+ * Fast inner-loop 2D field evaluator using pre-compiled mouths (reused by both
+ * evalCatastropheField2D and the live inverse SDF solver).
  */
-export function evalCatastropheField2D(
-  graph: MultiverseGraph,
-  universeIdx: number,
+export function evalCompiledMouths2D(
+  mouths: readonly CompiledMouth[],
   x: number,
   y: number
 ): CatastropheFieldEvaluation {
-  const safeU = Math.max(0, Math.min(Math.max(0, graph.universes.length - 1), universeIdx));
-  const mouths = compileMouthsForUniverse(graph, safeU);
-
   let ax = 0;
   let ay = 0;
   let nearestMouth: CompiledMouth | null = null;
   let nearestGap = Infinity;
   let nearestOutwardN: [number, number, number] = [0, 0, 1];
 
-  for (const m of mouths) {
+  for (let i = 0; i < mouths.length; i++) {
+    const m = mouths[i];
     const sample = evalCompiledMouth(m, x, y, 0);
     ax += sample.accel[0];
     ay += sample.accel[1];
@@ -289,6 +286,21 @@ export function evalCatastropheField2D(
   }
 
   return { ax, ay, nearestMouth, nearestGap, nearestOutwardN };
+}
+
+/**
+ * Evaluates total 2D control-plane acceleration (ax, ay) and nearest throat SDF
+ * at (x, y, z = 0) in the specified regime universe.
+ */
+export function evalCatastropheField2D(
+  graph: MultiverseGraph,
+  universeIdx: number,
+  x: number,
+  y: number
+): CatastropheFieldEvaluation {
+  const safeU = Math.max(0, Math.min(Math.max(0, graph.universes.length - 1), universeIdx));
+  const mouths = compileMouthsForUniverse(graph, safeU);
+  return evalCompiledMouths2D(mouths, x, y);
 }
 
 let nextParticleId = 1;

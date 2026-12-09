@@ -9,6 +9,7 @@ import {
   type WormholeShapeId,
   type WormholeShapeName,
 } from './wormholeSdf.ts';
+import type { AxisDomain } from './catastropheDomain.ts';
 
 export type UniverseSkyMode = 'grid' | 'texture';
 
@@ -1851,13 +1852,16 @@ export type CatastropheLabPresetId =
   | 'liquidity-freeze'
   | 'triple-point'
   | 'capital-sink'
-  | 'butterfly-pocket';
+  | 'butterfly-pocket'
+  | 'au-housing-credit';
 
 export interface CatastrophePresetInfo {
   id: CatastropheLabPresetId;
   label: string;
   description: string;
   axisLabels: { x: string; y: string };
+  xAxis: AxisDomain;
+  yAxis: AxisDomain;
 }
 
 export const CATASTROPHE_PRESETS: readonly CatastrophePresetInfo[] = [
@@ -1866,42 +1870,65 @@ export const CATASTROPHE_PRESETS: readonly CatastrophePresetInfo[] = [
     label: 'Cusp Fold',
     description: 'Single asymmetric cubic shear pleating the manifold across a bifurcation cusp.',
     axisLabels: { x: 'Control α', y: 'Control β' },
+    xAxis: { label: 'Control α', unit: '', min: -4, max: 4, decimals: 2 },
+    yAxis: { label: 'Control β', unit: '', min: -4, max: 4, decimals: 2 },
   },
   {
     id: 'watershed-barrier',
     label: 'Watershed',
     description: 'Central repeller splitting trajectories into flanking fold basins.',
     axisLabels: { x: 'Control α', y: 'Control β' },
+    xAxis: { label: 'Control α', unit: '', min: -4, max: 4, decimals: 2 },
+    yAxis: { label: 'Control β', unit: '', min: -4, max: 4, decimals: 2 },
   },
   {
     id: 'multi-phase',
     label: 'Multi-Phase',
     description: 'Coupled cusp, repeller, and tetrahedral sink across three phase regimes.',
     axisLabels: { x: 'Control α', y: 'Control β' },
+    xAxis: { label: 'Control α', unit: '', min: -4, max: 4, decimals: 2 },
+    yAxis: { label: 'Control β', unit: '', min: -4, max: 4, decimals: 2 },
   },
   {
     id: 'liquidity-freeze',
     label: 'Liquidity Freeze',
     description: 'Tilted cusp cuboid coupled with an offset attractor demonstrating hysteresis.',
     axisLabels: { x: 'Interest Rates', y: 'Household Debt' },
+    xAxis: { label: 'Interest Rates', unit: '%', min: 0.0, max: 10.0, decimals: 2 },
+    yAxis: { label: 'Household Debt', unit: '% GDP', min: 40, max: 160, decimals: 0 },
   },
   {
     id: 'triple-point',
     label: 'Triple Point',
     description: 'Thin repeller meeting a cusp fold where three regimes converge at a critical point.',
     axisLabels: { x: 'Temperature', y: 'Pressure' },
+    xAxis: { label: 'Temperature', unit: '°C', min: 0, max: 400, decimals: 0 },
+    yAxis: { label: 'Pressure', unit: 'atm', min: 0, max: 250, decimals: 0 },
   },
   {
     id: 'capital-sink',
     label: 'Capital Sink',
     description: 'Strong central attractor partially shielded by an elongated repeller wall.',
     axisLabels: { x: 'Market Access', y: 'Regulation' },
+    xAxis: { label: 'Market Access', unit: 'idx', min: 0, max: 100, decimals: 1 },
+    yAxis: { label: 'Regulation', unit: 'idx', min: 0, max: 100, decimals: 1 },
   },
   {
     id: 'butterfly-pocket',
     label: 'Butterfly Pocket',
     description: 'Opposing cusp folds flanking a central octahedron attractor to form a trapped pocket.',
     axisLabels: { x: 'Polarization', y: 'Tension' },
+    xAxis: { label: 'Polarization', unit: '', min: -1.0, max: 1.0, decimals: 2 },
+    yAxis: { label: 'Tension', unit: 'idx', min: 0, max: 100, decimals: 0 },
+  },
+  {
+    id: 'au-housing-credit',
+    label: 'AU Housing Credit',
+    description:
+      'Low-rate chain-collateralization attractor countered by a high-rate serviceability barrier across the 2.5%–4.5% cash rate fold.',
+    axisLabels: { x: 'Cash Rate', y: 'Credit Flow (Inv / FHB)' },
+    xAxis: { label: 'Cash Rate', unit: '%', min: 0.25, max: 7.5, decimals: 2 },
+    yAxis: { label: 'Credit Flow (Inv / FHB)', unit: '$B/mo', min: 5.0, max: 40.0, decimals: 1 },
   },
 ];
 
@@ -2064,6 +2091,40 @@ export function createCatastropheLabGraph(
           gravityRatio: 1.1,
           mouthA: { universeId: 'R0', position: [-0.85, 0.2, 0], quaternion: qShield },
           mouthB: { universeId: 'R2', position: [-0.85, 0.2, 0], quaternion: qShield },
+        },
+      ],
+    };
+  }
+
+  if (preset === 'au-housing-credit') {
+    // Calibrated for Cash Rate [0.25%, 7.50%] on X ([-4, +4]) and Credit Flow [$5.0, $40.0B/mo] on Y:
+    // Attractor centered at x=-1.45 (~2.56% cash rate) for chain-collateralization,
+    // Serviceability Repeller wall at x=+0.55 (~4.37% cash rate) so the det J=0 fold sits in 2.5%–4.5%.
+    const qWall = quaternionFromEulerDeg(0, 0, -10);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Collateral Loop Sink',
+          shape: 0, // Sphere
+          fieldType: 0, // Attractor
+          radius: 0.84,
+          scale: [1.0, 1.0, 1.0],
+          gravityRatio: 1.45,
+          mouthA: { universeId: 'R0', position: [-1.45, 0.25, 0], quaternion: [0, 0, 0, 1] },
+          mouthB: { universeId: 'R1', position: [-1.45, 0.25, 0], quaternion: [0, 0, 0, 1] },
+        },
+        {
+          id: 'gen-2',
+          name: 'Serviceability Barrier',
+          shape: 1, // Elongated Cuboid
+          fieldType: 2, // Repeller
+          radius: 0.64,
+          scale: [0.38, 1.95, 0.9],
+          gravityRatio: 1.15,
+          mouthA: { universeId: 'R0', position: [0.55, -0.15, 0], quaternion: qWall },
+          mouthB: { universeId: 'R2', position: [0.55, -0.15, 0], quaternion: qWall },
         },
       ],
     };
