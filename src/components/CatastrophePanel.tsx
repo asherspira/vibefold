@@ -1,0 +1,901 @@
+import React, { useMemo } from 'react';
+import {
+  Crosshair,
+  EyeOff,
+  Grid,
+  Hand,
+  Layers,
+  MoveUpRight,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Waves,
+} from 'lucide-react';
+import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
+import {
+  CATASTROPHE_PRESETS,
+  createCatastropheGenerator,
+  eulerDegFromQuaternion,
+  MOUTH_FIELD_TYPES,
+  quaternionFromEulerDeg,
+  type CatastropheLabPresetId,
+  type MouthFieldType,
+  type MultiverseGraph,
+  type WormholeEdge,
+} from '../utils/wormholeMultiverse';
+import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
+
+export interface CatastropheLayersState {
+  cartesianGrid: boolean;
+  displacementVectors: boolean;
+  bifurcationFolds: boolean;
+  phaseRegimes: boolean;
+}
+
+export interface ControlAxisLabels {
+  x: string;
+  y: string;
+}
+
+interface CatastrophePanelProps {
+  visible: boolean;
+  graph: MultiverseGraph;
+  onChangeGraph: (next: MultiverseGraph) => void;
+  activePreset: CatastropheLabPresetId | 'custom';
+  onSelectPreset: (preset: CatastropheLabPresetId) => void;
+  selectedGeneratorId: string | null;
+  onSelectGenerator: (id: string | null) => void;
+  orthoScale: number;
+  onChangeOrthoScale: (scale: number) => void;
+  controlCenter: [number, number];
+  onResetControlView: () => void;
+  gridDensity: number;
+  onChangeGridDensity: (density: number) => void;
+  axisLabels: ControlAxisLabels;
+  onChangeAxisLabels: (labels: ControlAxisLabels) => void;
+  layers: CatastropheLayersState;
+  onChangeLayers: (layers: CatastropheLayersState) => void;
+  interactionMode: CatastropheInteractionMode;
+  onChangeInteractionMode: (mode: CatastropheInteractionMode) => void;
+  particlesRunning: boolean;
+  onToggleParticlesRunning: () => void;
+  particleCount: number;
+  onSpawnWavefront: () => void;
+  onClearParticles: () => void;
+  particleSpeed: number;
+  onChangeParticleSpeed: (speed: number) => void;
+  particleDamping: number;
+  onChangeParticleDamping: (damping: number) => void;
+  onToggleUi: () => void;
+}
+
+interface LabSliderProps {
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  display: string;
+  onChange: (value: number) => void;
+  accent?: 'cyan' | 'amber';
+}
+
+const LabSlider: React.FC<LabSliderProps> = ({
+  label,
+  min,
+  max,
+  step,
+  value,
+  display,
+  onChange,
+  accent = 'cyan',
+}) => (
+  <div className="flex flex-col gap-0.5">
+    <div className="flex items-center justify-between text-[10px]">
+      <span className="font-medium text-slate-300">{label}</span>
+      <span
+        className={`font-mono tabular-nums ${
+          accent === 'amber' ? 'text-amber-300' : 'text-cyan-300'
+        }`}
+      >
+        {display}
+      </span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      aria-label={label}
+      onChange={(e) => onChange(parseFloat(e.target.value))}
+      className={`h-1.5 w-full cursor-pointer ${
+        accent === 'amber' ? 'accent-amber-400' : 'accent-cyan-400'
+      }`}
+    />
+  </div>
+);
+
+export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
+  visible,
+  graph,
+  onChangeGraph,
+  activePreset,
+  onSelectPreset,
+  selectedGeneratorId,
+  onSelectGenerator,
+  orthoScale,
+  onChangeOrthoScale,
+  controlCenter,
+  onResetControlView,
+  gridDensity,
+  onChangeGridDensity,
+  axisLabels,
+  onChangeAxisLabels,
+  layers,
+  onChangeLayers,
+  interactionMode,
+  onChangeInteractionMode,
+  particlesRunning,
+  onToggleParticlesRunning,
+  particleCount,
+  onSpawnWavefront,
+  onClearParticles,
+  particleSpeed,
+  onChangeParticleSpeed,
+  particleDamping,
+  onChangeParticleDamping,
+  onToggleUi,
+}) => {
+  const selectedGen = useMemo<WormholeEdge | null>(() => {
+    if (graph.wormholes.length === 0) return null;
+    return (
+      graph.wormholes.find((w) => w.id === selectedGeneratorId) ??
+      graph.wormholes[0] ??
+      null
+    );
+  }, [graph.wormholes, selectedGeneratorId]);
+
+  const selectedEuler = useMemo<[number, number, number]>(() => {
+    if (!selectedGen) return [0, 0, 0];
+    return eulerDegFromQuaternion(selectedGen.mouthA.quaternion);
+  }, [selectedGen]);
+
+  const updateGenerator = (
+    id: string,
+    updater: (gen: WormholeEdge) => WormholeEdge
+  ) => {
+    onChangeGraph({
+      ...graph,
+      wormholes: graph.wormholes.map((w) => (w.id === id ? updater(w) : w)),
+    });
+  };
+
+  const handleAddGenerator = (fieldType: MouthFieldType) => {
+    const nextGen = createCatastropheGenerator(graph, fieldType);
+    onChangeGraph({
+      ...graph,
+      wormholes: [...graph.wormholes, nextGen],
+    });
+    onSelectGenerator(nextGen.id);
+  };
+
+  const handleDeleteGenerator = (id: string) => {
+    const remaining = graph.wormholes.filter((w) => w.id !== id);
+    onChangeGraph({
+      ...graph,
+      wormholes: remaining,
+    });
+    if (selectedGeneratorId === id) {
+      onSelectGenerator(remaining[0]?.id ?? null);
+    }
+  };
+
+  const updateSelectedPosition = (axis: 0 | 1 | 2, value: number) => {
+    if (!selectedGen) return;
+    updateGenerator(selectedGen.id, (gen) => {
+      const nextPos: [number, number, number] = [...gen.mouthA.position];
+      nextPos[axis] = value;
+      return {
+        ...gen,
+        mouthA: { ...gen.mouthA, position: nextPos },
+        mouthB: { ...gen.mouthB, position: [...nextPos] },
+      };
+    });
+  };
+
+  const updateSelectedEuler = (axis: 0 | 1 | 2, deg: number) => {
+    if (!selectedGen) return;
+    const nextEuler: [number, number, number] = [...selectedEuler];
+    nextEuler[axis] = deg;
+    const q = quaternionFromEulerDeg(nextEuler[0], nextEuler[1], nextEuler[2]);
+    updateGenerator(selectedGen.id, (gen) => ({
+      ...gen,
+      mouthA: { ...gen.mouthA, quaternion: q },
+      mouthB: { ...gen.mouthB, quaternion: [...q] },
+    }));
+  };
+
+  const updateSelectedScale = (axis: 0 | 1 | 2, value: number) => {
+    if (!selectedGen) return;
+    updateGenerator(selectedGen.id, (gen) => {
+      const nextScale: [number, number, number] = [...gen.scale];
+      nextScale[axis] = value;
+      return { ...gen, scale: nextScale };
+    });
+  };
+
+  const isPanned =
+    Math.abs(controlCenter[0]) > 0.01 ||
+    Math.abs(controlCenter[1]) > 0.01 ||
+    Math.abs(orthoScale - 4.0) > 0.01;
+
+  const activeFieldMeta =
+    MOUTH_FIELD_TYPES.find((f) => f.id === (selectedGen?.fieldType ?? 0)) ??
+    MOUTH_FIELD_TYPES[0];
+
+  return (
+    <aside
+      aria-label="Catastrophe Lab Controls"
+      className={`absolute left-4 top-4 z-10 flex max-h-[calc(100%-5.25rem)] w-80 max-w-[calc(100%-2rem)] flex-col gap-3 overflow-y-auto rounded-lg border border-slate-800 bg-[#080c14]/95 p-3.5 text-slate-100 transition-all duration-200 ${
+        visible
+          ? 'translate-x-0 opacity-100'
+          : 'pointer-events-none -translate-x-6 opacity-0'
+      }`}
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+        <div className="flex items-baseline gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-100">
+            Catastrophe Lab
+          </span>
+          <span className="font-mono text-[10px] text-cyan-400 tabular-nums">
+            {graph.wormholes.length} SDF
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleUi}
+          className="flex items-center gap-1.5 whitespace-nowrap rounded border border-slate-800 bg-slate-900/90 px-2 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-slate-700 hover:text-cyan-200"
+          title="Hide interface (Shift)"
+        >
+          <EyeOff className="h-3 w-3 text-slate-400" />
+          <span>Hide</span>
+          <kbd className="font-mono text-[9px] text-slate-400">Shift</kbd>
+        </button>
+      </div>
+
+      {/* Presets */}
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Manifold Presets
+          </span>
+          <span className="font-mono text-[9px] text-slate-500">
+            {activePreset === 'custom' ? 'Modified' : 'Calibrated'}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-1">
+          {CATASTROPHE_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => onSelectPreset(preset.id)}
+              title={`${preset.description} (${preset.axisLabels.x} × ${preset.axisLabels.y})`}
+              className={`truncate whitespace-nowrap rounded border px-2 py-1 text-left text-[10px] font-medium transition ${
+                activePreset === preset.id
+                  ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
+                  : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Particle Probes & Emitter */}
+      <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Particle Probes
+          </span>
+          <span className="font-mono text-[9px] text-cyan-400 tabular-nums">
+            {particleCount} active
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1">
+          <button
+            type="button"
+            onClick={() => onChangeInteractionMode('pan')}
+            className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-medium transition ${
+              interactionMode === 'pan'
+                ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Drag viewport to pan the control plane"
+          >
+            <Hand className="h-3 w-3 shrink-0" />
+            <span>Pan</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeInteractionMode('fire')}
+            className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-medium transition ${
+              interactionMode === 'fire'
+                ? 'border-amber-400/90 bg-amber-950/60 text-amber-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Click to drop a particle, or drag to slingshot with velocity"
+          >
+            <Crosshair className="h-3 w-3 shrink-0" />
+            <span>Fire Probe</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-[1fr_auto_auto] gap-1">
+          <button
+            type="button"
+            onClick={onSpawnWavefront}
+            className="flex items-center justify-center gap-1.5 whitespace-nowrap rounded border border-cyan-500/60 bg-cyan-950/45 px-2 py-1 text-[10px] font-medium text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-900/50"
+            title="Spawn 24 evenly spaced particles across the control plane (alternates line & ring)"
+          >
+            <Waves className="h-3 w-3 shrink-0 text-cyan-300" />
+            <span>Wavefront Burst</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleParticlesRunning}
+            className={`flex items-center justify-center rounded border px-2 py-1 text-[10px] font-medium transition ${
+              particlesRunning
+                ? 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-600'
+                : 'border-amber-500/70 bg-amber-950/50 text-amber-200 hover:border-amber-400'
+            }`}
+            title={particlesRunning ? 'Pause particle simulation' : 'Resume particle simulation'}
+            aria-label={particlesRunning ? 'Pause particles' : 'Play particles'}
+          >
+            {particlesRunning ? (
+              <Pause className="h-3 w-3" />
+            ) : (
+              <Play className="h-3 w-3" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onClearParticles}
+            disabled={particleCount === 0}
+            className="flex items-center justify-center rounded border border-slate-800 bg-slate-900/80 px-2 py-1 text-[10px] font-medium text-slate-400 transition hover:border-slate-700 hover:text-rose-300 disabled:opacity-40"
+            title="Clear all particles"
+            aria-label="Clear particles"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <LabSlider
+            label="Speed"
+            min={0.25}
+            max={2.5}
+            step={0.05}
+            value={particleSpeed}
+            display={`${particleSpeed.toFixed(2)}×`}
+            onChange={onChangeParticleSpeed}
+          />
+          <LabSlider
+            label="Damping"
+            min={0.05}
+            max={2.5}
+            step={0.05}
+            value={particleDamping}
+            display={particleDamping.toFixed(2)}
+            accent="amber"
+            onChange={onChangeParticleDamping}
+          />
+        </div>
+
+        <p className="font-mono text-[9px] leading-snug text-slate-500">
+          {interactionMode === 'fire'
+            ? 'Click to drop probe · Drag to slingshot · Trail snaps color on regime crossing'
+            : 'Switch to Fire Probe to click-drop or slingshot particles into the field'}
+        </p>
+      </div>
+
+      {/* Visual Layers */}
+      <div className="flex flex-col gap-1.5 border-t border-slate-800/90 pt-2.5">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          Visual Layers
+        </span>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() =>
+              onChangeLayers({ ...layers, cartesianGrid: !layers.cartesianGrid })
+            }
+            className={`flex items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+              layers.cartesianGrid
+                ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-100'
+                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            <Grid className="h-3 w-3 shrink-0" />
+            <span>Cartesian Grid</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onChangeLayers({
+                ...layers,
+                displacementVectors: !layers.displacementVectors,
+              })
+            }
+            className={`flex items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+              layers.displacementVectors
+                ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-100'
+                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            <MoveUpRight className="h-3 w-3 shrink-0" />
+            <span>Vector Field</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onChangeLayers({
+                ...layers,
+                bifurcationFolds: !layers.bifurcationFolds,
+              })
+            }
+            className={`flex items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+              layers.bifurcationFolds
+                ? 'border-amber-500/80 bg-amber-950/50 text-amber-100'
+                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            <Sparkles className="h-3 w-3 shrink-0" />
+            <span>Folds (det J=0)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onChangeLayers({ ...layers, phaseRegimes: !layers.phaseRegimes })
+            }
+            className={`flex items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+              layers.phaseRegimes
+                ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-100'
+                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            <Layers className="h-3 w-3 shrink-0" />
+            <span>Phase Regimes</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Control Space */}
+      <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Control Space
+          </span>
+          {isPanned && (
+            <button
+              type="button"
+              onClick={onResetControlView}
+              className="flex items-center gap-1 whitespace-nowrap font-mono text-[9px] text-cyan-400 transition hover:text-cyan-200"
+            >
+              <RotateCcw className="h-2.5 w-2.5" />
+              <span>Reset View</span>
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <label className="flex flex-col gap-0.5">
+            <span className="font-mono text-[9px] uppercase text-slate-400">
+              X Variable
+            </span>
+            <input
+              type="text"
+              value={axisLabels.x}
+              maxLength={24}
+              onChange={(e) =>
+                onChangeAxisLabels({ ...axisLabels, x: e.target.value })
+              }
+              className="rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none transition focus:border-cyan-500/70"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5">
+            <span className="font-mono text-[9px] uppercase text-slate-400">
+              Y Variable
+            </span>
+            <input
+              type="text"
+              value={axisLabels.y}
+              maxLength={24}
+              onChange={(e) =>
+                onChangeAxisLabels({ ...axisLabels, y: e.target.value })
+              }
+              className="rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none transition focus:border-cyan-500/70"
+            />
+          </label>
+        </div>
+
+        <LabSlider
+          label="Control Span (Ortho Scale)"
+          min={1.2}
+          max={9.0}
+          step={0.05}
+          value={orthoScale}
+          display={`±${orthoScale.toFixed(2)}`}
+          onChange={onChangeOrthoScale}
+        />
+
+        <LabSlider
+          label="Cartesian Grid Density"
+          min={0.5}
+          max={4.0}
+          step={0.1}
+          value={gridDensity}
+          display={`${gridDensity.toFixed(1)} /u`}
+          onChange={onChangeGridDensity}
+        />
+      </div>
+
+      {/* Fold Generators (SDFs) */}
+      <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Fold Generators
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => handleAddGenerator(1)}
+              className="flex items-center gap-0.5 whitespace-nowrap rounded border border-amber-500/50 bg-amber-950/40 px-1.5 py-0.5 text-[9px] font-medium text-amber-200 transition hover:border-amber-400"
+              title="Add Cusp / Fold Shear generator"
+            >
+              <Plus className="h-2.5 w-2.5" />
+              <span>Cusp</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAddGenerator(2)}
+              className="flex items-center gap-0.5 whitespace-nowrap rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] font-medium text-slate-200 transition hover:border-cyan-500/60"
+              title="Add Repeller / Barrier generator"
+            >
+              <Plus className="h-2.5 w-2.5" />
+              <span>Barrier</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAddGenerator(0)}
+              className="flex items-center gap-0.5 whitespace-nowrap rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] font-medium text-slate-200 transition hover:border-cyan-500/60"
+              title="Add Attractor / Sink generator"
+            >
+              <Plus className="h-2.5 w-2.5" />
+              <span>Sink</span>
+            </button>
+          </div>
+        </div>
+
+        {graph.wormholes.length === 0 ? (
+          <p className="font-mono text-[10px] leading-relaxed text-slate-500">
+            No active generators — control plane is flat (det J = 1.00). Add a
+            Cusp, Barrier, or Sink above.
+          </p>
+        ) : (
+          <div className="flex flex-col gap-1">
+            {graph.wormholes.map((gen) => {
+              const isSelected = selectedGen?.id === gen.id;
+              const ft = gen.fieldType ?? 0;
+              const fieldCode = ft === 1 ? 'CUSP' : ft === 2 ? 'BARR' : 'SINK';
+              return (
+                <div
+                  key={gen.id}
+                  className={`flex items-center justify-between gap-1 rounded border px-2 py-1 text-[10px] transition ${
+                    isSelected
+                      ? 'border-cyan-500/80 bg-cyan-950/40 text-slate-100'
+                      : 'border-slate-800/90 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectGenerator(gen.id)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
+                    <span
+                      className={`font-mono text-[9px] font-semibold ${
+                        ft === 1
+                          ? 'text-amber-300'
+                          : ft === 2
+                            ? 'text-rose-300'
+                            : 'text-cyan-300'
+                      }`}
+                    >
+                      {fieldCode}
+                    </span>
+                    <span className="truncate font-medium">{gen.name}</span>
+                    <span className="ml-auto shrink-0 font-mono text-[9px] text-slate-500 tabular-nums">
+                      →{gen.mouthB.universeId}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteGenerator(gen.id)}
+                    className="rounded p-0.5 text-slate-500 transition hover:bg-slate-800 hover:text-rose-300"
+                    title="Remove generator"
+                    aria-label={`Remove ${gen.name}`}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Selected Generator Inspector */}
+        {selectedGen && (
+          <div className="flex flex-col gap-2.5 border-t border-slate-800/70 pt-2.5">
+            {/* Field Potential Mode */}
+            <div className="flex flex-col gap-1">
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                Potential Field
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                {MOUTH_FIELD_TYPES.map((ft) => {
+                  const active = (selectedGen.fieldType ?? 0) === ft.id;
+                  return (
+                    <button
+                      key={ft.id}
+                      type="button"
+                      onClick={() =>
+                        updateGenerator(selectedGen.id, (gen) => ({
+                          ...gen,
+                          fieldType: ft.id,
+                        }))
+                      }
+                      title={ft.description}
+                      className={`whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+                        active
+                          ? ft.id === 1
+                            ? 'border-amber-400/90 bg-amber-950/60 text-amber-100'
+                            : 'border-cyan-400/80 bg-cyan-950/60 text-cyan-100'
+                          : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      {ft.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[9px] leading-snug text-slate-500">
+                {activeFieldMeta.description}
+              </p>
+            </div>
+
+            {/* SDF Geometry */}
+            <div className="flex flex-col gap-1">
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                SDF Geometry
+              </span>
+              <div className="grid grid-cols-4 gap-1">
+                {WORMHOLE_SHAPES.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() =>
+                      updateGenerator(selectedGen.id, (gen) => ({
+                        ...gen,
+                        shape: s.id as WormholeShapeId,
+                      }))
+                    }
+                    className={`truncate rounded border px-1 py-1 text-[9px] font-medium transition ${
+                      selectedGen.shape === s.id
+                        ? 'border-cyan-400/80 bg-cyan-950/60 text-cyan-100'
+                        : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                    }`}
+                    title={s.label}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Distortion Strength & Radius */}
+            <LabSlider
+              label="Distortion Strength"
+              min={0}
+              max={2.0}
+              step={0.02}
+              value={selectedGen.gravityRatio}
+              display={selectedGen.gravityRatio.toFixed(2)}
+              accent="amber"
+              onChange={(val) =>
+                updateGenerator(selectedGen.id, (gen) => ({
+                  ...gen,
+                  gravityRatio: val,
+                }))
+              }
+            />
+
+            <LabSlider
+              label="Throat Radius"
+              min={0.2}
+              max={2.2}
+              step={0.02}
+              value={selectedGen.radius}
+              display={selectedGen.radius.toFixed(2)}
+              onChange={(val) =>
+                updateGenerator(selectedGen.id, (gen) => ({
+                  ...gen,
+                  radius: val,
+                }))
+              }
+            />
+
+            {/* Position (X, Y, Z) */}
+            <div className="flex flex-col gap-1.5 border-t border-slate-800/60 pt-2">
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                Position (Control Plane)
+              </span>
+              <LabSlider
+                label="X"
+                min={-5}
+                max={5}
+                step={0.05}
+                value={selectedGen.mouthA.position[0]}
+                display={selectedGen.mouthA.position[0].toFixed(2)}
+                onChange={(v) => updateSelectedPosition(0, v)}
+              />
+              <LabSlider
+                label="Y"
+                min={-5}
+                max={5}
+                step={0.05}
+                value={selectedGen.mouthA.position[1]}
+                display={selectedGen.mouthA.position[1].toFixed(2)}
+                onChange={(v) => updateSelectedPosition(1, v)}
+              />
+              <LabSlider
+                label="Z Depth"
+                min={-2.5}
+                max={2.5}
+                step={0.05}
+                value={selectedGen.mouthA.position[2]}
+                display={selectedGen.mouthA.position[2].toFixed(2)}
+                onChange={(v) => updateSelectedPosition(2, v)}
+              />
+            </div>
+
+            {/* Orientation (Yaw, Pitch, Roll) */}
+            <div className="flex flex-col gap-1.5 border-t border-slate-800/60 pt-2">
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                Orientation (Shear Axis)
+              </span>
+              <LabSlider
+                label="Roll (XY Plane)"
+                min={-180}
+                max={180}
+                step={1}
+                value={Math.round(selectedEuler[2])}
+                display={`${Math.round(selectedEuler[2])}°`}
+                onChange={(v) => updateSelectedEuler(2, v)}
+              />
+              <LabSlider
+                label="Yaw"
+                min={-180}
+                max={180}
+                step={1}
+                value={Math.round(selectedEuler[0])}
+                display={`${Math.round(selectedEuler[0])}°`}
+                onChange={(v) => updateSelectedEuler(0, v)}
+              />
+              <LabSlider
+                label="Pitch"
+                min={-180}
+                max={180}
+                step={1}
+                value={Math.round(selectedEuler[1])}
+                display={`${Math.round(selectedEuler[1])}°`}
+                onChange={(v) => updateSelectedEuler(1, v)}
+              />
+            </div>
+
+            {/* Anisotropic Scale */}
+            <div className="flex flex-col gap-1.5 border-t border-slate-800/60 pt-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                  Anisotropic Scale
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateGenerator(selectedGen.id, (gen) => ({
+                      ...gen,
+                      scale: [1, 1, 1],
+                    }))
+                  }
+                  className="font-mono text-[9px] text-slate-500 transition hover:text-cyan-300"
+                >
+                  1:1:1
+                </button>
+              </div>
+              <LabSlider
+                label="Scale X"
+                min={0.3}
+                max={2.4}
+                step={0.05}
+                value={selectedGen.scale[0]}
+                display={selectedGen.scale[0].toFixed(2)}
+                onChange={(v) => updateSelectedScale(0, v)}
+              />
+              <LabSlider
+                label="Scale Y"
+                min={0.3}
+                max={2.4}
+                step={0.05}
+                value={selectedGen.scale[1]}
+                display={selectedGen.scale[1].toFixed(2)}
+                onChange={(v) => updateSelectedScale(1, v)}
+              />
+              <LabSlider
+                label="Scale Z"
+                min={0.3}
+                max={2.4}
+                step={0.05}
+                value={selectedGen.scale[2]}
+                display={selectedGen.scale[2].toFixed(2)}
+                onChange={(v) => updateSelectedScale(2, v)}
+              />
+            </div>
+
+            {/* Target Phase Regime */}
+            <div className="flex items-center justify-between gap-2 border-t border-slate-800/60 pt-2">
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                Target Phase Regime
+              </span>
+              <select
+                value={selectedGen.mouthB.universeId}
+                onChange={(e) =>
+                  updateGenerator(selectedGen.id, (gen) => ({
+                    ...gen,
+                    mouthB: { ...gen.mouthB, universeId: e.target.value },
+                  }))
+                }
+                aria-label="Target Phase Regime"
+                className="rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-[10px] text-slate-200 outline-none focus:border-cyan-500/70"
+              >
+                {graph.universes.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.id} — {u.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Footer note */}
+      <p className="border-t border-slate-800/80 pt-2 font-mono text-[9px] leading-relaxed text-slate-500 tabular-nums">
+        {interactionMode === 'fire'
+          ? 'Click to drop · Drag to launch'
+          : 'Drag viewport to pan'}{' '}
+        · Scroll to zoom · Center ({controlCenter[0].toFixed(2)},{' '}
+        {controlCenter[1].toFixed(2)})
+      </p>
+    </aside>
+  );
+};

@@ -30,6 +30,11 @@ uniform vec4 uCameraQuat;
 uniform int uMaxSteps;
 uniform int uMaxCrossings;
 uniform int uDiagnosticMode; // 0 = normal, 1 = diagnostic view, 2 = raw RGBA float data
+uniform int uAppMode;        // 0 = Wormhole Explorer, 1 = Catastrophe Lab
+uniform float uOrthoScale;   // Catastrophe Lab half-height in control-plane units
+uniform vec2 uControlCenter; // Catastrophe Lab 2D control-plane pan center
+uniform float uControlGridDensity; // Catastrophe Lab Cartesian grid lines per unit
+uniform vec4 uCatastropheLayers;   // (cartesianGrid, displacementVectors, bifurcationFolds, phaseRegimes)
 uniform int uStartUniverse;
 uniform int uUniverseCount;
 uniform int uMouthCount;
@@ -68,6 +73,7 @@ struct MouthParams {
   vec4 quat;
   vec3 scale;
   int shape;
+  int fieldType; // 0 = Attractor, 1 = Cusp / Fold Shear, 2 = Repeller
   float gravityRatio;
   int universeIdx;
   int destUniverseIdx;
@@ -119,7 +125,9 @@ MouthParams fetchMouth(int mIdx) {
   m.radius = max(t0.w, 0.001);
   m.quat = t1;
   m.scale = max(t2.xyz, vec3(0.05));
-  m.shape = int(floor(t2.w + 0.5));
+  int packedShapeField = int(floor(t2.w + 0.5));
+  m.fieldType = packedShapeField / 16;
+  m.shape = packedShapeField - m.fieldType * 16;
   m.gravityRatio = t3.x;
   m.universeIdx = int(floor(t3.y + 0.5));
   m.destUniverseIdx = int(floor(t3.z + 0.5));
@@ -299,6 +307,48 @@ void evalMouthField(
   }
 }
 
+// Evaluates mouth distortion acceleration according to m.fieldType:
+//   0 = Attractor / Sink (existing inverse-square pull along -outwardN)
+//   1 = Cusp / Fold Shear (asymmetric Whitney-cusp cubic shear aligned to m.quat & m.scale)
+//   2 = Repeller / Barrier (inverted acceleration along +outwardN splitting flow across a ridge)
+vec3 evalMouthAccel(
+  MouthParams m,
+  vec3 localPos,
+  vec3 outwardN,
+  float gap,
+  float effectiveR
+) {
+  if (m.fieldType == 1) {
+    vec3 lp = localPos / max(m.radius * m.scale, vec3(0.05));
+    float r2 = dot(lp, lp);
+    float env = exp(-0.36 * r2);
+    float sdfMod = 1.0 / (1.0 + max(gap, 0.0) / max(effectiveR * 1.75, 0.1));
+    // Asymmetric cubic cusp shear in mouth-local XY plane:
+    // F_x = -(x^3 + 1.35 * y * x) + 0.65 * y, F_y = -0.55 * x^2 + 0.25 * x * y
+    vec3 localShear = vec3(
+      -(lp.x * lp.x * lp.x + 1.35 * lp.y * lp.x) + 0.65 * lp.y,
+      -0.55 * lp.x * lp.x + 0.25 * lp.x * lp.y,
+      0.0
+    );
+    float shearLen = length(localShear);
+    localShear /= (1.0 + 0.12 * shearLen);
+    vec3 worldShear = quatRotate(m.quat, localShear);
+    float strength = 0.32 * m.gravityRatio * (LIGHT_SPEED * LIGHT_SPEED) / max(m.radius, 0.1);
+    return worldShear * (strength * env * sdfMod);
+  }
+
+  float shell = effectiveR * 0.1;
+  float gravityScale = m.radius * LIGHT_SPEED * LIGHT_SPEED;
+  float denom = gap + m.radius * m.gravityRatio;
+  float safe = max(denom, shell);
+  float amount = m.gravityRatio / safe;
+  float accelMag = gravityScale * amount * amount;
+  if (m.fieldType == 2) {
+    return outwardN * accelMag;
+  }
+  return -outwardN * accelMag;
+}
+
 vec2 directionToEquirect(vec3 dir, vec2 rot) {
   // Sample R^{-1} dir for a sky rotated by Rx(pitch) then Ry(yaw).
   // Both axes use the inverse: Rx(-pitch) first, then Ry(-yaw).
@@ -457,14 +507,125 @@ vec3 sampleUniverse(vec3 dir, int uIdx) {
   return sampleSkyLayer(uv, u.texLayer, u.isHdr, u.exposure);
 }
 
+float sdSegment2d(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a;
+  vec2 ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+
+// Distinct analytical phase-regime palette for Catastrophe Lab multi-sheeted regions.
+vec3 catastropheRegimeColor(int universeIdx, int crossings, float signedRatio2d, bool hitBounceCap) {
+  if (hitBounceCap) {
+    return vec3(0.025, 0.028, 0.036);
+  }
+  if (universeIdx == 0 && crossings == 0) {
+    // Baseline obsidian canvas with subtle violet-slate shading on folded (det J < 0) sheets
+    vec3 flatSheet = vec3(0.032, 0.044, 0.068);
+    vec3 foldedSheet = vec3(0.115, 0.064, 0.145);
+    return signedRatio2d < 0.0 ? foldedSheet : flatSheet;
+  }
+  int idx = universeIdx - (universeIdx / 6) * 6;
+  vec3 base;
+  if (idx == 0) base = vec3(0.08, 0.16, 0.24);
+  else if (idx == 1) base = vec3(0.05, 0.20, 0.24);
+  else if (idx == 2) base = vec3(0.24, 0.14, 0.06);
+  else if (idx == 3) base = vec3(0.06, 0.21, 0.14);
+  else if (idx == 4) base = vec3(0.23, 0.08, 0.14);
+  else base = vec3(0.16, 0.12, 0.26);
+
+  float depthShift = clamp(float(max(crossings - 1, 0)) * 0.12, 0.0, 0.36);
+  vec3 tinted = mix(base, base * 1.45 + vec3(0.04), depthShift);
+  if (signedRatio2d < 0.0) {
+    tinted = mix(tinted, tinted * 1.25 + vec3(0.05, 0.02, 0.05), 0.45);
+  }
+  return tinted;
+}
+
+vec3 evalCartesianGrid(
+  vec2 finalXY,
+  vec2 dFinalX,
+  vec2 dFinalY,
+  float density,
+  vec3 baseCol
+) {
+  float safeDensity = max(density, 0.25);
+  vec2 gCoord = finalXY * safeDensity;
+  vec2 gDeriv = max(abs(dFinalX * safeDensity) + abs(dFinalY * safeDensity), vec2(1e-5));
+
+  vec2 gridDist = abs(fract(gCoord - 0.5) - 0.5) / gDeriv;
+  float lineX = 1.0 - smoothstep(0.45, 1.35, gridDist.x);
+  float lineY = 1.0 - smoothstep(0.45, 1.35, gridDist.y);
+
+  // Softly fade moire where manifold folds compress cells below ~2px
+  lineX *= 1.0 - smoothstep(0.32, 0.72, gDeriv.x);
+  lineY *= 1.0 - smoothstep(0.32, 0.72, gDeriv.y);
+
+  // Calibrated origin axes (final x = 0, final y = 0)
+  vec2 axisDeriv = max(abs(dFinalX) + abs(dFinalY), vec2(1e-5));
+  float axisX = 1.0 - smoothstep(0.65, 1.75, abs(finalXY.x) / axisDeriv.x);
+  float axisY = 1.0 - smoothstep(0.65, 1.75, abs(finalXY.y) / axisDeriv.y);
+
+  vec3 col = baseCol;
+  col = mix(col, vec3(0.24, 0.48, 0.64), lineX * 0.65);
+  col = mix(col, vec3(0.36, 0.42, 0.68), lineY * 0.58);
+  col = mix(col, vec3(0.58, 0.80, 0.94), max(axisX, axisY) * 0.82);
+  return col;
+}
+
+// Procedural 2D displacement arrow overlay in control space: returns vec2(alpha, normalizedMag).
+vec2 evalDisplacementArrow(vec2 startXY, vec2 disp, float orthoScale, float pixelWorld) {
+  float dLen = length(disp);
+  float magNorm = clamp(dLen / max(orthoScale * 0.65, 0.25), 0.0, 1.0);
+  if (dLen < 1e-4) return vec2(0.0, 0.0);
+
+  float cellSize = max(orthoScale / 6.5, 0.12);
+  vec2 local = (fract(startXY / cellSize + 0.5) - 0.5) * cellSize;
+  vec2 dir = disp / dLen;
+  vec2 perp = vec2(-dir.y, dir.x);
+  vec2 q = vec2(dot(local, dir), dot(local, perp));
+
+  float shaftHalf = cellSize * mix(0.11, 0.36, smoothstep(0.02, 0.75, magNorm));
+  float headLen = cellSize * 0.13;
+  float headHalfW = cellSize * 0.085;
+
+  float dShaft = sdSegment2d(q, vec2(-shaftHalf, 0.0), vec2(shaftHalf, 0.0));
+  vec2 tip = vec2(shaftHalf, 0.0);
+  float dBarb1 = sdSegment2d(q, tip, tip + vec2(-headLen, headHalfW));
+  float dBarb2 = sdSegment2d(q, tip, tip + vec2(-headLen, -headHalfW));
+  float dArrow = min(dShaft, min(dBarb1, dBarb2));
+
+  float strokeHalf = max(pixelWorld * 0.85, cellSize * 0.024);
+  float aa = max(pixelWorld * 1.15, cellSize * 0.02);
+  float alpha = (1.0 - smoothstep(strokeHalf, strokeHalf + aa, dArrow)) * smoothstep(0.015, 0.08, magNorm);
+  return vec2(alpha, magNorm);
+}
+
 void main() {
   vec2 p = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
   p.x *= uResolution.x / max(uResolution.y, 1.0);
-  vec3 camRayRaw = vec3(p * TAN_HALF_FOV, -1.0);
-  vec3 ray = normalize(camRayRaw);
-  ray = quatRotate(normalize(uCameraQuat), ray);
 
-  vec3 position = uCameraPos;
+  const float ORTHO_START_Z = 4.0;
+  const float ORTHO_END_Z = -4.0;
+  float orthoScale = max(uOrthoScale, 0.25);
+
+  vec3 camRayRaw = vec3(p * TAN_HALF_FOV, -1.0);
+  vec3 ray;
+  vec3 position;
+  vec3 startPos;
+
+  if (uAppMode == 1) {
+    // Catastrophe Lab: orthographic parallel rays mapping screen (X, Y) linearly to control plane
+    startPos = vec3(p.x * orthoScale + uControlCenter.x, p.y * orthoScale + uControlCenter.y, ORTHO_START_Z);
+    position = startPos;
+    ray = vec3(0.0, 0.0, -1.0);
+  } else {
+    ray = normalize(camRayRaw);
+    ray = quatRotate(normalize(uCameraQuat), ray);
+    position = uCameraPos;
+    startPos = uCameraPos;
+  }
+
   int currentUniverse = clamp(uStartUniverse, 0, max(uUniverseCount - 1, 0));
   UniverseParams activeU = fetchUniverse(currentUniverse);
 
@@ -473,21 +634,24 @@ void main() {
   bool hitBounceCap = false;
   int lastExitedMouth = -1;
   int exitGuardSteps = 0;
+  bool hitOrthoPlane = false;
+  vec3 finalPos = position;
 
   for (int i = 0; i < 150; i++) {
     if (i >= uMaxSteps || uMouthCount <= 0 || activeU.mouthCount <= 0) break;
 
-    // Cluster escape: stop integrating once outbound well past every mouth in this universe.
-    // For a single-mouth universe, clusterCenter == mouth.center and clusterRadius == maxExtent.
-    vec3 clusterOffset = position - activeU.clusterCenter;
-    float clusterDist = length(clusterOffset);
-    vec3 fromCluster = clusterDist > 1e-4 ? clusterOffset / clusterDist : vec3(0.0, 0.0, 1.0);
-    if (dot(ray, fromCluster) > 0.05 && clusterDist > max(activeU.clusterRadius, 0.001) * 16.0) {
-      break;
+    // Cluster escape (Explorer mode only): stop integrating once outbound well past every mouth.
+    if (uAppMode == 0) {
+      vec3 clusterOffset = position - activeU.clusterCenter;
+      float clusterDist = length(clusterOffset);
+      vec3 fromCluster = clusterDist > 1e-4 ? clusterOffset / clusterDist : vec3(0.0, 0.0, 1.0);
+      if (dot(ray, fromCluster) > 0.05 && clusterDist > max(activeU.clusterRadius, 0.001) * 16.0) {
+        break;
+      }
     }
 
     int localMouthCount = min(activeU.mouthCount, MAX_MOUTHS_PER_UNIVERSE);
-    bool allowFar = localMouthCount > 1;
+    bool allowFar = (uAppMode == 0) && (localMouthCount > 1);
 
     int hitMouthIdx = -1;
     MouthParams hitMouth;
@@ -499,9 +663,9 @@ void main() {
     float hitGap = 1e9;
 
     vec3 accel1 = vec3(0.0);
-    float dt = 1e9;
+    float dt = uAppMode == 1 ? 0.72 : 1e9;
 
-    // Pass 1: evaluate all mouths in the current universe for crossing + gravity + safe dt
+    // Pass 1: evaluate all mouths in the current universe for crossing + potential + safe dt
     for (int k = 0; k < MAX_MOUTHS_PER_UNIVERSE; k++) {
       if (k >= localMouthCount) break;
       int mIdx = activeU.mouthOffset + k;
@@ -519,7 +683,7 @@ void main() {
       evalMouthField(
         m,
         position,
-        allowFar,
+        allowFar && (m.fieldType == 0),
         gap,
         outwardN,
         localPos,
@@ -547,18 +711,14 @@ void main() {
         }
       }
 
-      // Per-mouth adaptive step size and gravitational acceleration
-      float shell = effectiveR * 0.1;
-      float gravityScale = m.radius * LIGHT_SPEED * LIGHT_SPEED;
+      // Per-mouth adaptive step size and field acceleration
       float scale = max(dist, effectiveR);
       float scaled = effectiveR * clamp(0.18 * scale / effectiveR, 0.05, 1.1);
       float legacy = clamp(0.18 * scale, 0.05, 1.1);
       float dtM = max(max(scaled, legacy), effectiveR * 0.015);
 
-      float denom = gap + m.radius * m.gravityRatio;
-      float safe = max(denom, shell);
-      float amount = m.gravityRatio / safe;
-      float accelMag = gravityScale * amount * amount;
+      vec3 accelM = evalMouthAccel(m, localPos, outwardN, gap, effectiveR);
+      float accelMag = length(accelM);
 
       float bend = accelMag * dtM / LIGHT_SPEED;
       if (bend > 0.35) dtM *= 0.35 / bend;
@@ -569,7 +729,7 @@ void main() {
       }
 
       dt = min(dt, dtM);
-      accel1 += -outwardN * accelMag;
+      accel1 += accelM;
     }
 
     if (hitMouthIdx >= 0) {
@@ -606,9 +766,19 @@ void main() {
     } else {
       if (exitGuardSteps > 0) exitGuardSteps -= 1;
 
+      vec3 prevPos = position;
+
       // Velocity Verlet kick, then evaluate second-half multi-body acceleration
       vec3 velocity = ray * LIGHT_SPEED + 0.5 * accel1 * dt;
       position += velocity * dt;
+
+      if (uAppMode == 1 && position.z <= ORTHO_END_Z) {
+        float dz = position.z - prevPos.z;
+        float tHit = abs(dz) > 1e-6 ? clamp((ORTHO_END_Z - prevPos.z) / dz, 0.0, 1.0) : 1.0;
+        finalPos = mix(prevPos, position, tHit);
+        hitOrthoPlane = true;
+        break;
+      }
 
       vec3 accel2 = vec3(0.0);
       for (int k = 0; k < MAX_MOUTHS_PER_UNIVERSE; k++) {
@@ -628,7 +798,7 @@ void main() {
         evalMouthField(
           m,
           position,
-          allowFar,
+          allowFar && (m.fieldType == 0),
           gap2,
           n2,
           lp2,
@@ -639,12 +809,7 @@ void main() {
           exact2
         );
 
-        float shell2 = effR2 * 0.1;
-        float gravityScale2 = m.radius * LIGHT_SPEED * LIGHT_SPEED;
-        float denom2 = gap2 + m.radius * m.gravityRatio;
-        float safe2 = max(denom2, shell2);
-        float amount2 = m.gravityRatio / safe2;
-        accel2 += -n2 * gravityScale2 * amount2 * amount2;
+        accel2 += evalMouthAccel(m, lp2, n2, gap2, effR2);
       }
 
       velocity += 0.5 * accel2 * dt;
@@ -653,6 +818,82 @@ void main() {
     }
   }
 
+  // Catastrophe Lab (uAppMode == 1): orthographic 2D control-space manifold & bifurcation render
+  if (uAppMode == 1) {
+    if (!hitOrthoPlane) {
+      if (ray.z < -0.05 && position.z > ORTHO_END_Z) {
+        float tRem = min((ORTHO_END_Z - position.z) / ray.z, 12.0);
+        finalPos = position + ray * tRem;
+      } else {
+        finalPos = position;
+      }
+    }
+
+    // Evaluate all screen-space derivatives unconditionally in uniform control flow
+    vec2 dFinalX = dFdx(finalPos.xy);
+    vec2 dFinalY = dFdy(finalPos.xy);
+    float detJ2d = dFinalX.x * dFinalY.y - dFinalY.x * dFinalX.y;
+
+    float pixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
+    float baselineDet2d = pixelWorld * pixelWorld;
+    float signedRatio2d = detJ2d / max(baselineDet2d, 1e-12);
+
+    float absRatio2d = abs(signedRatio2d);
+    float foldMetric2d = clamp(absRatio2d / (absRatio2d + 0.22), 0.0, 1.0);
+
+    float topoState2d = hitBounceCap
+      ? -1.0
+      : float(currentUniverse) + float(crossings) / float(maxCrossings);
+    float topoJump2d = fwidth(topoState2d);
+    float detSign2d = signedRatio2d >= 0.0 ? 1.0 : -1.0;
+    float detSignJump2d = fwidth(detSign2d);
+
+    bool isTopoSeam2d = (topoJump2d > 1e-4) || hitBounceCap;
+    float parityEdge2d = (!isTopoSeam2d && detSignJump2d > 0.5) ? 1.0 : 0.0;
+
+    // 1. Base / Phase Regime Shading
+    vec3 col = uCatastropheLayers.w > 0.5
+      ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, hitBounceCap)
+      : vec3(0.032, 0.044, 0.068);
+
+    // Subtle flow-magnitude undertone when Displacement Vectors layer is active
+    vec2 disp = finalPos.xy - startPos.xy;
+    vec2 arrowInfo = evalDisplacementArrow(startPos.xy, disp, orthoScale, pixelWorld);
+    if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) {
+      col = mix(col, col + vec3(0.015, 0.065, 0.095), arrowInfo.y * 0.45);
+    }
+
+    // 2. Flat Cartesian Output Grid evaluated directly on finalPos.xy
+    if (uCatastropheLayers.x > 0.5) {
+      col = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, col);
+    }
+
+    // Crisp phase-transition boundary hairline between crossed sheets
+    if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
+      col = mix(col, vec3(0.62, 0.92, 0.98), 0.72);
+    }
+
+    // 3. Procedural 2D Displacement Vector Field Overlay
+    if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d && arrowInfo.x > 0.001) {
+      vec3 arrowCol = mix(vec3(0.08, 0.80, 0.94), vec3(0.98, 0.68, 0.18), arrowInfo.y);
+      col = mix(col, arrowCol, arrowInfo.x * 0.88);
+    }
+
+    // 4. Bifurcation Fold Curves (det J = 0)
+    if (uCatastropheLayers.z > 0.5) {
+      float foldGlow2d = isTopoSeam2d ? 0.0 : (1.0 - smoothstep(0.0, 0.14, foldMetric2d));
+      float foldCore2d = isTopoSeam2d
+        ? 0.0
+        : max(1.0 - smoothstep(0.0, 0.038, foldMetric2d), parityEdge2d * 0.92);
+      col = mix(col, vec3(0.98, 0.58, 0.12), foldGlow2d * 0.82);
+      col = mix(col, vec3(1.0, 0.97, 0.88), foldCore2d);
+    }
+
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+
+  // Wormhole Explorer (uAppMode == 0): exact existing perspective pipeline
   if (uDiagnosticMode == 0) {
     vec3 color = sampleUniverse(ray, currentUniverse);
     if (hitBounceCap) {

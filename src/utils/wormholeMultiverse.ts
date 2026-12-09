@@ -30,7 +30,7 @@ export const IDENTITY_QUATERNION: Quat4 = [0, 0, 0, 1];
  * uMouthData (width = 4, height = max(1, mouthCount), RGBA32F):
  *   texel(0, m) = (centerX, centerY, centerZ, radius)
  *   texel(1, m) = (quatX, quatY, quatZ, quatW)
- *   texel(2, m) = (scaleX, scaleY, scaleZ, shapeId)
+ *   texel(2, m) = (scaleX, scaleY, scaleZ, shapeId + fieldType * 16)
  *   texel(3, m) = (gravityRatio, universeIndex, destUniverseIndex, destMouthIndex)
  */
 export const UNIVERSE_TEXELS_PER_ROW = 5;
@@ -83,14 +83,95 @@ export interface WormholeMouthPlacement {
 }
 
 /**
+ * Potential / deflection mode evaluated around a mouth's oriented SDF:
+ *   0 — Attractor / Sink (inverse-square radial pull toward surface)
+ *   1 — Cusp / Fold Shear (directional asymmetric cubic shear aligned to mouth quat/scale)
+ *   2 — Repeller / Barrier (inverted acceleration splitting rays across a watershed ridge)
+ */
+export type MouthFieldType = 0 | 1 | 2;
+export type MouthFieldTypeName = 'attractor' | 'cusp' | 'repeller';
+
+export interface MouthFieldTypeMeta {
+  id: MouthFieldType;
+  name: MouthFieldTypeName;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const MOUTH_FIELD_TYPES: readonly MouthFieldTypeMeta[] = [
+  {
+    id: 0,
+    name: 'attractor',
+    label: 'Attractor / Sink',
+    shortLabel: 'Attractor',
+    description: 'Inverse-square pull drawing trajectories inward toward the SDF surface.',
+  },
+  {
+    id: 1,
+    name: 'cusp',
+    label: 'Cusp / Fold Shear',
+    shortLabel: 'Cusp / Fold',
+    description: 'Asymmetric cubic shear aligned to orientation that pleats the manifold.',
+  },
+  {
+    id: 2,
+    name: 'repeller',
+    label: 'Repeller / Barrier',
+    shortLabel: 'Repeller',
+    description: 'Inverted acceleration splitting trajectories apart along a watershed ridge.',
+  },
+];
+
+export const MOUTH_FIELD_PACK_STRIDE = 16;
+
+export function mouthFieldTypeToName(id: MouthFieldType): MouthFieldTypeName {
+  if (id === 1) return 'cusp';
+  if (id === 2) return 'repeller';
+  return 'attractor';
+}
+
+export function parseMouthFieldType(value: unknown): MouthFieldType | null {
+  if (value === 0 || value === 1 || value === 2) return value;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (norm === '0' || norm === 'attractor' || norm === 'sink') return 0;
+    if (norm === '1' || norm === 'cusp' || norm === 'fold' || norm === 'shear') return 1;
+    if (norm === '2' || norm === 'repeller' || norm === 'barrier') return 2;
+  }
+  return null;
+}
+
+export function packShapeAndFieldType(
+  shape: WormholeShapeId,
+  fieldType: MouthFieldType = 0
+): number {
+  return shape + fieldType * MOUTH_FIELD_PACK_STRIDE;
+}
+
+export function unpackShapeAndFieldType(packed: number): {
+  shape: WormholeShapeId;
+  fieldType: MouthFieldType;
+} {
+  const rounded = Math.max(0, Math.round(packed));
+  const rawField = Math.floor(rounded / MOUTH_FIELD_PACK_STRIDE);
+  const rawShape = rounded - rawField * MOUTH_FIELD_PACK_STRIDE;
+  const fieldType: MouthFieldType = rawField === 1 ? 1 : rawField === 2 ? 2 : 0;
+  const shape = (parseWormholeShape(rawShape) ?? 0) as WormholeShapeId;
+  return { shape, fieldType };
+}
+
+/**
  * A traversable wormhole edge bridging two mouths (mouthA <-> mouthB).
- * Both ends always share the same throat shape, radius, scale, and gravity ratio
- * so surface gluing across the two universes is isometric and distortion-free.
+ * Both ends always share the same throat shape, radius, scale, gravity ratio,
+ * and field type so surface gluing across the two universes is isometric.
  */
 export interface WormholeEdge {
   id: string;
   name: string;
   shape: WormholeShapeId;
+  /** Optional potential mode (defaults to 0 = Attractor / Sink). */
+  fieldType?: MouthFieldType;
   radius: number;
   scale: [number, number, number];
   gravityRatio: number;
@@ -451,6 +532,7 @@ interface PendingMouth {
   radius: number;
   scale: [number, number, number];
   shape: WormholeShapeId;
+  fieldType: MouthFieldType;
   gravityRatio: number;
   partner: PendingMouth | null;
   assignedRow: number;
@@ -488,6 +570,7 @@ export function packMultiverseToFloatBuffers(
       Math.max(wh.scale[2], 0.05),
     ];
     const safeGravity = Math.max(wh.gravityRatio, 0);
+    const safeFieldType: MouthFieldType = wh.fieldType === 1 ? 1 : wh.fieldType === 2 ? 2 : 0;
 
     const mA: PendingMouth = {
       wormholeId: wh.id,
@@ -499,6 +582,7 @@ export function packMultiverseToFloatBuffers(
       radius: safeRadius,
       scale: safeScale,
       shape: wh.shape,
+      fieldType: safeFieldType,
       gravityRatio: safeGravity,
       partner: null,
       assignedRow: -1,
@@ -514,6 +598,7 @@ export function packMultiverseToFloatBuffers(
       radius: safeRadius,
       scale: safeScale,
       shape: wh.shape,
+      fieldType: safeFieldType,
       gravityRatio: safeGravity,
       partner: mA,
       assignedRow: -1,
@@ -684,11 +769,11 @@ export function packMultiverseToFloatBuffers(
     mouthData[base + 6] = entry.quaternion[2];
     mouthData[base + 7] = entry.quaternion[3];
 
-    // Texel 2: (scale.xyz, shapeId)
+    // Texel 2: (scale.xyz, shapeId + fieldType * 16)
     mouthData[base + 8] = entry.scale[0];
     mouthData[base + 9] = entry.scale[1];
     mouthData[base + 10] = entry.scale[2];
-    mouthData[base + 11] = entry.shape;
+    mouthData[base + 11] = packShapeAndFieldType(entry.shape, entry.fieldType);
 
     // Texel 3: (gravityRatio, universeIndex, destUniverseIndex, destMouthIndex)
     mouthData[base + 12] = entry.gravityRatio;
@@ -1461,7 +1546,12 @@ export interface SerializedMultiversePayload {
       hadCustomTexture?: boolean;
     }
   >;
-  wormholes: Array<Omit<WormholeEdge, 'shape'> & { shape: WormholeShapeName }>;
+  wormholes: Array<
+    Omit<WormholeEdge, 'shape' | 'fieldType'> & {
+      shape: WormholeShapeName;
+      fieldType?: MouthFieldTypeName;
+    }
+  >;
   keyframes?: SerializedCameraKeyframe[];
 }
 
@@ -1502,6 +1592,9 @@ export function serializeMultiverseGraph(
       id: wh.id,
       name: wh.name,
       shape: wormholeShapeIdToName(wh.shape),
+      ...(wh.fieldType !== undefined && wh.fieldType !== 0
+        ? { fieldType: mouthFieldTypeToName(wh.fieldType) }
+        : {}),
       radius: wh.radius,
       scale: [wh.scale[0], wh.scale[1], wh.scale[2]],
       gravityRatio: wh.gravityRatio,
@@ -1690,11 +1783,15 @@ export function parseMultiverseGraphJson(json: string): ParsedMultiverseResult {
       );
     }
     const rawShape: WormholeShapeId = parsedShape ?? 0;
+    const parsedFieldType = parseMouthFieldType(rec.fieldType);
 
     wormholes.push({
       id,
       name,
       shape: rawShape,
+      ...(parsedFieldType !== null && parsedFieldType !== 0
+        ? { fieldType: parsedFieldType }
+        : {}),
       radius: clampFinite(rec.radius, 0.1, 5.0, 1.0),
       scale: sanitizeVec3(rec.scale, [1, 1, 1], 0.25, 3.0),
       gravityRatio: clampFinite(rec.gravityRatio, 0, 2.0, 0.5),
@@ -1746,4 +1843,417 @@ export function parseMultiverseGraphJson(json: string): ParsedMultiverseResult {
     warnings,
   };
 }
+
+export type CatastropheLabPresetId =
+  | 'cusp-fold'
+  | 'watershed-barrier'
+  | 'multi-phase'
+  | 'liquidity-freeze'
+  | 'triple-point'
+  | 'capital-sink'
+  | 'butterfly-pocket';
+
+export interface CatastrophePresetInfo {
+  id: CatastropheLabPresetId;
+  label: string;
+  description: string;
+  axisLabels: { x: string; y: string };
+}
+
+export const CATASTROPHE_PRESETS: readonly CatastrophePresetInfo[] = [
+  {
+    id: 'cusp-fold',
+    label: 'Cusp Fold',
+    description: 'Single asymmetric cubic shear pleating the manifold across a bifurcation cusp.',
+    axisLabels: { x: 'Control α', y: 'Control β' },
+  },
+  {
+    id: 'watershed-barrier',
+    label: 'Watershed',
+    description: 'Central repeller splitting trajectories into flanking fold basins.',
+    axisLabels: { x: 'Control α', y: 'Control β' },
+  },
+  {
+    id: 'multi-phase',
+    label: 'Multi-Phase',
+    description: 'Coupled cusp, repeller, and tetrahedral sink across three phase regimes.',
+    axisLabels: { x: 'Control α', y: 'Control β' },
+  },
+  {
+    id: 'liquidity-freeze',
+    label: 'Liquidity Freeze',
+    description: 'Tilted cusp cuboid coupled with an offset attractor demonstrating hysteresis.',
+    axisLabels: { x: 'Interest Rates', y: 'Household Debt' },
+  },
+  {
+    id: 'triple-point',
+    label: 'Triple Point',
+    description: 'Thin repeller meeting a cusp fold where three regimes converge at a critical point.',
+    axisLabels: { x: 'Temperature', y: 'Pressure' },
+  },
+  {
+    id: 'capital-sink',
+    label: 'Capital Sink',
+    description: 'Strong central attractor partially shielded by an elongated repeller wall.',
+    axisLabels: { x: 'Market Access', y: 'Regulation' },
+  },
+  {
+    id: 'butterfly-pocket',
+    label: 'Butterfly Pocket',
+    description: 'Opposing cusp folds flanking a central octahedron attractor to form a trapped pocket.',
+    axisLabels: { x: 'Polarization', y: 'Tension' },
+  },
+];
+
+function createCatastropheRegimeUniverses(): UniverseNode[] {
+  return [
+    {
+      id: 'R0',
+      name: 'Baseline Sheet',
+      skyMode: 'grid',
+      gridVerticalColor: '#38bdf8',
+      gridHorizontalColor: '#64748b',
+      gridCols: 18,
+      gridRows: 9,
+      rotationY: 0,
+      rotationX: 0,
+      isHdr: false,
+      exposureEv: 0,
+      textureLayer: -1,
+    },
+    {
+      id: 'R1',
+      name: 'Phase Regime I',
+      skyMode: 'grid',
+      gridVerticalColor: '#22d3ee',
+      gridHorizontalColor: '#0ea5e9',
+      gridCols: 18,
+      gridRows: 9,
+      rotationY: 0,
+      rotationX: 0,
+      isHdr: false,
+      exposureEv: 0,
+      textureLayer: -1,
+    },
+    {
+      id: 'R2',
+      name: 'Phase Regime II',
+      skyMode: 'grid',
+      gridVerticalColor: '#f59e0b',
+      gridHorizontalColor: '#ea580c',
+      gridCols: 18,
+      gridRows: 9,
+      rotationY: 0,
+      rotationX: 0,
+      isHdr: false,
+      exposureEv: 0,
+      textureLayer: -1,
+    },
+    {
+      id: 'R3',
+      name: 'Phase Regime III',
+      skyMode: 'grid',
+      gridVerticalColor: '#34d399',
+      gridHorizontalColor: '#059669',
+      gridCols: 18,
+      gridRows: 9,
+      rotationY: 0,
+      rotationX: 0,
+      isHdr: false,
+      exposureEv: 0,
+      textureLayer: -1,
+    },
+  ];
+}
+
+/**
+ * Creates an isolated MultiverseGraph calibrated for Catastrophe Lab's
+ * orthographic control-plane raymarcher (rays travel from z = +4 to z = -4).
+ */
+export function createCatastropheLabGraph(
+  preset: CatastropheLabPresetId = 'cusp-fold'
+): MultiverseGraph {
+  const universes = createCatastropheRegimeUniverses();
+
+  if (preset === 'liquidity-freeze') {
+    const qTilt = quaternionFromEulerDeg(0, 0, -26);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Hysteresis Fold',
+          shape: 1, // Cuboid
+          fieldType: 1, // Cusp / Fold
+          radius: 0.78,
+          scale: [1.3, 0.72, 0.9],
+          gravityRatio: 1.15,
+          mouthA: { universeId: 'R0', position: [-0.85, 0.45, 0], quaternion: qTilt },
+          mouthB: { universeId: 'R1', position: [-0.85, 0.45, 0], quaternion: qTilt },
+        },
+        {
+          id: 'gen-2',
+          name: 'Debt Sink',
+          shape: 0, // Sphere
+          fieldType: 0, // Attractor
+          radius: 0.72,
+          scale: [1.0, 1.0, 1.0],
+          gravityRatio: 0.95,
+          mouthA: { universeId: 'R0', position: [1.55, -0.75, 0], quaternion: [0, 0, 0, 1] },
+          mouthB: { universeId: 'R2', position: [1.55, -0.75, 0], quaternion: [0, 0, 0, 1] },
+        },
+      ],
+    };
+  }
+
+  if (preset === 'triple-point') {
+    const qWall = quaternionFromEulerDeg(0, 0, 34);
+    const qCritical = quaternionFromEulerDeg(0, 0, -16);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Phase Boundary',
+          shape: 1, // Thin angled Cuboid
+          fieldType: 2, // Repeller
+          radius: 0.62,
+          scale: [1.75, 0.34, 0.85],
+          gravityRatio: 1.0,
+          mouthA: { universeId: 'R0', position: [-1.15, 0.55, 0], quaternion: qWall },
+          mouthB: { universeId: 'R2', position: [-1.15, 0.55, 0], quaternion: qWall },
+        },
+        {
+          id: 'gen-2',
+          name: 'Critical Cusp',
+          shape: 0, // Sphere
+          fieldType: 1, // Cusp / Fold
+          radius: 0.85,
+          scale: [1.15, 0.95, 1.0],
+          gravityRatio: 1.1,
+          mouthA: { universeId: 'R0', position: [1.25, -0.35, 0], quaternion: qCritical },
+          mouthB: { universeId: 'R1', position: [1.25, -0.35, 0], quaternion: qCritical },
+        },
+      ],
+    };
+  }
+
+  if (preset === 'capital-sink') {
+    const qShield = quaternionFromEulerDeg(0, 0, -12);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Capital Attractor',
+          shape: 0, // Sphere
+          fieldType: 0, // Attractor
+          radius: 0.88,
+          scale: [1.0, 1.0, 1.0],
+          gravityRatio: 1.45,
+          mouthA: { universeId: 'R0', position: [1.15, 0.0, 0], quaternion: [0, 0, 0, 1] },
+          mouthB: { universeId: 'R1', position: [1.15, 0.0, 0], quaternion: [0, 0, 0, 1] },
+        },
+        {
+          id: 'gen-2',
+          name: 'Regulatory Wall',
+          shape: 1, // Elongated Cuboid
+          fieldType: 2, // Repeller
+          radius: 0.65,
+          scale: [0.38, 1.95, 0.9],
+          gravityRatio: 1.1,
+          mouthA: { universeId: 'R0', position: [-0.85, 0.2, 0], quaternion: qShield },
+          mouthB: { universeId: 'R2', position: [-0.85, 0.2, 0], quaternion: qShield },
+        },
+      ],
+    };
+  }
+
+  if (preset === 'butterfly-pocket') {
+    const qLeft = quaternionFromEulerDeg(0, 0, 14);
+    const qRight = quaternionFromEulerDeg(0, 0, -166);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Left Cusp Wing',
+          shape: 0, // Sphere
+          fieldType: 1, // Cusp / Fold
+          radius: 0.78,
+          scale: [1.25, 0.9, 1.0],
+          gravityRatio: 1.05,
+          mouthA: { universeId: 'R0', position: [-2.15, 0.2, 0], quaternion: qLeft },
+          mouthB: { universeId: 'R1', position: [-2.15, 0.2, 0], quaternion: qLeft },
+        },
+        {
+          id: 'gen-2',
+          name: 'Pocket Core',
+          shape: 4, // Octahedron
+          fieldType: 0, // Attractor
+          radius: 0.65,
+          scale: [1.0, 1.0, 1.0],
+          gravityRatio: 0.85,
+          mouthA: { universeId: 'R0', position: [0.0, 0.0, 0], quaternion: [0, 0, 0, 1] },
+          mouthB: { universeId: 'R3', position: [0.0, 0.0, 0], quaternion: [0, 0, 0, 1] },
+        },
+        {
+          id: 'gen-3',
+          name: 'Right Cusp Wing',
+          shape: 0, // Sphere
+          fieldType: 1, // Cusp / Fold
+          radius: 0.78,
+          scale: [1.25, 0.9, 1.0],
+          gravityRatio: 1.05,
+          mouthA: { universeId: 'R0', position: [2.15, -0.2, 0], quaternion: qRight },
+          mouthB: { universeId: 'R2', position: [2.15, -0.2, 0], quaternion: qRight },
+        },
+      ],
+    };
+  }
+
+  if (preset === 'watershed-barrier') {
+    const qBarrier = quaternionFromEulerDeg(0, 0, 22);
+    const qCusp = quaternionFromEulerDeg(0, 0, -18);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Watershed Barrier',
+          shape: 1, // Box
+          fieldType: 2, // Repeller
+          radius: 0.72,
+          scale: [1.55, 0.55, 0.9],
+          gravityRatio: 1.05,
+          mouthA: { universeId: 'R0', position: [0, 0.15, 0], quaternion: qBarrier },
+          mouthB: { universeId: 'R2', position: [0, 0.15, 0], quaternion: qBarrier },
+        },
+        {
+          id: 'gen-2',
+          name: 'Lower Cusp Shear',
+          shape: 0, // Sphere
+          fieldType: 1, // Cusp / Fold
+          radius: 0.72,
+          scale: [1.2, 0.88, 1.0],
+          gravityRatio: 0.95,
+          mouthA: { universeId: 'R0', position: [-2.15, -1.65, 0], quaternion: qCusp },
+          mouthB: { universeId: 'R1', position: [-2.15, -1.65, 0], quaternion: qCusp },
+        },
+        {
+          id: 'gen-3',
+          name: 'Upper Sink',
+          shape: 4, // Octahedron
+          fieldType: 0, // Attractor
+          radius: 0.58,
+          scale: [1.0, 1.0, 1.0],
+          gravityRatio: 0.75,
+          mouthA: { universeId: 'R0', position: [2.25, 1.65, 0], quaternion: [0, 0, 0, 1] },
+          mouthB: { universeId: 'R3', position: [2.25, 1.65, 0], quaternion: [0, 0, 0, 1] },
+        },
+      ],
+    };
+  }
+
+  if (preset === 'multi-phase') {
+    const qFold = quaternionFromEulerDeg(0, 0, 15);
+    const qRepel = quaternionFromEulerDeg(0, 0, -32);
+    const qTetra = quaternionFromEulerDeg(20, 15, 0);
+    return {
+      universes,
+      wormholes: [
+        {
+          id: 'gen-1',
+          name: 'Primary Cusp Fold',
+          shape: 0, // Sphere
+          fieldType: 1, // Cusp / Fold
+          radius: 0.84,
+          scale: [1.3, 0.9, 1.0],
+          gravityRatio: 1.05,
+          mouthA: { universeId: 'R0', position: [-1.85, 0.85, 0], quaternion: qFold },
+          mouthB: { universeId: 'R1', position: [-1.85, 0.85, 0], quaternion: qFold },
+        },
+        {
+          id: 'gen-2',
+          name: 'Ridge Repeller',
+          shape: 3, // Torus
+          fieldType: 2, // Repeller
+          radius: 0.72,
+          scale: [1.15, 0.95, 1.0],
+          gravityRatio: 0.9,
+          mouthA: { universeId: 'R0', position: [1.95, 0.85, 0], quaternion: qRepel },
+          mouthB: { universeId: 'R2', position: [1.95, 0.85, 0], quaternion: qRepel },
+        },
+        {
+          id: 'gen-3',
+          name: 'Tetrahedral Basin',
+          shape: 6, // Tetrahedral
+          fieldType: 0, // Attractor
+          radius: 0.76,
+          scale: [1.0, 1.0, 1.0],
+          gravityRatio: 0.7,
+          mouthA: { universeId: 'R0', position: [0.05, -1.85, 0], quaternion: qTetra },
+          mouthB: { universeId: 'R3', position: [0.05, -1.85, 0], quaternion: qTetra },
+        },
+      ],
+    };
+  }
+
+  // Default: 'cusp-fold'
+  const qCusp = quaternionFromEulerDeg(0, 0, 12);
+  return {
+    universes,
+    wormholes: [
+      {
+        id: 'gen-1',
+        name: 'Whitney Cusp Fold',
+        shape: 0, // Sphere
+        fieldType: 1, // Cusp / Fold Shear
+        radius: 0.95,
+        scale: [1.35, 0.9, 1.0],
+        gravityRatio: 1.05,
+        mouthA: { universeId: 'R0', position: [0, 0, 0], quaternion: qCusp },
+        mouthB: { universeId: 'R1', position: [0, 0, 0], quaternion: qCusp },
+      },
+    ],
+  };
+}
+
+/**
+ * Adds a new Fold Generator to a Catastrophe Lab graph, placed on the z = 0 control plane.
+ */
+export function createCatastropheGenerator(
+  graph: MultiverseGraph,
+  fieldType: MouthFieldType = 1
+): WormholeEdge {
+  const usedIds = new Set(graph.wormholes.map((w) => w.id));
+  let idx = graph.wormholes.length + 1;
+  while (usedIds.has(`gen-${idx}`)) idx += 1;
+
+  const regimeIds = graph.universes.slice(1).map((u) => u.id);
+  const destId = regimeIds.length > 0 ? regimeIds[(idx - 1) % regimeIds.length] : graph.universes[0]?.id ?? 'R0';
+
+  // Pick a clean non-overlapping position on the z = 0 plane
+  const angle = ((idx - 1) * 2.399963) % (Math.PI * 2);
+  const ring = graph.wormholes.length === 0 ? 0 : 1.55 + Math.floor((idx - 1) / 4) * 0.85;
+  const pos: [number, number, number] = [
+    Number((Math.cos(angle) * ring).toFixed(2)),
+    Number((Math.sin(angle) * ring).toFixed(2)),
+    0,
+  ];
+
+  const labelPrefix = fieldType === 1 ? 'Cusp Fold' : fieldType === 2 ? 'Barrier' : 'Attractor';
+  return {
+    id: `gen-${idx}`,
+    name: `${labelPrefix} #${idx}`,
+    shape: fieldType === 2 ? 1 : 0,
+    fieldType,
+    radius: 0.78,
+    scale: fieldType === 1 ? [1.25, 0.9, 1.0] : [1.0, 1.0, 1.0],
+    gravityRatio: 0.9,
+    mouthA: { universeId: graph.universes[0]?.id ?? 'R0', position: pos, quaternion: [0, 0, 0, 1] },
+    mouthB: { universeId: destId, position: pos, quaternion: [0, 0, 0, 1] },
+  };
+}
+
 

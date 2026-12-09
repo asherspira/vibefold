@@ -27,6 +27,11 @@ import {
   type UniverseSkyMeta,
   type WorkspaceSelection,
 } from './MultiverseWorkspaceDrawer';
+import {
+  CatastrophePanel,
+  type CatastropheLayersState,
+  type ControlAxisLabels,
+} from './CatastrophePanel';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
 import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
 import {
@@ -49,12 +54,15 @@ import {
 } from '../utils/wormholeMovieRenderer';
 import { detectSkyFileKind, loadHdriTexture } from '../utils/wormholeHdri';
 import {
+  CATASTROPHE_PRESETS,
+  createCatastropheLabGraph,
   createPresetMultiverseGraph,
   crossMouthWorld,
   detectMouthOverlaps,
   findNearestMouthInUniverse,
   MULTIVERSE_PRESETS,
   packMultiverseToFloatBuffers,
+  type CatastropheLabPresetId,
   type GridLineColorOverrides,
   type MultiverseGraph,
   type MultiversePresetId,
@@ -62,6 +70,15 @@ import {
   type UniverseNode,
   type UniverseSkyMode,
 } from '../utils/wormholeMultiverse';
+import {
+  createParticle,
+  getRegimeParticleColors,
+  MAX_CATASTROPHE_PARTICLES,
+  spawnWavefrontBurst,
+  stepCatastropheParticles,
+  type CatastropheInteractionMode,
+  type CatastropheParticle,
+} from '../utils/catastropheParticles';
 import {
   packDataTextureToHalfFloatLayer,
   packImageToHalfFloatLayer,
@@ -342,6 +359,43 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   });
   const [showOverlay3d, setShowOverlay3d] = useState(false);
 
+  // Isolated application workspace mode: 'explorer' (default) vs 'catastrophe' (Catastrophe Lab)
+  const [appMode, setAppMode] = useState<'explorer' | 'catastrophe'>('explorer');
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const modeMenuRef = useRef<HTMLDivElement>(null);
+
+  // Isolated Catastrophe Lab state (never mutates Wormhole Explorer graph or camera)
+  const [catastrophePreset, setCatastrophePreset] = useState<CatastropheLabPresetId | 'custom'>('cusp-fold');
+  const [catastropheGraph, setCatastropheGraph] = useState<MultiverseGraph>(() =>
+    createCatastropheLabGraph('cusp-fold')
+  );
+  const [selectedGeneratorId, setSelectedGeneratorId] = useState<string | null>('gen-1');
+  const [orthoScale, setOrthoScale] = useState<number>(4.0);
+  const [controlCenter, setControlCenter] = useState<[number, number]>([0, 0]);
+  const [controlGridDensity, setControlGridDensity] = useState<number>(1.5);
+  const [axisLabels, setAxisLabels] = useState<ControlAxisLabels>({
+    x: 'Control α',
+    y: 'Control β',
+  });
+  const [catastropheLayers, setCatastropheLayers] = useState<CatastropheLayersState>({
+    cartesianGrid: true,
+    displacementVectors: true,
+    bifurcationFolds: true,
+    phaseRegimes: true,
+  });
+
+  // Catastrophe Lab interactive particle probes & emitter state
+  const [catastropheInteractionMode, setCatastropheInteractionMode] =
+    useState<CatastropheInteractionMode>('pan');
+  const [particlesRunning, setParticlesRunning] = useState<boolean>(true);
+  const [particleSpeed, setParticleSpeed] = useState<number>(1.0);
+  const [particleDamping, setParticleDamping] = useState<number>(0.75);
+  const [particleCount, setParticleCount] = useState<number>(0);
+  const particleCanvasRef = useRef<HTMLCanvasElement>(null);
+  const particlesRef = useRef<CatastropheParticle[]>([]);
+  const particleBurstIndexRef = useRef<number>(0);
+  const particleOverlayDirtyRef = useRef<boolean>(true);
+
   // Global raymarcher & observer state
   const [maxSteps, setMaxSteps] = useState(DEFAULT_STEPS);
   const [maxCrossings, setMaxCrossings] = useState(DEFAULT_MAX_CROSSINGS);
@@ -391,6 +445,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     }
   }, [graph.universes.length, room]);
 
+  const appModeRef = useRef<'explorer' | 'catastrophe'>(appMode);
+  const catastropheGraphRef = useRef<MultiverseGraph>(catastropheGraph);
+  const orthoScaleRef = useRef<number>(orthoScale);
+  const controlCenterRef = useRef<[number, number]>(controlCenter);
+  const controlGridDensityRef = useRef<number>(controlGridDensity);
+  const catastropheLayersRef = useRef<CatastropheLayersState>(catastropheLayers);
+  const catastropheInteractionModeRef = useRef<CatastropheInteractionMode>(
+    catastropheInteractionMode
+  );
+  const particlesRunningRef = useRef<boolean>(particlesRunning);
+  const particleSpeedRef = useRef<number>(particleSpeed);
+  const particleDampingRef = useRef<number>(particleDamping);
   const graphRef = useRef(graph);
   const overlapsRef = useRef(overlaps);
   const workspaceSelectionRef = useRef(workspaceSelection);
@@ -410,6 +476,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const dirtyRef = useRef(true);
   const overlayDirtyRef = useRef(true);
 
+  appModeRef.current = appMode;
+  catastropheGraphRef.current = catastropheGraph;
+  orthoScaleRef.current = orthoScale;
+  controlCenterRef.current = controlCenter;
+  controlGridDensityRef.current = controlGridDensity;
+  catastropheLayersRef.current = catastropheLayers;
+  catastropheInteractionModeRef.current = catastropheInteractionMode;
+  particlesRunningRef.current = particlesRunning;
+  particleSpeedRef.current = particleSpeed;
+  particleDampingRef.current = particleDamping;
+  particleOverlayDirtyRef.current = true;
   graphRef.current = graph;
   overlapsRef.current = overlaps;
   workspaceSelectionRef.current = workspaceSelection;
@@ -424,6 +501,25 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   loopAnimRef.current = loopAnim;
   dirtyRef.current = true;
   overlayDirtyRef.current = true;
+
+  // Close the bottom-left workspace switcher when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!modeMenuOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (modeMenuRef.current && !modeMenuRef.current.contains(event.target as Node)) {
+        setModeMenuOpen(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setModeMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [modeMenuOpen]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -490,6 +586,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     // Always resolve fresh textureLayer indices from SkyArrayManager right before packing
     const buildRenderGraph = (): MultiverseGraph => {
+      if (appModeRef.current === 'catastrophe') {
+        return catastropheGraphRef.current;
+      }
       const current = graphRef.current;
       return {
         universes: current.universes.map((u) => ({
@@ -524,6 +623,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uMaxSteps: { value: DEFAULT_STEPS },
       uMaxCrossings: { value: DEFAULT_MAX_CROSSINGS },
       uDiagnosticMode: { value: 0 },
+      uAppMode: { value: 0 },
+      uOrthoScale: { value: 4.0 },
+      uControlCenter: { value: new THREE.Vector2(0, 0) },
+      uControlGridDensity: { value: 1.5 },
+      uCatastropheLayers: { value: new THREE.Vector4(1, 1, 1, 1) },
       uStartUniverse: { value: 0 },
       uUniverseCount: { value: packedGraph.universeCount },
       uMouthCount: { value: packedGraph.mouthCount },
@@ -601,6 +705,153 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     controls.addEventListener('change', onControlsChange);
     renderer.domElement.addEventListener('touchmove', onCanvasTouchMove, { passive: false });
 
+    // Isolated 2D pan, zoom & particle fire/slingshot on the orthographic control plane
+    let isPanningCatastrophe = false;
+    let panPointerId = -1;
+    let panLastX = 0;
+    let panLastY = 0;
+
+    let slingshotState: {
+      pointerId: number;
+      startWorldX: number;
+      startWorldY: number;
+      curWorldX: number;
+      curWorldY: number;
+      startClientX: number;
+      startClientY: number;
+      curClientX: number;
+      curClientY: number;
+    } | null = null;
+
+    const clientToControlWorld = (clientX: number, clientY: number): [number, number] => {
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(rect.width, 1);
+      const h = Math.max(rect.height, 1);
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      const scale = orthoScaleRef.current;
+      const [cx, cy] = controlCenterRef.current;
+      return [
+        cx + ((lx - w * 0.5) / (h * 0.5)) * scale,
+        cy - ((ly - h * 0.5) / (h * 0.5)) * scale,
+      ];
+    };
+
+    const onCatastrophePointerDown = (event: PointerEvent) => {
+      if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
+      if (event.button !== 0) return;
+
+      if (catastropheInteractionModeRef.current === 'fire') {
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        slingshotState = {
+          pointerId: event.pointerId,
+          startWorldX: wx,
+          startWorldY: wy,
+          curWorldX: wx,
+          curWorldY: wy,
+          startClientX: event.clientX,
+          startClientY: event.clientY,
+          curClientX: event.clientX,
+          curClientY: event.clientY,
+        };
+        renderer.domElement.setPointerCapture(event.pointerId);
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
+      isPanningCatastrophe = true;
+      panPointerId = event.pointerId;
+      panLastX = event.clientX;
+      panLastY = event.clientY;
+      renderer.domElement.setPointerCapture(event.pointerId);
+    };
+
+    const onCatastrophePointerMove = (event: PointerEvent) => {
+      if (slingshotState && event.pointerId === slingshotState.pointerId) {
+        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        slingshotState.curWorldX = wx;
+        slingshotState.curWorldY = wy;
+        slingshotState.curClientX = event.clientX;
+        slingshotState.curClientY = event.clientY;
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
+      if (!isPanningCatastrophe || event.pointerId !== panPointerId) return;
+      const height = Math.max(container.clientHeight, 1);
+      const scalePerPx = (2 * orthoScaleRef.current) / height;
+      const dx = -(event.clientX - panLastX) * scalePerPx;
+      const dy = (event.clientY - panLastY) * scalePerPx;
+      panLastX = event.clientX;
+      panLastY = event.clientY;
+      const nextCenter: [number, number] = [
+        clamp(controlCenterRef.current[0] + dx, -16, 16),
+        clamp(controlCenterRef.current[1] + dy, -16, 16),
+      ];
+      controlCenterRef.current = nextCenter;
+      setControlCenter(nextCenter);
+      dirtyRef.current = true;
+      particleOverlayDirtyRef.current = true;
+    };
+
+    const onCatastrophePointerUp = (event: PointerEvent) => {
+      if (slingshotState && event.pointerId === slingshotState.pointerId) {
+        const dragPx = Math.hypot(
+          slingshotState.curClientX - slingshotState.startClientX,
+          slingshotState.curClientY - slingshotState.startClientY
+        );
+        let vx = 0;
+        let vy = 0;
+        if (dragPx >= 6) {
+          const launchGain = 2.4;
+          vx = clamp((slingshotState.curWorldX - slingshotState.startWorldX) * launchGain, -14, 14);
+          vy = clamp((slingshotState.curWorldY - slingshotState.startWorldY) * launchGain, -14, 14);
+        }
+        const spawned = createParticle(
+          slingshotState.startWorldX,
+          slingshotState.startWorldY,
+          vx,
+          vy,
+          0
+        );
+        const list = particlesRef.current;
+        list.push(spawned);
+        if (list.length > MAX_CATASTROPHE_PARTICLES) {
+          list.splice(0, list.length - MAX_CATASTROPHE_PARTICLES);
+        }
+        setParticleCount(list.length);
+        slingshotState = null;
+        particleOverlayDirtyRef.current = true;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
+
+      if (!isPanningCatastrophe || event.pointerId !== panPointerId) return;
+      isPanningCatastrophe = false;
+      panPointerId = -1;
+      if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+        renderer.domElement.releasePointerCapture(event.pointerId);
+      }
+    };
+
+    const onCatastropheWheel = (event: WheelEvent) => {
+      if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
+      event.preventDefault();
+      const nextScale = clamp(orthoScaleRef.current * Math.exp(event.deltaY * 0.0012), 1.0, 12.0);
+      orthoScaleRef.current = nextScale;
+      setOrthoScale(nextScale);
+      dirtyRef.current = true;
+      particleOverlayDirtyRef.current = true;
+    };
+
+    renderer.domElement.addEventListener('pointerdown', onCatastrophePointerDown);
+    renderer.domElement.addEventListener('pointermove', onCatastrophePointerMove);
+    renderer.domElement.addEventListener('pointerup', onCatastrophePointerUp);
+    renderer.domElement.addEventListener('pointercancel', onCatastrophePointerUp);
+    renderer.domElement.addEventListener('wheel', onCatastropheWheel, { passive: false });
+
     const wormholeCenter = new THREE.Vector3();
     const forward = new THREE.Vector3();
     const right = new THREE.Vector3();
@@ -640,6 +891,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (isEditableTarget(e.target)) {
+        return;
+      }
+
+      if (appModeRef.current !== 'explorer') {
         return;
       }
 
@@ -688,6 +943,171 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
 
+    const syncParticleCanvasSize = () => {
+      const pCanvas = particleCanvasRef.current;
+      if (!pCanvas) return;
+      const width = container.clientWidth || 1;
+      const height = container.clientHeight || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.round(width * dpr));
+      const targetH = Math.max(1, Math.round(height * dpr));
+      if (pCanvas.width !== targetW || pCanvas.height !== targetH) {
+        pCanvas.width = targetW;
+        pCanvas.height = targetH;
+      }
+      particleOverlayDirtyRef.current = true;
+    };
+
+    const renderParticleOverlay = () => {
+      const pCanvas = particleCanvasRef.current;
+      if (!pCanvas) return;
+      const ctx = pCanvas.getContext('2d');
+      if (!ctx) return;
+
+      const width = container.clientWidth || 1;
+      const height = container.clientHeight || 1;
+      const dpr = pCanvas.width / Math.max(width, 1);
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      if (appModeRef.current !== 'catastrophe') {
+        ctx.restore();
+        return;
+      }
+
+      const scale = Math.max(orthoScaleRef.current, 0.25);
+      const [cx, cy] = controlCenterRef.current;
+      const halfW = width * 0.5;
+      const halfH = height * 0.5;
+      const toPxX = (wx: number) => halfW + ((wx - cx) / scale) * halfH;
+      const toPxY = (wy: number) => halfH - ((wy - cy) / scale) * halfH;
+
+      const list = particlesRef.current;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Draw fading polyline trails colored per-segment by phase regime
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        const trail = p.trail;
+        const n = trail.length;
+        if (n >= 2) {
+          for (let j = 1; j < n; j++) {
+            const prev = trail[j - 1];
+            const curr = trail[j];
+            const t = j / (n - 1);
+            const alpha = 0.07 + t * t * 0.82;
+            const [r, g, b] = getRegimeParticleColors(curr.universeIdx).trailRgb;
+            ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = 1.1 + t * 1.45;
+            ctx.beginPath();
+            ctx.moveTo(toPxX(prev.x), toPxY(prev.y));
+            ctx.lineTo(toPxX(curr.x), toPxY(curr.y));
+            ctx.stroke();
+          }
+        }
+
+        // Draw crisp glowing particle head
+        const hx = toPxX(p.x);
+        const hy = toPxY(p.y);
+        if (hx < -32 || hx > width + 32 || hy < -32 || hy > height + 32) continue;
+
+        const colors = getRegimeParticleColors(p.universeIdx);
+        const [r, g, b] = colors.trailRgb;
+
+        // Expanding phase-transition snap ring right after crossing an SDF throat
+        const sinceCross = p.age - p.lastCrossAge;
+        if (p.crossings > 0 && sinceCross >= 0 && sinceCross < 0.48) {
+          const prog = sinceCross / 0.48;
+          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${((1 - prog) * 0.85).toFixed(3)})`;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 4.5 + prog * 12.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Outer soft glow
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.32)`;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Bright core dot
+        ctx.fillStyle = colors.core;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Draw active slingshot launch vector when user is dragging in Fire mode
+      if (slingshotState) {
+        const sx = toPxX(slingshotState.startWorldX);
+        const sy = toPxY(slingshotState.startWorldY);
+        const ex = toPxX(slingshotState.curWorldX);
+        const ey = toPxY(slingshotState.curWorldY);
+        const dxPx = ex - sx;
+        const dyPx = ey - sy;
+        const distPx = Math.hypot(dxPx, dyPx);
+
+        // Anchor crosshair circle
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.92)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = '#fffbeb';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (distPx >= 6) {
+          const ux = dxPx / distPx;
+          const uy = dyPx / distPx;
+
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.95)';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Arrowhead
+          const headLen = 9;
+          const headW = 4.8;
+          ctx.fillStyle = 'rgba(251, 191, 36, 0.98)';
+          ctx.beginPath();
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - ux * headLen - uy * headW, ey - uy * headLen + ux * headW);
+          ctx.lineTo(ex - ux * headLen + uy * headW, ey - uy * headLen - ux * headW);
+          ctx.closePath();
+          ctx.fill();
+
+          // Velocity magnitude readout
+          const launchVx = clamp(
+            (slingshotState.curWorldX - slingshotState.startWorldX) * 2.4,
+            -14,
+            14
+          );
+          const launchVy = clamp(
+            (slingshotState.curWorldY - slingshotState.startWorldY) * 2.4,
+            -14,
+            14
+          );
+          const launchSpeed = Math.hypot(launchVx, launchVy);
+          ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillStyle = 'rgba(254, 243, 199, 0.95)';
+          ctx.fillText(`|v| ${launchSpeed.toFixed(1)}`, ex + 8, ey - 6);
+        }
+      }
+
+      ctx.restore();
+    };
+
     const applySize = () => {
       const width = container.clientWidth || 1;
       const height = container.clientHeight || 1;
@@ -702,6 +1122,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       viewCamera.aspect = width / Math.max(height, 1);
       viewCamera.updateProjectionMatrix();
       renderer.getDrawingBufferSize(uniforms.uResolution.value);
+      syncParticleCanvasSize();
       dirtyRef.current = true;
     };
     applySize();
@@ -894,6 +1315,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const syncShaderUniforms = () => {
+      const isCatastrophe = appModeRef.current === 'catastrophe';
       uniforms.uCameraPos.value.copy(viewCamera.position);
       uniforms.uCameraQuat.value.set(
         viewCamera.quaternion.x,
@@ -904,6 +1326,20 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uniforms.uMaxSteps.value = clamp(Math.round(stepsRef.current), 20, 150);
       uniforms.uMaxCrossings.value = clamp(Math.round(maxCrossingsRef.current), 1, 16);
       uniforms.uDiagnosticMode.value = diagnosticModeRef.current;
+      uniforms.uAppMode.value = isCatastrophe ? 1 : 0;
+      uniforms.uOrthoScale.value = orthoScaleRef.current;
+      uniforms.uControlCenter.value.set(
+        controlCenterRef.current[0],
+        controlCenterRef.current[1]
+      );
+      uniforms.uControlGridDensity.value = controlGridDensityRef.current;
+      const layersState = catastropheLayersRef.current;
+      uniforms.uCatastropheLayers.value.set(
+        layersState.cartesianGrid ? 1 : 0,
+        layersState.displacementVectors ? 1 : 0,
+        layersState.bifurcationFolds ? 1 : 0,
+        layersState.phaseRegimes ? 1 : 0
+      );
 
       const nextPacked = packMultiverseToFloatBuffers(buildRenderGraph(), {
         universeData: packedGraph.universeData,
@@ -911,7 +1347,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         gridOverrideData: packedGraph.gridOverrideData,
       });
 
-      const clampedStart = clamp(roomRef.current, 0, Math.max(0, nextPacked.universeCount - 1));
+      const clampedStart = isCatastrophe
+        ? 0
+        : clamp(roomRef.current, 0, Math.max(0, nextPacked.universeCount - 1));
       uniforms.uStartUniverse.value = clampedStart;
 
       if (nextPacked.universeData !== packedGraph.universeData) {
@@ -1000,7 +1438,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const renderViewportPasses = (includeOverlay: boolean) => {
       renderer.clear();
       renderer.render(quadScene, quadCamera);
-      if (includeOverlay && showOverlay3dRef.current) {
+      if (
+        includeOverlay &&
+        showOverlay3dRef.current &&
+        appModeRef.current === 'explorer'
+      ) {
         if (overlayDirtyRef.current) {
           const sel = workspaceSelectionRef.current;
           const g = graphRef.current;
@@ -1117,7 +1559,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const deltaSeconds = clamp((time - lastTime) / 1000, 0.001, 0.1);
       lastTime = time;
 
-      if (isPlayingAnimRef.current && timelineRef.current.segments.length > 0) {
+      const isCatastrophe = appModeRef.current === 'catastrophe';
+      const shouldEnableControls = !isCatastrophe && !isRenderingMovieRef.current;
+      if (controls.enabled !== shouldEnableControls) {
+        controls.enabled = shouldEnableControls;
+      }
+
+      if (!isCatastrophe && isPlayingAnimRef.current && timelineRef.current.segments.length > 0) {
         const dur = Math.max(0.5, durationSecRef.current);
         let nextT = animProgressRef.current + deltaSeconds / dur;
         let finished = false;
@@ -1143,7 +1591,40 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           lastAnimUiSync = time;
           setAnimProgress(nextT);
         }
+      } else if (isCatastrophe) {
+        // Step lightweight CPU particles & redraw 2D trail overlay independently of shader dirty state
+        const list = particlesRef.current;
+        let particlesMoved = false;
+        if (particlesRunningRef.current && list.length > 0) {
+          const prevCount = list.length;
+          stepCatastropheParticles(list, catastropheGraphRef.current, {
+            dtSeconds: deltaSeconds,
+            speedScale: particleSpeedRef.current,
+            damping: particleDampingRef.current,
+          });
+          if (list.length !== prevCount) {
+            setParticleCount(list.length);
+          }
+          particlesMoved = true;
+        }
+
+        const needsStartupProbe = perfMonitorRef.current.needsStartupProbeFrame();
+        const needsShaderPass = dirtyRef.current || needsStartupProbe;
+
+        if (particlesMoved || particleOverlayDirtyRef.current || needsShaderPass || slingshotState) {
+          renderParticleOverlay();
+          particleOverlayDirtyRef.current = false;
+        }
+
+        if (!needsShaderPass) {
+          perfMonitorRef.current.markIdleOrPaused();
+          return;
+        }
       } else {
+        if (particleOverlayDirtyRef.current) {
+          renderParticleOverlay();
+          particleOverlayDirtyRef.current = false;
+        }
         const kbMoved = handleKeyboardInput(deltaSeconds);
         const moved = controls.update();
         transitIfInside();
@@ -1165,7 +1646,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         setQuality(MIN_QUALITY);
       }
 
-      if (time - lastHudTime > 120) {
+      if (!isCatastrophe && time - lastHudTime > 120) {
         lastHudTime = time;
         const g = buildRenderGraph();
         const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
@@ -1367,6 +1848,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       controls.removeEventListener('start', onControlsStart);
       controls.removeEventListener('change', onControlsChange);
       renderer.domElement.removeEventListener('touchmove', onCanvasTouchMove);
+      renderer.domElement.removeEventListener('pointerdown', onCatastrophePointerDown);
+      renderer.domElement.removeEventListener('pointermove', onCatastrophePointerMove);
+      renderer.domElement.removeEventListener('pointerup', onCatastrophePointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onCatastrophePointerUp);
+      renderer.domElement.removeEventListener('wheel', onCatastropheWheel);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -1700,14 +2186,148 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       ? graph.wormholes.reduce((sum, w) => sum + w.gravityRatio, 0) / graph.wormholes.length
       : DEFAULT_GRAVITY;
 
+  const isCatastropheMode = appMode === 'catastrophe';
+
+  const handleSwitchAppMode = (nextMode: 'explorer' | 'catastrophe') => {
+    setModeMenuOpen(false);
+    if (nextMode === appMode) return;
+    if (nextMode === 'catastrophe' && isPlayingAnimRef.current) {
+      isPlayingAnimRef.current = false;
+      setIsPlayingAnim(false);
+    }
+    appModeRef.current = nextMode;
+    setAppMode(nextMode);
+    overlayDirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleSelectCatastrophePreset = (preset: CatastropheLabPresetId) => {
+    const nextGraph = createCatastropheLabGraph(preset);
+    const meta = CATASTROPHE_PRESETS.find((p) => p.id === preset);
+    setCatastrophePreset(preset);
+    setCatastropheGraph(nextGraph);
+    setSelectedGeneratorId(nextGraph.wormholes[0]?.id ?? null);
+    if (meta) {
+      setAxisLabels({ x: meta.axisLabels.x, y: meta.axisLabels.y });
+    }
+    setOrthoScale(4.0);
+    setControlCenter([0, 0]);
+    particlesRef.current = [];
+    particleBurstIndexRef.current = 0;
+    setParticleCount(0);
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleChangeCatastropheGraph = (nextGraph: MultiverseGraph) => {
+    setCatastrophePreset('custom');
+    setCatastropheGraph(nextGraph);
+    dirtyRef.current = true;
+  };
+
+  const handleResetControlView = () => {
+    setOrthoScale(4.0);
+    setControlCenter([0, 0]);
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleSpawnWavefront = () => {
+    const container = containerRef.current;
+    const aspect = container
+      ? (container.clientWidth || 1280) / Math.max(container.clientHeight || 720, 1)
+      : 16 / 9;
+    const burst = spawnWavefrontBurst(
+      orthoScaleRef.current,
+      controlCenterRef.current,
+      aspect,
+      particleBurstIndexRef.current++,
+      24
+    );
+    const list = particlesRef.current;
+    list.push(...burst);
+    if (list.length > MAX_CATASTROPHE_PARTICLES) {
+      list.splice(0, list.length - MAX_CATASTROPHE_PARTICLES);
+    }
+    if (!particlesRunningRef.current) {
+      particlesRunningRef.current = true;
+      setParticlesRunning(true);
+    }
+    setParticleCount(list.length);
+    particleOverlayDirtyRef.current = true;
+  };
+
+  const handleClearParticles = () => {
+    particlesRef.current = [];
+    particleBurstIndexRef.current = 0;
+    setParticleCount(0);
+    particleOverlayDirtyRef.current = true;
+  };
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-black text-slate-100">
-      <div ref={containerRef} className="absolute inset-0 z-0 touch-none select-none" />
+      <div
+        ref={containerRef}
+        className={`absolute inset-0 z-0 touch-none select-none ${
+          isCatastropheMode
+            ? catastropheInteractionMode === 'fire'
+              ? 'cursor-crosshair'
+              : 'cursor-grab active:cursor-grabbing'
+            : ''
+        }`}
+      />
 
-      {/* Left Control Sidebar */}
+      {/* Catastrophe Lab 2D Particle Probe & Trail Overlay Canvas (strictly hidden in Explorer) */}
+      <canvas
+        ref={particleCanvasRef}
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 z-[5] h-full w-full ${
+          isCatastropheMode ? 'block' : 'hidden'
+        }`}
+      />
+
+      {/* Catastrophe Lab Dedicated Analytical Panel (completely isolated from Wormhole Explorer) */}
+      {isCatastropheMode && (
+        <CatastrophePanel
+          visible={showControlsOverlay}
+          graph={catastropheGraph}
+          onChangeGraph={handleChangeCatastropheGraph}
+          activePreset={catastrophePreset}
+          onSelectPreset={handleSelectCatastrophePreset}
+          selectedGeneratorId={selectedGeneratorId}
+          onSelectGenerator={setSelectedGeneratorId}
+          orthoScale={orthoScale}
+          onChangeOrthoScale={setOrthoScale}
+          controlCenter={controlCenter}
+          onResetControlView={handleResetControlView}
+          gridDensity={controlGridDensity}
+          onChangeGridDensity={setControlGridDensity}
+          axisLabels={axisLabels}
+          onChangeAxisLabels={setAxisLabels}
+          layers={catastropheLayers}
+          onChangeLayers={setCatastropheLayers}
+          interactionMode={catastropheInteractionMode}
+          onChangeInteractionMode={setCatastropheInteractionMode}
+          particlesRunning={particlesRunning}
+          onToggleParticlesRunning={() => setParticlesRunning((prev) => !prev)}
+          particleCount={particleCount}
+          onSpawnWavefront={handleSpawnWavefront}
+          onClearParticles={handleClearParticles}
+          particleSpeed={particleSpeed}
+          onChangeParticleSpeed={setParticleSpeed}
+          particleDamping={particleDamping}
+          onChangeParticleDamping={setParticleDamping}
+          onToggleUi={toggleUi}
+        />
+      )}
+
+      {/* Left Control Sidebar (Wormhole Explorer — Default Mode) */}
       <div
         className={`absolute left-4 top-4 z-10 flex max-h-[calc(100%-5.5rem)] w-80 max-w-[calc(100%-2rem)] flex-col gap-3 overflow-y-auto rounded-xl border border-fuchsia-500/35 bg-slate-950/92 p-3.5 shadow-2xl transition-all duration-300 ${
-          showControlsOverlay ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-6 pointer-events-none'
+          !isCatastropheMode && showControlsOverlay
+            ? 'opacity-100 translate-x-0'
+            : 'opacity-0 -translate-x-6 pointer-events-none'
         }`}
       >
         <div className="flex items-center justify-between border-b border-fuchsia-500/25 pb-2">
@@ -2553,9 +3173,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </p>
       </div>
 
-      {/* Stage 3 Multiverse Architect Workspace Drawer */}
+      {/* Stage 3 Multiverse Architect Workspace Drawer (Explorer only) */}
       <MultiverseWorkspaceDrawer
-        open={workspaceOpen && showControlsOverlay}
+        open={!isCatastropheMode && workspaceOpen && showControlsOverlay}
         onClose={() => setWorkspaceOpen(false)}
         graph={graph}
         onChangeGraph={handleMutateGraph}
@@ -2637,10 +3257,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </div>
       )}
 
-      {/* Bottom Universe Swatch & Telemetry Legend */}
+      {/* Bottom Universe Swatch & Telemetry Legend (Wormhole Explorer only) */}
       <div
-        className={`pointer-events-none absolute bottom-4 left-1/2 z-10 hidden max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-fuchsia-500/25 bg-slate-950/90 px-4 py-1.5 text-[11px] text-slate-300 shadow-xl transition-all duration-300 sm:flex ${
-          showControlsOverlay && !workspaceOpen ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-6'
+        className={`pointer-events-none absolute bottom-4 left-1/2 z-10 hidden max-w-[calc(100%-6rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-fuchsia-500/25 bg-slate-950/90 px-4 py-1.5 text-[11px] text-slate-300 shadow-xl transition-all duration-300 sm:flex ${
+          !isCatastropheMode && showControlsOverlay && !workspaceOpen
+            ? 'opacity-100 translate-y-0'
+            : 'opacity-0 translate-y-6'
         }`}
       >
         {graph.universes.slice(0, 6).map((u, idx) => (
@@ -2677,6 +3299,122 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           cam {hud.x.toFixed(1)}, {hud.y.toFixed(1)}, {hud.z.toFixed(1)} · Δ {clearance.toFixed(2)}
         </span>
       </div>
+
+      {/* Catastrophe Lab Minimal Control-Plane Axis Readouts */}
+      {isCatastropheMode && showControlsOverlay && (
+        <>
+          <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 font-mono text-[10px] text-slate-400/90 tabular-nums sm:flex">
+            <span>{(controlCenter[0] - orthoScale).toFixed(2)}</span>
+            <span className="h-px w-8 bg-slate-700/80" />
+            <span className="uppercase tracking-wider text-slate-200">
+              {axisLabels.x.trim() || 'X Control'}
+            </span>
+            <span className="h-px w-8 bg-slate-700/80" />
+            <span>{(controlCenter[0] + orthoScale).toFixed(2)}</span>
+          </div>
+
+          <div className="pointer-events-none absolute right-4 top-1/2 z-10 hidden -translate-y-1/2 flex-col items-center gap-2 font-mono text-[10px] text-slate-400/90 tabular-nums sm:flex">
+            <span>{(controlCenter[1] + orthoScale).toFixed(2)}</span>
+            <span className="h-6 w-px bg-slate-700/80" />
+            <span className="uppercase tracking-wider text-slate-200 [writing-mode:vertical-rl]">
+              {axisLabels.y.trim() || 'Y Control'}
+            </span>
+            <span className="h-6 w-px bg-slate-700/80" />
+            <span>{(controlCenter[1] - orthoScale).toFixed(2)}</span>
+          </div>
+        </>
+      )}
+
+      {/* Obscure CAD-Style Workspace Switcher (Bottom-Left Corner) */}
+      {!isRenderingMovie && (
+        <div ref={modeMenuRef} className="absolute bottom-4 left-4 z-30">
+          {modeMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Workspace Mode"
+              className="absolute bottom-full left-0 mb-2 w-60 rounded border border-slate-700/90 bg-[#080c14]/96 p-1 text-slate-200 shadow-2xl"
+            >
+              <div className="border-b border-slate-800/90 px-2 py-1 font-mono text-[9px] uppercase tracking-widest text-slate-500">
+                Workspace Mode
+              </div>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!isCatastropheMode}
+                onClick={() => handleSwitchAppMode('explorer')}
+                className={`mt-1 flex w-full flex-col gap-0.5 rounded px-2 py-1.5 text-left transition ${
+                  !isCatastropheMode
+                    ? 'bg-slate-800/90 text-slate-100'
+                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium">
+                  <span>Wormhole Explorer</span>
+                  <span className="font-mono text-[9px] text-slate-400">
+                    {!isCatastropheMode ? 'ACTIVE' : '3D'}
+                  </span>
+                </div>
+                <span className="text-[9px] text-slate-500">
+                  Perspective camera &amp; spherical sky-grid lensing
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={isCatastropheMode}
+                onClick={() => handleSwitchAppMode('catastrophe')}
+                className={`mt-0.5 flex w-full flex-col gap-0.5 rounded px-2 py-1.5 text-left transition ${
+                  isCatastropheMode
+                    ? 'bg-cyan-950/70 text-cyan-100'
+                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium">
+                  <span>Catastrophe Lab</span>
+                  <span className="font-mono text-[9px] text-cyan-400">
+                    {isCatastropheMode ? 'ACTIVE' : '2D'}
+                  </span>
+                </div>
+                <span className="text-[9px] text-slate-500">
+                  Orthographic manifold folding &amp; bifurcation folds
+                </span>
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setModeMenuOpen((prev) => !prev)}
+            aria-haspopup="menu"
+            aria-expanded={modeMenuOpen}
+            aria-label="Switch workspace mode"
+            title={
+              isCatastropheMode
+                ? 'Workspace: Catastrophe Lab (click to switch)'
+                : 'Workspace: Wormhole Explorer (click to switch)'
+            }
+            className={`flex h-8 w-8 items-center justify-center rounded border bg-[#080c14]/80 font-mono transition ${
+              modeMenuOpen
+                ? 'border-cyan-500/70 text-cyan-200 opacity-100'
+                : isCatastropheMode
+                  ? 'border-cyan-500/40 text-cyan-300/80 opacity-75 hover:border-cyan-400/80 hover:text-cyan-100 hover:opacity-100'
+                  : 'border-slate-700/70 text-slate-400 opacity-45 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
+            }`}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+              className="h-4 w-4"
+              aria-hidden="true"
+            >
+              <path d="M2.5 11.5L8 14L13.5 11.5M2.5 8L8 10.5L13.5 8M8 2L13.5 4.5L8 7L2.5 4.5L8 2Z" />
+            </svg>
+          </button>
+        </div>
+      )}
 
       {shaderError && (
         <div className="absolute bottom-16 right-4 z-20 max-w-sm rounded-lg border border-red-500/50 bg-red-950/90 p-3 text-[11px] text-red-100">

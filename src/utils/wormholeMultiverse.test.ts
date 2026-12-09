@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CATASTROPHE_PRESETS,
+  createCatastropheGenerator,
+  createCatastropheLabGraph,
   createDefaultUniverseNode,
   createDefaultWormholeEdge,
   createPresetMultiverseGraph,
@@ -14,6 +17,7 @@ import {
   GRID_OVERRIDE_TEX_WIDTH,
   MOUTH_TEXELS_PER_ROW,
   packMultiverseToFloatBuffers,
+  packShapeAndFieldType,
   parseHexColorSrgb,
   parseMultiverseGraphJson,
   quaternionFromEulerDeg,
@@ -21,6 +25,8 @@ import {
   quatRotateVec3,
   serializeMultiverseGraph,
   UNIVERSE_TEXELS_PER_ROW,
+  unpackShapeAndFieldType,
+  type MouthFieldType,
   type MultiverseGraph,
   type TwoUniverseSceneParams,
 } from './wormholeMultiverse.ts';
@@ -579,6 +585,93 @@ test('serializeMultiverseGraph and parseMultiverseGraphJson persist multi-univer
   assert.equal(parsed.keyframes[1].room, 2);
   assert.deepEqual(parsed.keyframes[1].position, [-2, 0.5, 5]);
 });
+
+test('fieldType packs losslessly alongside shapeId into uMouthData texel 2 .w and round-trips JSON', () => {
+  const shapes = [0, 1, 2, 3, 4, 5, 6] as const;
+  const fieldTypes: readonly MouthFieldType[] = [0, 1, 2];
+
+  for (const shape of shapes) {
+    for (const fieldType of fieldTypes) {
+      const packed = packShapeAndFieldType(shape, fieldType);
+      if (fieldType === 0) {
+        assert.equal(packed, shape, 'fieldType=0 must equal raw shapeId for backward compatibility');
+      }
+      const unpacked = unpackShapeAndFieldType(packed);
+      assert.equal(unpacked.shape, shape);
+      assert.equal(unpacked.fieldType, fieldType);
+    }
+  }
+
+  const graph = createCatastropheLabGraph('multi-phase');
+  const packedBuf = packMultiverseToFloatBuffers(graph);
+  assert.equal(packedBuf.universeCount, 4);
+  assert.equal(packedBuf.mouthCount, 6);
+
+  // Verify each mouth row in R0 (first 3 rows) carries the exact packed shape + fieldType * 16
+  const expected = [
+    { shape: 0, fieldType: 1 }, // Primary Cusp Fold
+    { shape: 3, fieldType: 2 }, // Ridge Repeller
+    { shape: 6, fieldType: 0 }, // Tetrahedral Basin
+  ];
+  for (let i = 0; i < expected.length; i++) {
+    const base = i * MOUTH_TEXELS_PER_ROW * 4;
+    const unpacked = unpackShapeAndFieldType(packedBuf.mouthData[base + 11]);
+    assert.equal(unpacked.shape, expected[i].shape);
+    assert.equal(unpacked.fieldType, expected[i].fieldType);
+  }
+
+  // Verify JSON serialization preserves non-zero fieldType cleanly
+  const json = serializeMultiverseGraph(graph);
+  const parsed = parseMultiverseGraphJson(json);
+  assert.equal(parsed.graph.wormholes[0].fieldType, 1);
+  assert.equal(parsed.graph.wormholes[1].fieldType, 2);
+  assert.equal(parsed.graph.wormholes[2].fieldType, undefined);
+});
+
+test('createCatastropheLabGraph presets and createCatastropheGenerator produce valid z=0 generators', () => {
+  const expectedAxes: Record<string, { x: string; y: string }> = {
+    'liquidity-freeze': { x: 'Interest Rates', y: 'Household Debt' },
+    'triple-point': { x: 'Temperature', y: 'Pressure' },
+    'capital-sink': { x: 'Market Access', y: 'Regulation' },
+    'butterfly-pocket': { x: 'Polarization', y: 'Tension' },
+  };
+
+  const allPresets = [
+    'cusp-fold',
+    'watershed-barrier',
+    'multi-phase',
+    'liquidity-freeze',
+    'triple-point',
+    'capital-sink',
+    'butterfly-pocket',
+  ] as const;
+
+  assert.equal(CATASTROPHE_PRESETS.length, allPresets.length);
+
+  for (const preset of allPresets) {
+    const meta = CATASTROPHE_PRESETS.find((p) => p.id === preset);
+    assert.ok(meta, `missing CATASTROPHE_PRESETS metadata for ${preset}`);
+    if (expectedAxes[preset]) {
+      assert.deepEqual(meta.axisLabels, expectedAxes[preset]);
+    }
+    const graph = createCatastropheLabGraph(preset);
+    assert.ok(graph.universes.length >= 3);
+    assert.ok(graph.wormholes.length >= 1);
+    assert.equal(detectMouthOverlaps(graph).length, 0, `preset ${preset} should have zero mouth overlaps`);
+    for (const wh of graph.wormholes) {
+      assert.equal(wh.mouthA.universeId, 'R0');
+      assert.equal(wh.mouthA.position[2], 0);
+      assert.deepEqual(wh.mouthA.position, wh.mouthB.position);
+    }
+  }
+
+  const baseGraph = createCatastropheLabGraph('cusp-fold');
+  const added = createCatastropheGenerator(baseGraph, 2);
+  assert.equal(added.fieldType, 2);
+  assert.equal(added.mouthA.universeId, 'R0');
+  assert.equal(added.mouthA.position[2], 0);
+});
+
 
 
 
