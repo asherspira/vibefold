@@ -31,6 +31,7 @@ import {
   CatastrophePanel,
   type CatastropheLayersState,
 } from './CatastrophePanel';
+import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
 import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
 import {
@@ -54,6 +55,7 @@ import {
 import { detectSkyFileKind, loadHdriTexture } from '../utils/wormholeHdri';
 import {
   CATASTROPHE_PRESETS,
+  createBlankCatastropheLabGraph,
   createCatastropheLabGraph,
   createPresetMultiverseGraph,
   crossMouthWorld,
@@ -81,6 +83,7 @@ import {
   type CatastropheParticle,
 } from '../utils/catastropheParticles';
 import {
+  createBlankAxisDomains,
   DEFAULT_CALIBRATION_SPAN,
   formatAxisDelta,
   formatAxisValue,
@@ -416,6 +419,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     phaseRegimes: true,
     calcBoundary: true,
   });
+  const [catastropheSpreadsheetOpen, setCatastropheSpreadsheetOpen] = useState<boolean>(false);
+  const [catastropheViewportSize, setCatastropheViewportSize] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 1280, height: 720 });
 
   // Catastrophe Lab interactive particle probes & emitter state
   const [catastropheInteractionMode, setCatastropheInteractionMode] =
@@ -1874,6 +1882,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       viewCamera.updateProjectionMatrix();
       renderer.getDrawingBufferSize(uniforms.uResolution.value);
       syncParticleCanvasSize();
+      setCatastropheViewportSize((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height }
+      );
       dirtyRef.current = true;
     };
     applySize();
@@ -3042,6 +3053,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     }
     if (nextMode === 'explorer') {
       stopCatastropheSolver(false);
+      setCatastropheSpreadsheetOpen(false);
     }
     appModeRef.current = nextMode;
     setAppMode(nextMode);
@@ -3069,6 +3081,30 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     particlesRef.current = [];
     particleBurstIndexRef.current = 0;
     setParticleCount(0);
+    setCatastropheReadout(null);
+    setSolverFitError(null);
+    setSolverEvaluations(0);
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleCreateBlankCatastropheSetup = () => {
+    stopCatastropheSolver(false);
+    const nextGraph = createBlankCatastropheLabGraph();
+    catastropheGraphRef.current = nextGraph;
+    setCatastrophePreset('custom');
+    setCatastropheGraph(nextGraph);
+    setSelectedGeneratorId(null);
+    setAxisDomains(createBlankAxisDomains());
+    setOrthoScale(4.0);
+    setControlCenter([0, 0]);
+    setControlGridDensity(1.5);
+    particlesRef.current = [];
+    particleBurstIndexRef.current = 0;
+    setParticleCount(0);
+    clearTargetVectorGrid(targetGridRef.current);
+    setPaintedCellCount(0);
+    setExcludedPaintedCellCount(0);
     setCatastropheReadout(null);
     setSolverFitError(null);
     setSolverEvaluations(0);
@@ -3239,7 +3275,38 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onToggleSolveField={handleToggleSolveField}
           solverFitError={solverFitError}
           solverEvaluations={solverEvaluations}
+          spreadsheetOpen={catastropheSpreadsheetOpen}
+          onToggleSpreadsheet={() => setCatastropheSpreadsheetOpen((prev) => !prev)}
+          onCreateBlankSetup={handleCreateBlankCatastropheSetup}
           onToggleUi={toggleUi}
+        />
+      )}
+
+      {/* Catastrophe Lab Spreadsheet Data Grid (Fold Generators + Control Space) */}
+      {isCatastropheMode && (
+        <CatastropheSpreadsheetModal
+          open={catastropheSpreadsheetOpen}
+          onClose={() => setCatastropheSpreadsheetOpen(false)}
+          graph={catastropheGraph}
+          onChangeGraph={handleChangeCatastropheGraph}
+          selectedGeneratorId={selectedGeneratorId}
+          onSelectGenerator={setSelectedGeneratorId}
+          axisDomains={axisDomains}
+          onChangeAxisDomains={setAxisDomains}
+          orthoScale={orthoScale}
+          onChangeOrthoScale={setOrthoScale}
+          controlCenter={controlCenter}
+          onChangeControlCenter={(nextCenter) => {
+            controlCenterRef.current = nextCenter;
+            setControlCenter(nextCenter);
+            particleOverlayDirtyRef.current = true;
+            dirtyRef.current = true;
+          }}
+          gridDensity={controlGridDensity}
+          onChangeGridDensity={setControlGridDensity}
+          viewportSize={catastropheViewportSize}
+          onResetControlView={handleResetControlView}
+          onCreateBlankSetup={handleCreateBlankCatastropheSetup}
         />
       )}
 

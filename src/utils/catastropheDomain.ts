@@ -76,6 +76,71 @@ export function realToSim(
   return (t * 2 - 1) * safeScale;
 }
 
+export interface ControlViewportMetrics {
+  width: number;
+  height: number;
+  orthoScale: number;
+  controlCenter: readonly [number, number];
+}
+
+/**
+ * Converts a simulation-space (X, Y) coordinate into canvas screen pixel coordinates (px).
+ */
+export function simToScreen(
+  simX: number,
+  simY: number,
+  viewport: ControlViewportMetrics
+): [number, number] {
+  const w = Math.max(viewport.width, 1);
+  const h = Math.max(viewport.height, 1);
+  const pxPerUnit = (h * 0.5) / Math.max(viewport.orthoScale, 1e-4);
+  const [cx, cy] = viewport.controlCenter;
+  return [
+    w * 0.5 + (simX - cx) * pxPerUnit,
+    h * 0.5 - (simY - cy) * pxPerUnit,
+  ];
+}
+
+/**
+ * Inverse of simToScreen: converts canvas screen pixel coordinates (px) back to simulation (X, Y).
+ */
+export function screenToSim(
+  screenX: number,
+  screenY: number,
+  viewport: ControlViewportMetrics
+): [number, number] {
+  const w = Math.max(viewport.width, 1);
+  const h = Math.max(viewport.height, 1);
+  const pxPerUnit = (h * 0.5) / Math.max(viewport.orthoScale, 1e-4);
+  const [cx, cy] = viewport.controlCenter;
+  return [
+    cx + (screenX - w * 0.5) / pxPerUnit,
+    cy - (screenY - h * 0.5) / pxPerUnit,
+  ];
+}
+
+/**
+ * Creates a clean blank 1:1 Control Space domain configuration anchored to [-4, +4].
+ */
+export function createBlankAxisDomains(): ControlAxisDomains {
+  return {
+    x: {
+      label: 'X Variable',
+      unit: '',
+      min: WORLD_ANCHOR_MIN,
+      max: WORLD_ANCHOR_MAX,
+      decimals: 2,
+    },
+    y: {
+      label: 'Y Variable',
+      unit: '',
+      min: WORLD_ANCHOR_MIN,
+      max: WORLD_ANCHOR_MAX,
+      decimals: 2,
+    },
+  };
+}
+
 function clampDecimals(decimals: number): number {
   if (!Number.isFinite(decimals)) return 2;
   return Math.max(0, Math.min(6, Math.round(decimals)));

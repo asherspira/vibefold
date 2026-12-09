@@ -2317,4 +2317,16 @@ export function createCatastropheGenerator(
   };
 }
 
+/**
+ * Creates a clean blank Catastrophe Lab graph with 0 fold generators and the
+ * standard phase regimes (R0..R3) ready for building a custom manifold from scratch.
+ */
+export function createBlankCatastropheLabGraph(): MultiverseGraph {
+  const base = createCatastropheLabGraph('cusp-fold');
+  return {
+    universes: base.universes,
+    wormholes: [],
+  };
+}
+
 

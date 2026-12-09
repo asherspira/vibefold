@@ -4,6 +4,7 @@ import {
   Cpu,
   Crosshair,
   EyeOff,
+  FilePlus2,
   Grid,
   Hand,
   Layers,
@@ -15,6 +16,7 @@ import {
   Scan,
   Sparkles,
   Square,
+  Table2,
   Trash2,
   Waves,
 } from 'lucide-react';
@@ -104,6 +106,9 @@ interface CatastrophePanelProps {
   onToggleSolveField: () => void;
   solverFitError: number | null;
   solverEvaluations: number;
+  spreadsheetOpen: boolean;
+  onToggleSpreadsheet: () => void;
+  onCreateBlankSetup: () => void;
   onToggleUi: () => void;
 }
 
@@ -313,6 +318,9 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   onToggleSolveField,
   solverFitError,
   solverEvaluations,
+  spreadsheetOpen,
+  onToggleSpreadsheet,
+  onCreateBlankSetup,
   onToggleUi,
 }) => {
   const selectedGen = useMemo<WormholeEdge | null>(() => {
@@ -430,6 +438,33 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           <EyeOff className="h-3 w-3 text-slate-400" />
           <span>Hide</span>
           <kbd className="font-mono text-[9px] text-slate-400">Shift</kbd>
+        </button>
+      </div>
+
+      {/* Quick Workspace Actions: Data Grid & New Blank Setup */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={onToggleSpreadsheet}
+          className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-semibold transition ${
+            spreadsheetOpen
+              ? 'border-cyan-400/90 bg-cyan-950/70 text-cyan-100'
+              : 'border-slate-700/90 bg-slate-900/90 text-slate-200 hover:border-cyan-500/70 hover:text-cyan-100'
+          }`}
+          title="Open spreadsheet datagrid for all fold generators and Control Space (screen & adjusted coordinates)"
+        >
+          <Table2 className="h-3 w-3 shrink-0 text-cyan-300" />
+          <span>{spreadsheetOpen ? 'Hide Data Grid' : 'Data Grid'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onCreateBlankSetup}
+          className="flex items-center justify-center gap-1.5 whitespace-nowrap rounded border border-slate-700/90 bg-slate-900/90 px-2 py-1.5 text-[10px] font-semibold text-slate-200 transition hover:border-amber-400/70 hover:text-amber-100"
+          title="Start a clean blank setup with 0 generators and reset Control Space"
+        >
+          <FilePlus2 className="h-3 w-3 shrink-0 text-amber-300" />
+          <span>New Blank</span>
         </button>
       </div>
 

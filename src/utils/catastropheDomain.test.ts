@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createBlankAxisDomains,
   DEFAULT_CALIBRATION_SPAN,
   formatAxisDelta,
   formatAxisValue,
   inferAxisDecimals,
   realToSim,
+  screenToSim,
   simDeltaToReal,
   simToReal,
+  simToScreen,
   type AxisDomain,
 } from './catastropheDomain.ts';
 
@@ -72,4 +75,29 @@ test('formatAxisValue and formatAxisDelta handle currency prefixes, tight units,
   assert.equal(inferAxisDecimals(0.25, 7.5), 2);
   assert.equal(inferAxisDecimals(5, 40), 1);
   assert.equal(inferAxisDecimals(0, 400), 0);
+});
+
+test('simToScreen and screenToSim round-trip cleanly with pan and zoom, and createBlankAxisDomains is 1:1', () => {
+  const viewport = {
+    width: 1200,
+    height: 800,
+    orthoScale: 4,
+    controlCenter: [1.0, -0.5] as const,
+  };
+  // Origin at controlCenter maps to exact canvas center
+  const [cxPx, cyPx] = simToScreen(1.0, -0.5, viewport);
+  assert.ok(Math.abs(cxPx - 600) < 1e-9);
+  assert.ok(Math.abs(cyPx - 400) < 1e-9);
+
+  // Round-trip arbitrary point
+  const [sx, sy] = simToScreen(2.5, 1.5, viewport);
+  const [rx, ry] = screenToSim(sx, sy, viewport);
+  assert.ok(Math.abs(rx - 2.5) < 1e-9);
+  assert.ok(Math.abs(ry - 1.5) < 1e-9);
+
+  const blank = createBlankAxisDomains();
+  assert.equal(blank.x.min, -4);
+  assert.equal(blank.x.max, 4);
+  assert.equal(blank.y.min, -4);
+  assert.equal(blank.y.max, 4);
 });
