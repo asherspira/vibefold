@@ -522,7 +522,8 @@ vec3 catastropheRegimeColor(int universeIdx, int crossings, float signedRatio2d,
   if (universeIdx == 0 && crossings == 0) {
     // Baseline obsidian canvas with subtle violet-slate shading on folded (det J < 0) sheets
     vec3 flatSheet = vec3(0.032, 0.044, 0.068);
-    vec3 foldedSheet = vec3(0.115, 0.064, 0.145);
+    // Upside-down copy of the same sheet (det J < 0), kept distinct from phase-regime fills.
+    vec3 foldedSheet = vec3(0.24, 0.08, 0.30);
     return signedRatio2d < 0.0 ? foldedSheet : flatSheet;
   }
   int idx = universeIdx - (universeIdx / 6) * 6;
@@ -599,6 +600,25 @@ vec2 evalDisplacementArrow(vec2 startXY, vec2 disp, float orthoScale, float pixe
   float aa = max(pixelWorld * 1.15, cellSize * 0.02);
   float alpha = (1.0 - smoothstep(strokeHalf, strokeHalf + aa, dArrow)) * smoothstep(0.015, 0.08, magNorm);
   return vec2(alpha, magNorm);
+}
+
+// Signed distance on the z = 0 control plane to the nearest mouth placed on the
+// starting sheet. The zero contour is the door rim (the shape's edge), separate
+// from the gold crease where det J = 0.
+float controlPlaneDoorGap(vec2 xy) {
+  int uIdx = clamp(uStartUniverse, 0, max(uUniverseCount - 1, 0));
+  UniverseParams sheet = fetchUniverse(uIdx);
+  int count = min(sheet.mouthCount, MAX_MOUTHS_PER_UNIVERSE);
+  if (count <= 0) return 1e3;
+
+  float best = 1e3;
+  for (int k = 0; k < MAX_MOUTHS_PER_UNIVERSE; k++) {
+    if (k >= count) break;
+    MouthParams m = fetchMouth(sheet.mouthOffset + k);
+    vec3 localPos = quatRotateInv(m.quat, vec3(xy, 0.0) - m.center);
+    best = min(best, sdMouth(localPos, m.shape, m.radius, m.scale));
+  }
+  return best;
 }
 
 void main() {
@@ -856,11 +876,14 @@ void main() {
       ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, hitBounceCap)
       : vec3(0.032, 0.044, 0.068);
 
-    // Subtle flow-magnitude undertone when Displacement Vectors layer is active
+    // Subtle flow-magnitude undertone when Displacement Vectors layer is active.
+    // Cyan on the flat sheet, violet where the grid has turned over.
     vec2 disp = finalPos.xy - startPos.xy;
     vec2 arrowInfo = evalDisplacementArrow(startPos.xy, disp, orthoScale, pixelWorld);
+    bool upsideDown = signedRatio2d < 0.0;
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) {
-      col = mix(col, col + vec3(0.015, 0.065, 0.095), arrowInfo.y * 0.45);
+      vec3 undertone = upsideDown ? vec3(0.09, 0.02, 0.11) : vec3(0.015, 0.065, 0.095);
+      col = mix(col, col + undertone, arrowInfo.y * 0.45);
     }
 
     // 2. Flat Cartesian Output Grid evaluated directly on finalPos.xy
@@ -874,8 +897,11 @@ void main() {
     }
 
     // 3. Procedural 2D Displacement Vector Field Overlay
+    // Flat sheet arrows stay cyan. Upside-down sheet arrows are violet.
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d && arrowInfo.x > 0.001) {
-      vec3 arrowCol = mix(vec3(0.08, 0.80, 0.94), vec3(0.98, 0.68, 0.18), arrowInfo.y);
+      vec3 flatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
+      vec3 turnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
+      vec3 arrowCol = upsideDown ? turnedArrow : flatArrow;
       col = mix(col, arrowCol, arrowInfo.x * 0.88);
     }
 
@@ -888,6 +914,15 @@ void main() {
       col = mix(col, vec3(0.98, 0.58, 0.12), foldGlow2d * 0.82);
       col = mix(col, vec3(1.0, 0.97, 0.88), foldCore2d);
     }
+
+    // 5. Door rim: the shape's edge on the control plane, drawn in rose so it
+    // does not share the gold crease (det J = 0).
+    float doorGap = controlPlaneDoorGap(startPos.xy);
+    float doorSpan = max(fwidth(doorGap) * 1.35, pixelWorld * 1.25);
+    float doorRim = 1.0 - smoothstep(doorSpan * 0.15, doorSpan, abs(doorGap));
+    float doorCore = 1.0 - smoothstep(0.0, doorSpan * 0.42, abs(doorGap));
+    col = mix(col, vec3(0.96, 0.34, 0.55), doorRim * 0.92);
+    col = mix(col, vec3(1.0, 0.90, 0.93), doorCore);
 
     fragColor = vec4(col, 1.0);
     return;

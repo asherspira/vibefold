@@ -10,6 +10,7 @@ import {
   Layers,
   MoveUpRight,
   Pause,
+  Pipette,
   Play,
   Plus,
   RotateCcw,
@@ -32,7 +33,11 @@ import {
   type MultiverseGraph,
   type WormholeEdge,
 } from '../utils/wormholeMultiverse';
-import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
+import type {
+  CatastropheInteractionMode,
+  CatastropheProbeSample,
+  ProbeSheetSample,
+} from '../utils/catastropheParticles';
 import {
   BRUSH_FALLOFF_PROFILES,
   SOLVER_PACE_OPTIONS,
@@ -110,6 +115,147 @@ interface CatastrophePanelProps {
   onToggleSpreadsheet: () => void;
   onCreateBlankSetup: () => void;
   onToggleUi: () => void;
+}
+
+const SHEET_LEGEND: readonly { color: string; label: string; hint: string }[] = [
+  { color: '#22d3ee', label: 'Flat sheet', hint: 'Cyan arrows. The grid is right-side up.' },
+  { color: '#c761fa', label: 'Upside-down sheet', hint: 'Violet arrows. The same flow, grid turned over.' },
+  { color: '#f5568c', label: 'Door rim', hint: 'Rose outline. The edge of a shape, the door into another room.' },
+  { color: '#fbbf24', label: 'Crease', hint: 'Gold curve. Where the stretch hits zero (det J = 0).' },
+  { color: '#0e7490', label: 'Other room', hint: 'Colored fill. The ray went through a door.' },
+];
+
+export function CatastropheSheetLegend() {
+  return (
+    <div
+      aria-label="Sheet legend"
+      className="pointer-events-none absolute bottom-4 right-4 z-20 flex max-w-[calc(100%-23rem)] flex-wrap gap-1.5 rounded-lg border border-slate-800 bg-[#080c14]/92 px-2.5 py-2 shadow-lg"
+    >
+      {SHEET_LEGEND.map((item) => (
+        <span
+          key={item.label}
+          title={item.hint}
+          className="flex items-center gap-1.5 font-mono text-[10px] text-slate-200"
+        >
+          <span
+            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/20"
+            style={{ backgroundColor: item.color }}
+          />
+          {item.label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function formatSigned(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  const sign = value < 0 ? '−' : '+';
+  return `${sign}${Math.abs(value).toFixed(2)}`;
+}
+
+function VectorGlyph({ x, y }: { x: number; y: number }) {
+  const mag = Math.hypot(x, y);
+  if (mag < 0.04) {
+    return <span className="inline-block h-1.5 w-1.5 rounded-full bg-slate-500" title="Still" />;
+  }
+  const deg = (Math.atan2(-y, x) * 180) / Math.PI;
+  return (
+    <svg
+      width="28"
+      height="14"
+      viewBox="0 0 28 14"
+      aria-hidden="true"
+      className="shrink-0"
+      style={{ transform: `rotate(${deg}deg)` }}
+    >
+      <line x1="2" y1="7" x2="20" y2="7" stroke="currentColor" strokeWidth="1.4" />
+      <polygon points="18,3.2 26,7 18,10.8" fill="currentColor" />
+    </svg>
+  );
+}
+
+function sheetStatus(sheet: ProbeSheetSample): string {
+  if (!sheet.hasMouths || !sheet.nearestName) return 'No generator on this sheet.';
+  const door = sheet.destUniverseName
+    ? `Door opens into ${sheet.destUniverseName}.`
+    : 'This generator stays in this room.';
+  if (sheet.insideShape) return `Inside ${sheet.nearestName}. ${door}`;
+  if (sheet.onDoorRim) return `On the door rim of ${sheet.nearestName}. ${door}`;
+  return `Outside the doors. Nearest is ${sheet.nearestName}.`;
+}
+
+export function CatastropheProbeCard({
+  sample,
+  axisDomains,
+}: {
+  sample: CatastropheProbeSample | null;
+  axisDomains: ControlAxisDomains;
+}) {
+  return (
+    <div
+      aria-live="polite"
+      className="pointer-events-none absolute right-4 top-4 z-20 w-72 max-w-[calc(100%-2rem)] rounded-lg border border-fuchsia-500/40 bg-[#080c14]/95 p-3 text-slate-100 shadow-2xl"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-fuchsia-200">
+          Sheet probe
+        </span>
+        {sample && (
+          <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+            {formatAxisValue(simToReal(sample.x, DEFAULT_CALIBRATION_SPAN, axisDomains.x), axisDomains.x)}
+            {' · '}
+            {formatAxisValue(simToReal(sample.y, DEFAULT_CALIBRATION_SPAN, axisDomains.y), axisDomains.y)}
+          </span>
+        )}
+      </div>
+
+      {!sample ? (
+        <p className="pt-2 font-mono text-[10px] leading-relaxed text-slate-400">
+          Hover or drag across the picture. Each sheet shows its one shove vector.
+        </p>
+      ) : (
+        <ul className="mt-2 flex max-h-[min(24rem,calc(100vh-8rem))] flex-col gap-2 overflow-y-auto">
+          {sample.sheets.map((sheet) => {
+            const fieldMeta =
+              sheet.nearestField === null
+                ? null
+                : MOUTH_FIELD_TYPES.find((f) => f.id === sheet.nearestField);
+            return (
+              <li
+                key={sheet.universeId}
+                className="rounded border border-slate-800 bg-slate-950/70 px-2 py-1.5"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="truncate text-[10px] font-medium text-slate-100">
+                    {sheet.universeId} · {sheet.universeName}
+                  </span>
+                  {fieldMeta && (
+                    <span className="shrink-0 font-mono text-[9px] text-slate-400">
+                      {fieldMeta.shortLabel}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1 flex items-center gap-2 text-cyan-200">
+                  <VectorGlyph x={sheet.ax} y={sheet.ay} />
+                  <span className="font-mono text-[10px] tabular-nums text-slate-200">
+                    {formatSigned(sheet.ax)}, {formatSigned(sheet.ay)}
+                  </span>
+                </div>
+                <p className="mt-1 font-mono text-[9px] leading-snug text-slate-400">
+                  {sheetStatus(sheet)}
+                </p>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <p className="mt-2 border-t border-slate-800 pt-1.5 font-mono text-[9px] leading-snug text-slate-500">
+        One shove per sheet. This point is not a polynomial, so there are no extra roots.
+      </p>
+    </div>
+  );
 }
 
 interface LabSliderProps {
@@ -513,8 +659,8 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           </span>
         </div>
 
-        {/* Unified 3-Way Control-Plane Interaction Tool */}
-        <div className="grid grid-cols-3 gap-1">
+        {/* Control-plane tools: pan, fire, brush, sheet probe */}
+        <div className="grid grid-cols-4 gap-1">
           <button
             type="button"
             onClick={() => onChangeInteractionMode('pan')}
@@ -539,7 +685,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             title="Click to drop a particle, or drag to slingshot with velocity"
           >
             <Crosshair className="h-3 w-3 shrink-0" />
-            <span>Fire Probe</span>
+            <span>Fire</span>
           </button>
           <button
             type="button"
@@ -552,7 +698,20 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             title="Drag anywhere on the visible canvas to groom target vectors (outside [-4, +4] is excluded from solver)"
           >
             <Brush className="h-3 w-3 shrink-0" />
-            <span>Brush Field</span>
+            <span>Brush</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeInteractionMode('probe')}
+            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1 py-1 text-[10px] font-medium transition ${
+              interactionMode === 'probe'
+                ? 'border-fuchsia-400/90 bg-fuchsia-950/60 text-fuchsia-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Hover or drag to read the shove vector on every sheet"
+          >
+            <Pipette className="h-3 w-3 shrink-0" />
+            <span>Probe</span>
           </button>
         </div>
 
@@ -1324,7 +1483,9 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           ? 'Drag to groom target vectors'
           : interactionMode === 'fire'
             ? 'Click to drop · Drag to launch'
-            : 'Drag viewport to pan'}{' '}
+            : interactionMode === 'probe'
+              ? 'Drag to read each sheet’s vector'
+              : 'Drag viewport to pan'}{' '}
         · Scroll to zoom · Center (
         {formatAxisValue(
           simToReal(controlCenter[0], DEFAULT_CALIBRATION_SPAN, axisDomains.x),

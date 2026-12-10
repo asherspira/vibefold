@@ -8,6 +8,7 @@ import {
   createParticle,
   evalCatastropheField2D,
   getRegimeParticleColors,
+  sampleCatastropheProbe,
   spawnWavefrontBurst,
   stepCatastropheParticles,
 } from './catastropheParticles.ts';
@@ -82,6 +83,35 @@ test('stepCatastropheParticles transitions particle regime and trail color when 
   const c2 = getRegimeParticleColors(2);
   assert.notDeepEqual(c0.trailRgb, c1.trailRgb);
   assert.notDeepEqual(c1.trailRgb, c2.trailRgb);
+});
+
+test('sampleCatastropheProbe lists one shove per sheet and the door at a spherical sink', () => {
+  const attractor = makeSingleGeneratorGraph(0);
+  const outside = sampleCatastropheProbe(attractor, 2, 0);
+  const baseline = outside.sheets[0];
+  const partner = outside.sheets.find((s) => s.universeId === 'R1');
+
+  assert.ok(baseline, 'baseline sheet is always listed');
+  assert.equal(baseline.universeName, 'Baseline Sheet');
+  assert.ok(baseline.ax < -0.5, `expected an inward shove, got ax=${baseline.ax}`);
+  assert.equal(baseline.insideShape, false);
+  assert.equal(baseline.onDoorRim, false);
+  assert.equal(baseline.nearestField, 0);
+  assert.equal(baseline.destUniverseId, 'R1');
+  assert.ok(partner, 'the partner room is its own sheet');
+  assert.ok(partner.ax < -0.5);
+  assert.equal(partner.destUniverseId, 'R0');
+  assert.equal(
+    outside.sheets.some((s) => s.universeId === 'R2'),
+    false,
+    'empty rooms are omitted'
+  );
+
+  const inside = sampleCatastropheProbe(attractor, 0, 0);
+  assert.equal(inside.sheets[0].insideShape, true);
+  assert.ok(Math.abs(inside.sheets[0].ax) < 0.05);
+  assert.ok(Math.abs(inside.sheets[0].ay) < 0.05);
+  assert.equal(inside.sheets[0].nearestName, 'Test Generator');
 });
 
 test('spawnWavefrontBurst creates 24 evenly spaced particles alternating line and ring patterns', () => {
