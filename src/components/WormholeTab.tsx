@@ -29,6 +29,8 @@ import {
 } from './MultiverseWorkspaceDrawer';
 import {
   CatastrophePanel,
+  CatastropheProbeCard,
+  CatastropheSheetLegend,
   type CatastropheLayersState,
 } from './CatastrophePanel';
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
@@ -77,10 +79,12 @@ import {
   evalCatastropheField2D,
   getRegimeParticleColors,
   MAX_CATASTROPHE_PARTICLES,
+  sampleCatastropheProbe,
   spawnWavefrontBurst,
   stepCatastropheParticles,
   type CatastropheInteractionMode,
   type CatastropheParticle,
+  type CatastropheProbeSample,
 } from '../utils/catastropheParticles';
 import {
   createBlankAxisDomains,
@@ -440,6 +444,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     driftY: number;
     regimeId?: string;
   } | null>(null);
+  const [catastropheProbe, setCatastropheProbe] = useState<CatastropheProbeSample | null>(null);
   const particleCanvasRef = useRef<HTMLCanvasElement>(null);
   const particlesRef = useRef<CatastropheParticle[]>([]);
   const particleBurstIndexRef = useRef<number>(0);
@@ -812,6 +817,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       lastWorldY: number;
     } | null = null;
     let brushHoverWorld: [number, number] | null = null;
+    let probeWorld: [number, number] | null = null;
+    let probeSample: CatastropheProbeSample | null = null;
+    let probePointerId = -1;
 
     let generatorDragState: {
       pointerId: number;
@@ -875,6 +883,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const onCatastrophePointerDown = (event: PointerEvent) => {
       if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
       if (event.button !== 0) return;
+
+      if (catastropheInteractionModeRef.current === 'probe') {
+        probePointerId = event.pointerId;
+        updateSheetProbe(event.clientX, event.clientY, true);
+        renderer.domElement.setPointerCapture(event.pointerId);
+        return;
+      }
 
       if (catastropheInteractionModeRef.current === 'brush') {
         const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
@@ -952,9 +967,30 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let pointerHoveringCatastrophe = false;
     let lastCatastropheHudUpdate = 0;
 
+    const updateSheetProbe = (clientX: number, clientY: number, force: boolean) => {
+      const [wx, wy] = clientToControlWorld(clientX, clientY);
+      probeWorld = [wx, wy];
+      probeSample = sampleCatastropheProbe(catastropheGraphRef.current, wx, wy);
+      particleOverlayDirtyRef.current = true;
+      const now = performance.now();
+      if (force || now - lastCatastropheHudUpdate >= 32) {
+        lastCatastropheHudUpdate = now;
+        setCatastropheProbe(probeSample);
+      }
+    };
+
     const onCatastrophePointerMove = (event: PointerEvent) => {
       if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
       pointerHoveringCatastrophe = true;
+
+      if (catastropheInteractionModeRef.current === 'probe') {
+        if (hoveredGeneratorId !== null) {
+          hoveredGeneratorId = null;
+          renderer.domElement.style.cursor = '';
+        }
+        updateSheetProbe(event.clientX, event.clientY, false);
+        return;
+      }
 
       if (catastropheInteractionModeRef.current === 'brush') {
         if (hoveredGeneratorId !== null) {
@@ -1128,6 +1164,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const onCatastrophePointerUp = (event: PointerEvent) => {
+      if (probePointerId === event.pointerId) {
+        probePointerId = -1;
+        updateSheetProbe(event.clientX, event.clientY, true);
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
+
       if (generatorDragState && event.pointerId === generatorDragState.pointerId) {
         generatorDragState = null;
         if (renderer.domElement.hasPointerCapture(event.pointerId)) {
@@ -1861,6 +1906,49 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ctx.fillStyle = 'rgba(251, 207, 232, 0.95)';
         ctx.fillText(badgeText, tagX, tagY);
 
+        ctx.restore();
+      }
+
+      if (catastropheInteractionModeRef.current === 'probe' && probeWorld && probeSample) {
+        const px = toPxX(probeWorld[0]);
+        const py = toPxY(probeWorld[1]);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(244, 114, 182, 0.95)';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(px, py, 6, 0, Math.PI * 2);
+        ctx.moveTo(px - 11, py);
+        ctx.lineTo(px + 11, py);
+        ctx.moveTo(px, py - 11);
+        ctx.lineTo(px, py + 11);
+        ctx.stroke();
+
+        for (let i = probeSample.sheets.length - 1; i >= 0; i--) {
+          const sheet = probeSample.sheets[i];
+          const mag = Math.hypot(sheet.ax, sheet.ay);
+          if (mag < 0.04) continue;
+          const len = Math.min(70, 16 + mag * 5);
+          const ux = sheet.ax / mag;
+          const uy = -sheet.ay / mag;
+          const ex = px + ux * len;
+          const ey = py + uy * len;
+          const [r, g, b] = getRegimeParticleColors(sheet.universeIdx).trailRgb;
+          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.95)`;
+          ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.95)`;
+          ctx.lineWidth = i === 0 ? 2.1 : 1.35;
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+          const head = 8;
+          const wing = 4.2;
+          ctx.beginPath();
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - ux * head - uy * wing, ey - uy * head + ux * wing);
+          ctx.lineTo(ex - ux * head + uy * wing, ey - uy * head - ux * wing);
+          ctx.closePath();
+          ctx.fill();
+        }
         ctx.restore();
       }
 
@@ -3208,11 +3296,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ref={containerRef}
         className={`absolute inset-0 z-0 touch-none select-none ${
           isCatastropheMode
-            ? catastropheInteractionMode === 'brush'
+            ? catastropheInteractionMode === 'brush' ||
+              catastropheInteractionMode === 'fire' ||
+              catastropheInteractionMode === 'probe'
               ? 'cursor-crosshair'
-              : catastropheInteractionMode === 'fire'
-                ? 'cursor-crosshair'
-                : 'cursor-grab active:cursor-grabbing'
+              : 'cursor-grab active:cursor-grabbing'
             : ''
         }`}
       />
@@ -3247,7 +3335,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           layers={catastropheLayers}
           onChangeLayers={setCatastropheLayers}
           interactionMode={catastropheInteractionMode}
-          onChangeInteractionMode={setCatastropheInteractionMode}
+          onChangeInteractionMode={(mode) => {
+            setCatastropheInteractionMode(mode);
+            if (mode !== 'probe') setCatastropheProbe(null);
+            particleOverlayDirtyRef.current = true;
+          }}
           particlesRunning={particlesRunning}
           onToggleParticlesRunning={() => setParticlesRunning((prev) => !prev)}
           particleCount={particleCount}
@@ -4291,7 +4383,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       {/* Catastrophe Lab Calibrated Axis Rulers & Live Domain Telemetry */}
       {isCatastropheMode && showControlsOverlay && (
         <>
-          {catastropheReadout && (
+          {catastropheReadout && catastropheInteractionMode !== 'probe' && (
             <div
               aria-live="polite"
               className="pointer-events-none absolute right-4 top-4 z-10 hidden max-w-[calc(100%-24rem)] items-center gap-2 rounded border border-slate-800/90 bg-[#080c14]/90 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 tabular-nums sm:flex"
@@ -4439,6 +4531,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             </span>
           </div>
         </>
+      )}
+
+      {isCatastropheMode && <CatastropheSheetLegend />}
+      {isCatastropheMode && catastropheInteractionMode === 'probe' && (
+        <CatastropheProbeCard sample={catastropheProbe} axisDomains={axisDomains} />
       )}
 
       {/* Obscure CAD-Style Workspace Switcher (Bottom-Left Corner) */}

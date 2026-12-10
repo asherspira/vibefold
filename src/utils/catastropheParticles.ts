@@ -11,7 +11,7 @@ import {
   type MultiverseGraph,
 } from './wormholeMultiverse.ts';
 
-export type CatastropheInteractionMode = 'pan' | 'fire' | 'brush';
+export type CatastropheInteractionMode = 'pan' | 'fire' | 'brush' | 'probe';
 
 export interface ParticleTrailSample {
   x: number;
@@ -472,4 +472,76 @@ export function stepCatastropheParticles(
       }
     }
   }
+}
+
+export interface ProbeSheetSample {
+  universeIdx: number;
+  universeId: string;
+  universeName: string;
+  ax: number;
+  ay: number;
+  hasMouths: boolean;
+  nearestName: string | null;
+  nearestField: MouthFieldType | null;
+  nearestGap: number;
+  /** The control point sits inside that generator's shape (signed distance < 0). */
+  insideShape: boolean;
+  /** Signed distance is within a thin band of the shape edge. */
+  onDoorRim: boolean;
+  destUniverseId: string | null;
+  destUniverseName: string | null;
+}
+
+export interface CatastropheProbeSample {
+  x: number;
+  y: number;
+  sheets: ProbeSheetSample[];
+}
+
+const DOOR_RIM_BAND = 0.08;
+
+/**
+ * Reads the shove vector on every sheet that has a generator at (x, y).
+ * Each sheet has one vector: the same acceleration particles and the solver use.
+ * There is no equilibrium polynomial, so a point does not carry multiple roots.
+ */
+export function sampleCatastropheProbe(
+  graph: MultiverseGraph,
+  x: number,
+  y: number
+): CatastropheProbeSample {
+  const sheets: ProbeSheetSample[] = [];
+
+  for (let i = 0; i < graph.universes.length; i++) {
+    const universe = graph.universes[i];
+    const mouths = compileMouthsForUniverse(graph, i);
+    if (mouths.length === 0 && i !== 0) continue;
+
+    const field = evalCompiledMouths2D(mouths, x, y);
+    const nearest = field.nearestMouth;
+    const wormhole = nearest
+      ? graph.wormholes.find((w) => w.id === nearest.wormholeId)
+      : undefined;
+    const destIdx = nearest ? nearest.destUniverseIdx : null;
+    const dest = destIdx !== null && destIdx >= 0 ? graph.universes[destIdx] : undefined;
+    const gap = nearest ? field.nearestGap : Infinity;
+
+    sheets.push({
+      universeIdx: i,
+      universeId: universe.id,
+      universeName: universe.name,
+      ax: field.ax,
+      ay: field.ay,
+      hasMouths: mouths.length > 0,
+      nearestName: wormhole?.name ?? null,
+      nearestField: nearest ? nearest.fieldType : null,
+      nearestGap: gap,
+      insideShape: Number.isFinite(gap) && gap < 0,
+      onDoorRim: Number.isFinite(gap) && gap >= 0 && gap <= DOOR_RIM_BAND,
+      destUniverseId: dest?.id ?? null,
+      destUniverseName: dest?.name ?? null,
+    });
+  }
+
+  return { x, y, sheets };
 }
