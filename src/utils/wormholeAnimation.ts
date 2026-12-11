@@ -1,5 +1,6 @@
 import {
   DEFAULT_SHAPE_SCALE,
+  TETRA_LOBE_AXES,
   throatTransitionQuaternion,
   wormholeNormal,
   wormholeSdf,
@@ -349,7 +350,7 @@ function pushOutsideThroat(
   const sz = Math.max(scale[2], 0.05);
   const effR = Math.max(r * Math.min(sx, sy, sz), 1e-4);
 
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 16; i++) {
     // Guard against the degenerate centerline of the stretched torus tube
     if (shape === 3 && Math.abs(Math.hypot(x / sx, y / sy) - r) < 1e-4 * r && Math.abs(z / sz) < 1e-4 * r) {
       z += 0.05 * r * sz;
@@ -377,22 +378,67 @@ function interiorCorePoint(
   radius: number,
   scale: ShapeScale
 ): Vec3 {
-  if (shape !== 3) {
-    // Sphere, cuboid, cylinder, octahedron, and double cone all contain the origin.
-    return [0, 0, 0];
-  }
   const sx = Math.max(scale[0], 0.05);
   const sy = Math.max(scale[1], 0.05);
-  // For the stretched torus, the solid tube core is the ellipse (x/sx)^2 + (y/sy)^2 = r^2, z = 0.
-  const rhoA = Math.hypot(pA[0] / sx, pA[1] / sy);
-  if (rhoA > 1e-4 * radius) {
-    return [(radius * pA[0]) / rhoA, (radius * pA[1]) / rhoA, 0];
+  const sz = Math.max(scale[2], 0.05);
+  const ringCore = (ringR: number): Vec3 => {
+    const rhoA = Math.hypot(pA[0] / sx, pA[1] / sy);
+    if (rhoA > 1e-4 * radius) {
+      return [(ringR * pA[0]) / rhoA, (ringR * pA[1]) / rhoA, 0];
+    }
+    const rhoB = Math.hypot(pB[0] / sx, pB[1] / sy);
+    if (rhoB > 1e-4 * radius) {
+      return [(-ringR * pB[0]) / rhoB, (-ringR * pB[1]) / rhoB, 0];
+    }
+    return [ringR * sx, 0, 0];
+  };
+
+  switch (shape) {
+    case 3: // Torus
+      return ringCore(radius);
+    case 6: {
+      // Tetrahedral 4-lobe equipotential: center of first lobe
+      const [vx, vy, vz] = TETRA_LOBE_AXES[0];
+      return [0.98 * radius * vx * sx, 0.98 * radius * vy * sy, 0.98 * radius * vz * sz];
+    }
+    case 7: // Tube / Washer
+      return ringCore(0.95 * radius);
+    case 8: // Capped Torus (top of arc)
+      return [0, radius * sy, 0];
+    case 9: // Chain Link (side bar)
+      return [0.72 * radius * sx, 0, 0];
+    case 10: // Hemisphere
+      return [0, 0.2 * radius * sy, 0];
+    case 11: // Cut Sphere
+      return [0, 0.05 * radius * sy, 0];
+    case 12: // Hollow Bowl (bottom shell)
+      return [0, -0.95 * radius * sy, 0];
+    case 13: // Death Star (solid back)
+      return [-0.5 * radius * sx, 0, 0];
+    case 14: // Solid Angle
+      return [0, 0.2 * radius * sy, 0];
+    case 20: // Box Frame (vertical edge bar center)
+      return [0.96 * radius * sx, 0.96 * radius * sy, 0];
+    case 26: // Supertoroid (ring centerline)
+      return [0.98 * radius * sx, 0, 0];
+    case 27: // Faceted Gem (girdle center)
+      return [0, -0.25 * radius * sy, 0];
+    case 28: // Step Pyramid (lower tier)
+      return [0, -0.5 * radius * sy, 0];
+    case 29: // Pipe Elbow (upper wall of horizontal leg)
+      return [-0.8 * radius * sx, 0.095 * radius * sy, 0];
+    case 30: // Pipe T-Joint (upper wall of horizontal leg)
+      return [0.6 * radius * sx, 0.105 * radius * sy, 0];
+    case 31: // Pipe Y-Joint (wall of lower vertical stem)
+      return [0.305 * radius * sx, -0.6 * radius * sy, 0];
+    case 32: // Pipe Cross (wall of horizontal leg)
+      return [0.6 * radius * sx, 0.305 * radius * sy, 0];
+    case 33: // Gear (solid body between bore and root)
+      return [0.52 * radius * sx, 0, 0];
+    default:
+      // All remaining solid shapes contain the origin strictly in their interior.
+      return [0, 0, 0];
   }
-  const rhoB = Math.hypot(pB[0] / sx, pB[1] / sy);
-  if (rhoB > 1e-4 * radius) {
-    return [(-radius * pB[0]) / rhoB, (-radius * pB[1]) / rhoB, 0];
-  }
-  return [radius * sx, 0, 0];
 }
 
 /**
@@ -486,7 +532,7 @@ function interpolateOutsideSegment(
   }
 
   if (straightClears) {
-    return lerp3(p0, p1, t);
+    return pushOutsideThroat(lerp3(p0, p1, t), shape, r, safeGap, scale);
   }
 
   // Straight line would slice into the throat: smoothly arc around the wormhole

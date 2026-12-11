@@ -25,7 +25,11 @@ import {
   Trash2,
   Waves,
 } from 'lucide-react';
-import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
+import {
+  WORMHOLE_SHAPE_CATEGORIES,
+  WORMHOLE_SHAPES,
+  type WormholeShapeId,
+} from '../utils/wormholeSdf';
 import {
   CATASTROPHE_PRESETS,
   createCatastropheGenerator,
@@ -1742,31 +1746,68 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
 
             {/* SDF Geometry */}
             <div className="flex flex-col gap-1">
-              <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
-                SDF Geometry
-              </span>
-              <div className="grid grid-cols-4 gap-1">
-                {WORMHOLE_SHAPES.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() =>
-                      updateGenerator(selectedGen.id, (gen) => ({
-                        ...gen,
-                        shape: s.id as WormholeShapeId,
-                      }))
-                    }
-                    className={`truncate rounded border px-1 py-1 text-[9px] font-medium transition ${
-                      selectedGen.shape === s.id
-                        ? 'border-cyan-400/80 bg-cyan-950/60 text-cyan-100'
-                        : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
-                    }`}
-                    title={s.label}
-                  >
-                    {s.label}
-                  </button>
-                ))}
+              <div className="flex items-center justify-between">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+                  SDF Geometry
+                </span>
+                <span className="font-mono text-[9px] text-slate-500">
+                  {WORMHOLE_SHAPES[selectedGen.shape]?.category ?? 'Core'} ·{' '}
+                  {selectedGen.shape + 1}/{WORMHOLE_SHAPES.length}
+                </span>
               </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="Previous SDF geometry"
+                  onClick={() =>
+                    updateGenerator(selectedGen.id, (gen) => ({
+                      ...gen,
+                      shape: ((gen.shape - 1 + WORMHOLE_SHAPES.length) %
+                        WORMHOLE_SHAPES.length) as WormholeShapeId,
+                    }))
+                  }
+                  className="rounded border border-slate-800 bg-slate-900/80 px-1.5 py-1 text-[10px] font-bold text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-100"
+                >
+                  ‹
+                </button>
+                <select
+                  aria-label="SDF Geometry"
+                  value={selectedGen.shape}
+                  onChange={(e) =>
+                    updateGenerator(selectedGen.id, (gen) => ({
+                      ...gen,
+                      shape: Number(e.target.value) as WormholeShapeId,
+                    }))
+                  }
+                  className="min-w-0 flex-1 rounded border border-cyan-500/40 bg-slate-900/90 px-1.5 py-1 text-[10px] font-semibold text-cyan-100 outline-none transition hover:border-cyan-400/80 focus:border-cyan-400"
+                >
+                  {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
+                    <optgroup key={category} label={category} className="bg-slate-950 text-slate-300">
+                      {WORMHOLE_SHAPES.filter((s) => s.category === category).map((s) => (
+                        <option key={s.id} value={s.id} className="bg-slate-900 text-slate-100">
+                          {s.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  aria-label="Next SDF geometry"
+                  onClick={() =>
+                    updateGenerator(selectedGen.id, (gen) => ({
+                      ...gen,
+                      shape: ((gen.shape + 1) % WORMHOLE_SHAPES.length) as WormholeShapeId,
+                    }))
+                  }
+                  className="rounded border border-slate-800 bg-slate-900/80 px-1.5 py-1 text-[10px] font-bold text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-100"
+                >
+                  ›
+                </button>
+              </div>
+              <p className="text-[9px] leading-snug text-slate-500">
+                {WORMHOLE_SHAPES[selectedGen.shape]?.title}
+              </p>
             </div>
 
             {/* Distortion Strength & Radius */}

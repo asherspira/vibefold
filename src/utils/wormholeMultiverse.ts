@@ -31,7 +31,7 @@ export const IDENTITY_QUATERNION: Quat4 = [0, 0, 0, 1];
  * uMouthData (width = 4, height = max(1, mouthCount), RGBA32F):
  *   texel(0, m) = (centerX, centerY, centerZ, radius)
  *   texel(1, m) = (quatX, quatY, quatZ, quatW)
- *   texel(2, m) = (scaleX, scaleY, scaleZ, shapeId + fieldType * 16)
+ *   texel(2, m) = (scaleX, scaleY, scaleZ, shapeId + fieldType * 64)
  *   texel(3, m) = (gravityRatio, universeIndex, destUniverseIndex, destMouthIndex)
  */
 export const UNIVERSE_TEXELS_PER_ROW = 5;
@@ -124,7 +124,7 @@ export const MOUTH_FIELD_TYPES: readonly MouthFieldTypeMeta[] = [
   },
 ];
 
-export const MOUTH_FIELD_PACK_STRIDE = 16;
+export const MOUTH_FIELD_PACK_STRIDE = 64;
 
 export function mouthFieldTypeToName(id: MouthFieldType): MouthFieldTypeName {
   if (id === 1) return 'cusp';
@@ -770,7 +770,7 @@ export function packMultiverseToFloatBuffers(
     mouthData[base + 6] = entry.quaternion[2];
     mouthData[base + 7] = entry.quaternion[3];
 
-    // Texel 2: (scale.xyz, shapeId + fieldType * 16)
+    // Texel 2: (scale.xyz, shapeId + fieldType * 64)
     mouthData[base + 8] = entry.scale[0];
     mouthData[base + 9] = entry.scale[1];
     mouthData[base + 10] = entry.scale[2];
@@ -1144,6 +1144,60 @@ export function getShapeBoundingMultiplier(shape: WormholeShapeId): number {
       return 1.5;
     case 6: // Tetrahedral equipotential lobes extend to ~1.41
       return 1.42;
+    case 7: // Tube / Washer (outer 1.13, hz 0.42)
+      return Math.hypot(1.13, 0.42);
+    case 8: // Capped Torus (ra 1.0 + rb 0.32)
+      return 1.32;
+    case 9: // Chain Link (le 0.48 + r1 0.72 + r2 0.28)
+      return 1.48;
+    case 10: // Hemisphere (r 1.15 shifted y -0.35)
+      return Math.hypot(1.15, 0.35);
+    case 11: // Cut Sphere (r 1.15, h 0.28, shifted y -0.62)
+      return Math.hypot(1.12, 0.34);
+    case 12: // Hollow Bowl (r 1.1 + t 0.14, shifted y +0.15)
+      return Math.hypot(1.24, 0.15);
+    case 13: // Death Star (ra 1.1)
+      return 1.1;
+    case 14: // Solid Angle (ra 1.35 shifted y -0.58)
+      return 1.0;
+    case 15: // Capsule (h 0.85 + r 0.55)
+      return 1.4;
+    case 16: // Round Cone (y1 -0.75 - r1 0.72)
+      return 1.47;
+    case 17: // Capped Cone (h 1.05, r1 0.95)
+      return Math.hypot(0.95, 1.05);
+    case 18: // Rounded Cylinder (ra 0.9, h 1.15)
+      return Math.hypot(0.9, 1.15);
+    case 19: // Round Box (1.15, 0.85, 0.95)
+      return Math.hypot(1.15, 0.85, 0.95);
+    case 20: // Box Frame (1.05, 1.05, 1.05)
+      return Math.hypot(1.05, 1.05, 1.05);
+    case 21: // Hex Prism (circumradius ~1.132, hz 0.72)
+      return Math.hypot(1.132, 0.72);
+    case 22: // Tri Prism (circumradius ~1.33, hz 0.72)
+      return Math.hypot(1.33, 0.72);
+    case 23: // Rhombic Prism (la+ra 1.28, hz 0.62)
+      return Math.hypot(1.28, 0.62);
+    case 24: // Star Prism (r 1.18, hz 0.62)
+      return Math.hypot(1.18, 0.62);
+    case 25: // Square Pyramid (base corner ±0.9, y -0.72)
+      return Math.hypot(0.9, 0.72, 0.9);
+    case 26: // Supertoroid (squircle outer extent ~1.60)
+      return 1.6;
+    case 27: // Faceted Gem (pavilion tip y -1.17)
+      return 1.18;
+    case 28: // Step Pyramid (bottom tier w 1.15, y -0.8)
+      return Math.hypot(1.15, 0.8, 1.15);
+    case 29: // Pipe Elbow (left end x -1.45, rOut 0.42)
+      return Math.hypot(1.45, 0.42, 0.42);
+    case 30: // Pipe T-Joint (arms ±1.2, y -0.22, rOut 0.40)
+      return Math.hypot(1.2, 0.62, 0.4);
+    case 31: // Pipe Y-Joint (L 1.18, rOut 0.38)
+      return Math.hypot(1.18, 0.38);
+    case 32: // Pipe Cross (L 1.2, rOut 0.38)
+      return Math.hypot(1.2, 0.38);
+    case 33: // Gear (rTip 1.06, hz 0.28)
+      return Math.hypot(1.06, 0.28);
     case 0:
     default:
       return 1.0;

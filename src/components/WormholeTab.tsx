@@ -42,7 +42,11 @@ import {
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
 import { MathTelemetryHud } from './MathTelemetryHud';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
-import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
+import {
+  WORMHOLE_SHAPE_CATEGORIES,
+  WORMHOLE_SHAPES,
+  type WormholeShapeId,
+} from '../utils/wormholeSdf';
 import {
   buildMultiverseTimeline,
   computeRenderDimensions,
@@ -4872,28 +4876,72 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         {/* Quick Throat Geometry Controls for Single-Wormhole Scenes */}
         {singleWormhole && (
           <div className="flex flex-col gap-2.5 border-t border-fuchsia-500/20 pt-2.5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
-              Throat shape
-            </span>
-            <div className="grid grid-cols-3 gap-1">
-              {WORMHOLE_SHAPES.map((option) => (
-                <button
-                  key={option.id}
-                  type="button"
-                  title={option.title}
-                  onClick={() =>
-                    updateSingleWormhole((wh) => ({ ...wh, shape: option.id as WormholeShapeId }))
-                  }
-                  className={`rounded border px-1.5 py-1 text-[10px] font-semibold transition ${
-                    singleWormhole.shape === option.id
-                      ? 'border-fuchsia-400 bg-fuchsia-950/80 text-fuchsia-100'
-                      : 'border-slate-700 bg-slate-900/80 text-slate-300 hover:border-fuchsia-500/40 hover:text-fuchsia-100'
-                  }`}
-                >
-                  {option.label}
-                </button>
-              ))}
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
+                Throat shape
+              </span>
+              <span className="font-mono text-[9px] text-slate-400">
+                {WORMHOLE_SHAPES[singleWormhole.shape]?.category ?? 'Core'} ·{' '}
+                {singleWormhole.shape + 1}/{WORMHOLE_SHAPES.length}
+              </span>
             </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-label="Previous throat shape"
+                onClick={() =>
+                  updateSingleWormhole((wh) => ({
+                    ...wh,
+                    shape: ((wh.shape - 1 + WORMHOLE_SHAPES.length) %
+                      WORMHOLE_SHAPES.length) as WormholeShapeId,
+                  }))
+                }
+                className="rounded border border-slate-700 bg-slate-900/80 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:border-fuchsia-500/50 hover:text-fuchsia-100"
+              >
+                ‹
+              </button>
+              <select
+                aria-label="Throat shape"
+                value={singleWormhole.shape}
+                onChange={(e) =>
+                  updateSingleWormhole((wh) => ({
+                    ...wh,
+                    shape: Number(e.target.value) as WormholeShapeId,
+                  }))
+                }
+                className="min-w-0 flex-1 rounded border border-fuchsia-400/50 bg-slate-900/90 px-2 py-1 text-[11px] font-semibold text-fuchsia-100 outline-none transition hover:border-fuchsia-400 focus:border-fuchsia-400"
+              >
+                {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
+                  <optgroup key={category} label={category} className="bg-slate-950 text-slate-300">
+                    {WORMHOLE_SHAPES.filter((s) => s.category === category).map((option) => (
+                      <option
+                        key={option.id}
+                        value={option.id}
+                        className="bg-slate-900 text-slate-100"
+                      >
+                        {option.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+              <button
+                type="button"
+                aria-label="Next throat shape"
+                onClick={() =>
+                  updateSingleWormhole((wh) => ({
+                    ...wh,
+                    shape: ((wh.shape + 1) % WORMHOLE_SHAPES.length) as WormholeShapeId,
+                  }))
+                }
+                className="rounded border border-slate-700 bg-slate-900/80 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:border-fuchsia-500/50 hover:text-fuchsia-100"
+              >
+                ›
+              </button>
+            </div>
+            <p className="text-[10px] leading-snug text-slate-400">
+              {WORMHOLE_SHAPES[singleWormhole.shape]?.title}
+            </p>
             <p className="text-[10px] leading-snug text-slate-500">
               Light bends along the surface normal. Crossing the throat preserves vertical orientation across universes without flipping the horizon.
             </p>
@@ -5097,7 +5145,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               {singleWormhole.mouthA.position[1].toFixed(2)},{' '}
               {singleWormhole.mouthA.position[2].toFixed(2)}, {singleWormhole.radius.toFixed(2)})
               <br />
-              shape {WORMHOLE_SHAPES[singleWormhole.shape].label.toLowerCase()} (
+              shape {(WORMHOLE_SHAPES[singleWormhole.shape]?.label ?? 'sphere').toLowerCase()} (
               {singleWormhole.scale[0].toFixed(2)}×{singleWormhole.scale[1].toFixed(2)}×
               {singleWormhole.scale[2].toFixed(2)}) · g {singleWormhole.gravityRatio.toFixed(2)} · steps{' '}
               {Math.round(maxSteps)} · bounces {Math.round(maxCrossings)}

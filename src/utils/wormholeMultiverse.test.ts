@@ -476,7 +476,7 @@ test('serializeMultiverseGraph and parseMultiverseGraphJson round-trip cleanly a
   delete rawPayload.universes[0].hadCustomTexture;
   rawPayload.wormholes[0].shape = 'Cuboid';
   rawPayload.wormholes[1].shape = 2; // legacy Cylinder ID
-  rawPayload.wormholes[2].shape = 'pyramid'; // unknown -> warning + fallback sphere
+  rawPayload.wormholes[2].shape = 'hyper-icosahedron'; // unknown -> warning + fallback sphere
   const compatParsed = parseMultiverseGraphJson(JSON.stringify(rawPayload));
   assert.equal(compatParsed.graph.wormholes[0].shape, 1);
   assert.equal(compatParsed.graph.wormholes[1].shape, 2);
@@ -587,7 +587,7 @@ test('serializeMultiverseGraph and parseMultiverseGraphJson persist multi-univer
 });
 
 test('fieldType packs losslessly alongside shapeId into uMouthData texel 2 .w and round-trips JSON', () => {
-  const shapes = [0, 1, 2, 3, 4, 5, 6] as const;
+  const shapes = Array.from({ length: 34 }, (_, i) => i as Parameters<typeof packShapeAndFieldType>[0]);
   const fieldTypes: readonly MouthFieldType[] = [0, 1, 2];
 
   for (const shape of shapes) {
@@ -607,7 +607,7 @@ test('fieldType packs losslessly alongside shapeId into uMouthData texel 2 .w an
   assert.equal(packedBuf.universeCount, 4);
   assert.equal(packedBuf.mouthCount, 6);
 
-  // Verify each mouth row in R0 (first 3 rows) carries the exact packed shape + fieldType * 16
+  // Verify each mouth row in R0 (first 3 rows) carries the exact packed shape + fieldType * 64
   const expected = [
     { shape: 0, fieldType: 1 }, // Primary Cusp Fold
     { shape: 3, fieldType: 2 }, // Ridge Repeller

@@ -31,7 +31,12 @@ import {
   type WormholeEdge,
   type WormholeMouthPlacement,
 } from '../utils/wormholeMultiverse';
-import { DEFAULT_SHAPE_SCALE, WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
+import {
+  DEFAULT_SHAPE_SCALE,
+  WORMHOLE_SHAPE_CATEGORIES,
+  WORMHOLE_SHAPES,
+  type WormholeShapeId,
+} from '../utils/wormholeSdf';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
 
 export interface UniverseSkyMeta {
@@ -1364,28 +1369,67 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                   <span className="font-mono text-[9px] text-slate-400">Matched on A & B</span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-1">
-                  {WORMHOLE_SHAPES.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      title={opt.title}
-                      onClick={() =>
-                        updateWormhole(selectedWormhole.id, (wh) => ({
-                          ...wh,
-                          shape: opt.id as WormholeShapeId,
-                        }))
-                      }
-                      className={`rounded border px-1.5 py-1 text-[10px] font-semibold transition ${
-                        selectedWormhole.shape === opt.id
-                          ? 'border-fuchsia-400 bg-fuchsia-950 text-fuchsia-100'
-                          : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-fuchsia-500/40'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Previous throat shape"
+                    onClick={() =>
+                      updateWormhole(selectedWormhole.id, (wh) => ({
+                        ...wh,
+                        shape: ((wh.shape - 1 + WORMHOLE_SHAPES.length) %
+                          WORMHOLE_SHAPES.length) as WormholeShapeId,
+                      }))
+                    }
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:border-fuchsia-400/60 hover:text-fuchsia-100"
+                  >
+                    ‹
+                  </button>
+                  <select
+                    aria-label="Shared throat shape"
+                    value={selectedWormhole.shape}
+                    onChange={(e) =>
+                      updateWormhole(selectedWormhole.id, (wh) => ({
+                        ...wh,
+                        shape: Number(e.target.value) as WormholeShapeId,
+                      }))
+                    }
+                    className="min-w-0 flex-1 rounded border border-fuchsia-400/50 bg-slate-900 px-2 py-1 text-[11px] font-semibold text-fuchsia-100 outline-none transition hover:border-fuchsia-400 focus:border-fuchsia-400"
+                  >
+                    {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
+                      <optgroup
+                        key={category}
+                        label={category}
+                        className="bg-slate-950 text-slate-300"
+                      >
+                        {WORMHOLE_SHAPES.filter((opt) => opt.category === category).map((opt) => (
+                          <option
+                            key={opt.id}
+                            value={opt.id}
+                            className="bg-slate-900 text-slate-100"
+                          >
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    aria-label="Next throat shape"
+                    onClick={() =>
+                      updateWormhole(selectedWormhole.id, (wh) => ({
+                        ...wh,
+                        shape: ((wh.shape + 1) % WORMHOLE_SHAPES.length) as WormholeShapeId,
+                      }))
+                    }
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:border-fuchsia-400/60 hover:text-fuchsia-100"
+                  >
+                    ›
+                  </button>
                 </div>
+                <p className="text-[10px] leading-snug text-slate-400">
+                  {WORMHOLE_SHAPES[selectedWormhole.shape]?.title}
+                </p>
 
                 <div className="grid grid-cols-2 gap-2.5 pt-1">
                   <NumericSlider
