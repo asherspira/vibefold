@@ -19,10 +19,11 @@ void main() {
 }
 `;
 
-export const WORMHOLE_FRAGMENT_SHADER = /* glsl */ `
+const WORMHOLE_FRAGMENT_SOURCE = /* glsl */ `
 precision highp sampler2DArray;
 
 layout(location = 0) out vec4 fragColor;
+/*ISO_DECLS*/
 
 uniform vec2 uResolution;
 uniform vec3 uCameraPos;
@@ -621,7 +622,10 @@ float controlPlaneDoorGap(vec2 xy) {
   return best;
 }
 
+/*ISO_CLEAR*/
+
 void main() {
+  /*ISO_CLEAR_CALL*/
   vec2 p = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
   p.x *= uResolution.x / max(uResolution.y, 1.0);
 
@@ -924,6 +928,8 @@ void main() {
     col = mix(col, vec3(0.96, 0.34, 0.55), doorRim * 0.92);
     col = mix(col, vec3(1.0, 0.90, 0.93), doorCore);
 
+    /*ISO_WRITES*/
+
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -1010,3 +1016,81 @@ void main() {
   fragColor = vec4(diagCol, 1.0);
 }
 `;
+
+const ISO_LAYER_DECLS = `
+layout(location = 1) out vec4 isoFlat;
+layout(location = 2) out vec4 isoFold;
+layout(location = 3) out vec4 isoRoom;
+layout(location = 4) out vec4 isoDoor;
+layout(location = 5) out vec4 isoCrease;
+layout(location = 6) out vec4 isoVecFlat;
+layout(location = 7) out vec4 isoVecTurn;
+`;
+
+const ISO_LAYER_CLEAR = `
+void clearIsoLayers() {
+  isoFlat = vec4(0.0);
+  isoFold = vec4(0.0);
+  isoRoom = vec4(0.0);
+  isoDoor = vec4(0.0);
+  isoCrease = vec4(0.0);
+  isoVecFlat = vec4(0.0);
+  isoVecTurn = vec4(0.0);
+}
+`;
+
+const ISO_LAYER_WRITES = `
+vec3 sheetFlat = vec3(0.032, 0.044, 0.068);
+if (uCatastropheLayers.x > 0.5) {
+  sheetFlat = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, sheetFlat);
+}
+isoFlat = vec4(sheetFlat, 1.0);
+
+bool baselineSheet = currentUniverse == 0 && crossings == 0 && !hitBounceCap;
+isoFold = vec4(
+  vec3(0.24, 0.08, 0.30),
+  (uCatastropheLayers.w > 0.5 && baselineSheet && upsideDown) ? 1.0 : 0.0
+);
+
+bool otherRoom = uCatastropheLayers.w > 0.5 && !hitBounceCap && !baselineSheet;
+vec3 roomCol = otherRoom
+  ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, false)
+  : vec3(0.0);
+if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
+  roomCol = mix(max(roomCol, vec3(0.02)), vec3(0.62, 0.92, 0.98), 0.85);
+  otherRoom = true;
+}
+isoRoom = vec4(roomCol, otherRoom ? 1.0 : 0.0);
+
+float doorA = max(doorRim * 0.95, doorCore);
+isoDoor = vec4(mix(vec3(0.96, 0.34, 0.55), vec3(1.0, 0.90, 0.93), clamp(doorCore, 0.0, 1.0)), doorA);
+
+float creaseGlow = 0.0;
+float creaseCore = 0.0;
+if (uCatastropheLayers.z > 0.5) {
+  creaseGlow = isTopoSeam2d ? 0.0 : (1.0 - smoothstep(0.0, 0.14, foldMetric2d));
+  creaseCore = isTopoSeam2d
+    ? 0.0
+    : max(1.0 - smoothstep(0.0, 0.038, foldMetric2d), parityEdge2d * 0.92);
+}
+isoCrease = vec4(vec3(1.0, 0.86, 0.42), max(creaseGlow * 0.9, creaseCore));
+
+vec3 isoFlatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
+vec3 isoTurnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
+float vecA = (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) ? arrowInfo.x : 0.0;
+isoVecFlat = vec4(isoFlatArrow, upsideDown ? 0.0 : vecA);
+isoVecTurn = vec4(isoTurnedArrow, upsideDown ? vecA : 0.0);
+`;
+
+function wormholeFragmentShader(isometricLayers: boolean): string {
+  return WORMHOLE_FRAGMENT_SOURCE.replace('/*ISO_DECLS*/', isometricLayers ? ISO_LAYER_DECLS : '')
+    .replace('/*ISO_CLEAR*/', isometricLayers ? ISO_LAYER_CLEAR : '')
+    .replace('/*ISO_CLEAR_CALL*/', isometricLayers ? 'clearIsoLayers();' : '')
+    .replace('/*ISO_WRITES*/', isometricLayers ? ISO_LAYER_WRITES : '');
+}
+
+/** Screen path. One color output, so the flat view stays on the original shader. */
+export const WORMHOLE_FRAGMENT_SHADER = wormholeFragmentShader(false);
+
+/** Same march, plus one output per isometric sheet. Used only for the stack pass. */
+export const WORMHOLE_FRAGMENT_SHADER_ISO = wormholeFragmentShader(true);

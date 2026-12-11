@@ -21,7 +21,12 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { WORMHOLE_FRAGMENT_SHADER, WORMHOLE_VERTEX_SHADER } from './wormholeShader';
+import {
+  WORMHOLE_FRAGMENT_SHADER,
+  WORMHOLE_FRAGMENT_SHADER_ISO,
+  WORMHOLE_VERTEX_SHADER,
+} from './wormholeShader';
+import { CATASTROPHE_ISO_FRAGMENT_SHADER } from './catastropheIsoShader';
 import {
   MultiverseWorkspaceDrawer,
   type UniverseSkyMeta,
@@ -86,6 +91,12 @@ import {
   type CatastropheParticle,
   type CatastropheProbeSample,
 } from '../utils/catastropheParticles';
+import {
+  ISO_GAP_CSS_PX,
+  ISO_LAYERS,
+  isometricScale,
+  isometricSourcePixel,
+} from '../utils/catastropheIso';
 import {
   createBlankAxisDomains,
   DEFAULT_CALIBRATION_SPAN,
@@ -445,6 +456,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     regimeId?: string;
   } | null>(null);
   const [catastropheProbe, setCatastropheProbe] = useState<CatastropheProbeSample | null>(null);
+  const [catastropheIso, setCatastropheIso] = useState(false);
+  const catastropheIsoRef = useRef(false);
   const particleCanvasRef = useRef<HTMLCanvasElement>(null);
   const particlesRef = useRef<CatastropheParticle[]>([]);
   const particleBurstIndexRef = useRef<number>(0);
@@ -556,6 +569,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const overlayDirtyRef = useRef(true);
 
   appModeRef.current = appMode;
+  catastropheIsoRef.current = catastropheIso;
   if (!isSolvingRef.current && !solverSettlingRef.current) {
     catastropheGraphRef.current = catastropheGraph;
   }
@@ -734,6 +748,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       depthWrite: false,
       toneMapped: false,
     });
+    const isoMarchMaterial = new THREE.ShaderMaterial({
+      uniforms,
+      vertexShader: WORMHOLE_VERTEX_SHADER,
+      fragmentShader: WORMHOLE_FRAGMENT_SHADER_ISO,
+      glslVersion: THREE.GLSL3,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
 
     const quadScene = new THREE.Scene();
     const quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -751,6 +774,44 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const quad = new THREE.Mesh(fullscreenTriGeo, material);
     quad.frustumCulled = false;
     quadScene.add(quad);
+
+    // One attachment for the flat composite plus one per isometric sheet.
+    const isoTarget = new THREE.WebGLRenderTarget(1, 1, {
+      count: 8,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+      magFilter: THREE.LinearFilter,
+      minFilter: THREE.LinearFilter,
+    });
+    for (const tex of isoTarget.textures) {
+      tex.colorSpace = THREE.NoColorSpace;
+    }
+    const isoUniforms = {
+      uResolution: { value: new THREE.Vector2(1, 1) },
+      uGap: { value: ISO_GAP_CSS_PX },
+      uScale: { value: 0.5 },
+      uLayer0: { value: isoTarget.textures[1] },
+      uLayer1: { value: isoTarget.textures[2] },
+      uLayer2: { value: isoTarget.textures[3] },
+      uLayer3: { value: isoTarget.textures[4] },
+      uLayer4: { value: isoTarget.textures[5] },
+      uLayer5: { value: isoTarget.textures[6] },
+      uLayer6: { value: isoTarget.textures[7] },
+    };
+    const isoMaterial = new THREE.ShaderMaterial({
+      uniforms: isoUniforms,
+      vertexShader: WORMHOLE_VERTEX_SHADER,
+      fragmentShader: CATASTROPHE_ISO_FRAGMENT_SHADER,
+      glslVersion: THREE.GLSL3,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const isoScene = new THREE.Scene();
+    const isoQuad = new THREE.Mesh(fullscreenTriGeo, isoMaterial);
+    isoQuad.frustumCulled = false;
+    isoScene.add(isoQuad);
 
     // Optional translucent 3D wireframe placement overlay rendered over the quad
     const overlayScene = new THREE.Scene();
@@ -798,6 +859,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let panPointerId = -1;
     let panLastX = 0;
     let panLastY = 0;
+    let panAnchorWorld: [number, number] | null = null;
 
     let slingshotState: {
       pointerId: number;
@@ -829,12 +891,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     } | null = null;
     let hoveredGeneratorId: string | null = null;
 
-    const clientToControlWorld = (clientX: number, clientY: number): [number, number] => {
+    const clientToControlWorld = (clientX: number, clientY: number): [number, number] | null => {
       const rect = container.getBoundingClientRect();
       const w = Math.max(rect.width, 1);
       const h = Math.max(rect.height, 1);
-      const lx = clientX - rect.left;
-      const ly = clientY - rect.top;
+      let lx = clientX - rect.left;
+      let ly = clientY - rect.top;
+      if (catastropheIsoRef.current && appModeRef.current === 'catastrophe') {
+        const hit = isometricSourcePixel(lx, ly, w, h);
+        if (!hit) return null;
+        lx = hit.x;
+        ly = hit.yTop;
+      }
       const scale = orthoScaleRef.current;
       const [cx, cy] = controlCenterRef.current;
       return [
@@ -844,6 +912,25 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const hitTestGenerator = (clientX: number, clientY: number): WormholeEdge | null => {
+      if (catastropheIsoRef.current && appModeRef.current === 'catastrophe') {
+        const world = clientToControlWorld(clientX, clientY);
+        if (!world) return null;
+        const [wx, wy] = world;
+        const gens = catastropheGraphRef.current.wormholes;
+        let bestGen: WormholeEdge | null = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < gens.length; i++) {
+          const gen = gens[i];
+          const dist = Math.hypot(wx - gen.mouthA.position[0], wy - gen.mouthA.position[1]);
+          const hitR = Math.max(0.45, gen.radius * Math.max(gen.scale[0], gen.scale[1]) * 0.7);
+          if (dist <= hitR && dist < bestDist) {
+            bestDist = dist;
+            bestGen = gen;
+          }
+        }
+        return bestGen;
+      }
+
       const rect = container.getBoundingClientRect();
       const w = Math.max(rect.width, 1);
       const h = Math.max(rect.height, 1);
@@ -892,7 +979,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (catastropheInteractionModeRef.current === 'brush') {
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         brushHoverWorld = [wx, wy];
         brushStrokeState = {
           pointerId: event.pointerId,
@@ -913,7 +1002,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (catastropheInteractionModeRef.current === 'fire') {
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         slingshotState = {
           pointerId: event.pointerId,
           startWorldX: wx,
@@ -941,7 +1032,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           solverBestGraphRef.current = null;
           setIsSolving(false);
         }
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         selectedGeneratorIdRef.current = hitGen.id;
         setSelectedGeneratorId(hitGen.id);
         hoveredGeneratorId = hitGen.id;
@@ -957,6 +1050,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      panAnchorWorld = clientToControlWorld(event.clientX, event.clientY);
+      if (catastropheIsoRef.current && !panAnchorWorld) return;
       isPanningCatastrophe = true;
       panPointerId = event.pointerId;
       panLastX = event.clientX;
@@ -968,7 +1063,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let lastCatastropheHudUpdate = 0;
 
     const updateSheetProbe = (clientX: number, clientY: number, force: boolean) => {
-      const [wx, wy] = clientToControlWorld(clientX, clientY);
+      const world = clientToControlWorld(clientX, clientY);
+      if (!world) return;
+      const [wx, wy] = world;
       probeWorld = [wx, wy];
       probeSample = sampleCatastropheProbe(catastropheGraphRef.current, wx, wy);
       particleOverlayDirtyRef.current = true;
@@ -997,7 +1094,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           hoveredGeneratorId = null;
           renderer.domElement.style.cursor = '';
         }
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         brushHoverWorld = [wx, wy];
         if (brushStrokeState && event.pointerId === brushStrokeState.pointerId) {
           const touched = groomTargetVectorGrid(
@@ -1039,7 +1138,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (generatorDragState && event.pointerId === generatorDragState.pointerId) {
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         const nx = clamp(wx + generatorDragState.offsetX, -14, 14);
         const ny = clamp(wy + generatorDragState.offsetY, -14, 14);
         const dragId = generatorDragState.generatorId;
@@ -1078,7 +1179,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (slingshotState && event.pointerId === slingshotState.pointerId) {
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         slingshotState.curWorldX = wx;
         slingshotState.curWorldY = wy;
         slingshotState.curClientX = event.clientX;
@@ -1101,12 +1204,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (isPanningCatastrophe && event.pointerId === panPointerId) {
-        const height = Math.max(container.clientHeight, 1);
-        const scalePerPx = (2 * orthoScaleRef.current) / height;
-        const dx = -(event.clientX - panLastX) * scalePerPx;
-        const dy = (event.clientY - panLastY) * scalePerPx;
-        panLastX = event.clientX;
-        panLastY = event.clientY;
+        let dx = 0;
+        let dy = 0;
+        if (catastropheIsoRef.current && panAnchorWorld) {
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (!world) return;
+          dx = panAnchorWorld[0] - world[0];
+          dy = panAnchorWorld[1] - world[1];
+        } else {
+          const height = Math.max(container.clientHeight, 1);
+          const scalePerPx = (2 * orthoScaleRef.current) / height;
+          dx = -(event.clientX - panLastX) * scalePerPx;
+          dy = (event.clientY - panLastY) * scalePerPx;
+          panLastX = event.clientX;
+          panLastY = event.clientY;
+        }
         const nextCenter: [number, number] = [
           clamp(controlCenterRef.current[0] + dx, -16, 16),
           clamp(controlCenterRef.current[1] + dy, -16, 16),
@@ -1135,7 +1247,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const now = performance.now();
       if (now - lastCatastropheHudUpdate >= 36) {
         lastCatastropheHudUpdate = now;
-        const [wx, wy] = clientToControlWorld(event.clientX, event.clientY);
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const [wx, wy] = world;
         const field = evalCatastropheField2D(catastropheGraphRef.current, 0, wx, wy);
         setCatastropheReadout({
           source: 'hover',
@@ -1241,7 +1355,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       // In Brush Field mode: Scroll adjusts Radius, Shift+Scroll adjusts Strength, Ctrl/Cmd+Scroll zooms viewport
       if (catastropheInteractionModeRef.current === 'brush' && !event.ctrlKey && !event.metaKey) {
-        brushHoverWorld = clientToControlWorld(event.clientX, event.clientY);
+        const hover = clientToControlWorld(event.clientX, event.clientY);
+        if (hover) brushHoverWorld = hover;
         const rawDelta =
           Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
         if (event.shiftKey) {
@@ -1969,6 +2084,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       viewCamera.aspect = width / Math.max(height, 1);
       viewCamera.updateProjectionMatrix();
       renderer.getDrawingBufferSize(uniforms.uResolution.value);
+      const buf = uniforms.uResolution.value;
+      if (isoTarget.width !== buf.x || isoTarget.height !== buf.y) {
+        isoTarget.setSize(Math.max(1, Math.round(buf.x)), Math.max(1, Math.round(buf.y)));
+      }
       syncParticleCanvasSize();
       setCatastropheViewportSize((prev) =>
         prev.width === width && prev.height === height ? prev : { width, height }
@@ -2286,8 +2405,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     applyKeyframeRef.current = (kf) => applyKeyframePose(kf, true);
 
     const renderViewportPasses = (includeOverlay: boolean) => {
+      const useIso =
+        appModeRef.current === 'catastrophe' &&
+        catastropheIsoRef.current &&
+        !isRenderingMovieRef.current;
+      quad.material = useIso ? isoMarchMaterial : material;
+      if (useIso) {
+        const buf = uniforms.uResolution.value;
+        const width = Math.max(1, Math.round(buf.x));
+        const height = Math.max(1, Math.round(buf.y));
+        if (isoTarget.width !== width || isoTarget.height !== height) {
+          isoTarget.setSize(width, height);
+        }
+        const gap = ISO_GAP_CSS_PX * renderer.getPixelRatio();
+        isoUniforms.uResolution.value.set(width, height);
+        isoUniforms.uGap.value = gap;
+        isoUniforms.uScale.value = isometricScale(width, height, gap);
+        renderer.setRenderTarget(isoTarget);
+        renderer.clear();
+        renderer.render(quadScene, quadCamera);
+        renderer.setRenderTarget(null);
+      }
       renderer.clear();
-      renderer.render(quadScene, quadCamera);
+      renderer.render(useIso ? isoScene : quadScene, quadCamera);
       if (
         includeOverlay &&
         showOverlay3dRef.current &&
@@ -2786,6 +2926,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       window.removeEventListener('blur', onWindowBlur);
       controls.dispose();
       material.dispose();
+      isoMarchMaterial.dispose();
+      isoMaterial.dispose();
+      isoTarget.dispose();
       quad.geometry.dispose();
       disposeOverlayGroup(overlayGroup);
       universeDataTex.dispose();
@@ -3310,7 +3453,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ref={particleCanvasRef}
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 z-[5] h-full w-full ${
-          isCatastropheMode ? 'block' : 'hidden'
+          isCatastropheMode && !catastropheIso ? 'block' : 'hidden'
         }`}
       />
 
@@ -4381,7 +4524,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       </div>
 
       {/* Catastrophe Lab Calibrated Axis Rulers & Live Domain Telemetry */}
-      {isCatastropheMode && showControlsOverlay && (
+      {isCatastropheMode && showControlsOverlay && !catastropheIso && (
         <>
           {catastropheReadout && catastropheInteractionMode !== 'probe' && (
             <div
@@ -4533,14 +4676,35 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </>
       )}
 
-      {isCatastropheMode && <CatastropheSheetLegend />}
+      {isCatastropheMode && !catastropheIso && <CatastropheSheetLegend />}
+      {isCatastropheMode && catastropheIso && (
+        <ol
+          aria-label="Isometric layers, bottom to top"
+          className="pointer-events-none absolute left-[22rem] top-4 z-20 flex flex-col gap-1 rounded-lg border border-slate-800 bg-[#080c14]/92 px-2.5 py-2 shadow-lg"
+        >
+          <li className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+            Stack · about 1 cm apart
+          </li>
+          {[...ISO_LAYERS].reverse().map((layer, index) => (
+            <li key={layer.id} className="flex items-center gap-1.5 font-mono text-[10px] text-slate-200">
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/20"
+                style={{ backgroundColor: layer.color }}
+              />
+              <span className="text-slate-500">{ISO_LAYERS.length - index}</span>
+              {layer.label}
+            </li>
+          ))}
+        </ol>
+      )}
       {isCatastropheMode && catastropheInteractionMode === 'probe' && (
         <CatastropheProbeCard sample={catastropheProbe} axisDomains={axisDomains} />
       )}
 
       {/* Obscure CAD-Style Workspace Switcher (Bottom-Left Corner) */}
       {!isRenderingMovie && (
-        <div ref={modeMenuRef} className="absolute bottom-4 left-4 z-30">
+        <div className="absolute bottom-4 left-4 z-30 flex items-end gap-2">
+        <div ref={modeMenuRef} className="relative">
           {modeMenuOpen && (
             <div
               role="menu"
@@ -4626,6 +4790,38 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               <path d="M2.5 11.5L8 14L13.5 11.5M2.5 8L8 10.5L13.5 8M8 2L13.5 4.5L8 7L2.5 4.5L8 2Z" />
             </svg>
           </button>
+        </div>
+        {isCatastropheMode && (
+          <button
+            type="button"
+            aria-label="Isometric layers"
+            aria-pressed={catastropheIso}
+            title="Lift each sheet onto its own plane, about one centimeter apart"
+            onClick={() => {
+              catastropheIsoRef.current = !catastropheIsoRef.current;
+              setCatastropheIso(catastropheIsoRef.current);
+              dirtyRef.current = true;
+            }}
+            className={`flex h-8 w-8 items-center justify-center rounded border bg-[#080c14]/85 backdrop-blur-sm transition-all ${
+              catastropheIso
+                ? 'border-cyan-400/80 text-cyan-100 opacity-100'
+                : 'border-slate-700/70 text-slate-400 opacity-70 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
+            }`}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+              className="h-4 w-4"
+              aria-hidden="true"
+            >
+              <path d="M3 11.5 L8 14 L13 11.5 L8 9 Z" />
+              <path d="M3 8 L8 10.5 L13 8 L8 5.5 Z" />
+              <path d="M3 4.5 L8 7 L13 4.5 L8 2 Z" />
+            </svg>
+          </button>
+        )}
         </div>
       )}
 
