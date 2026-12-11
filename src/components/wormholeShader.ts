@@ -36,6 +36,11 @@ uniform float uOrthoScale;   // Catastrophe Lab half-height in control-plane uni
 uniform vec2 uControlCenter; // Catastrophe Lab 2D control-plane pan center
 uniform float uControlGridDensity; // Catastrophe Lab Cartesian grid lines per unit
 uniform vec4 uCatastropheLayers;   // (cartesianGrid, displacementVectors, bifurcationFolds, phaseRegimes)
+uniform vec4 uArrowHeadStyles;     // (baseFlat, baseFolded, baseOtherWorld, reserved) STIXGeneral style IDs 0..13
+uniform int uSolverMode;           // 0 = SDF Mode (existing), 1 = Formal Metric Mode
+uniform int uMetricPreset;         // 0 = Euclidean (flat), reserved: 1 = Fisher, 2 = Ruppeiner/vdW
+uniform vec2 uMetricPin;           // Reference origin / prior pin in control-space coordinates
+uniform vec4 uMetricParams;        // (showDistanceRings, showCurvature, reserved, reserved)
 uniform int uStartUniverse;
 uniform int uUniverseCount;
 uniform int uMouthCount;
@@ -575,8 +580,159 @@ vec3 evalCartesianGrid(
   return col;
 }
 
+float stixArrowShaftTrim(int styleId) {
+  if (styleId == 4) return 0.46;
+  if (styleId == 5) return 0.44;
+  if (styleId == 6 || styleId == 13) return 0.52;
+  if (styleId == 9) return 0.58;
+  if (styleId == 10) return 0.45;
+  if (styleId == 11 || styleId == 12) return 1.0;
+  return 0.0;
+}
+
+float sdParabolicHalfArc(vec2 a, float xTip, float xBack, float W) {
+  vec2 p0 = vec2(xTip, 0.0);
+  vec2 p1 = vec2(mix(xTip, xBack, 0.09), W * 0.30);
+  vec2 p2 = vec2(mix(xTip, xBack, 0.34), W * 0.58);
+  vec2 p3 = vec2(mix(xTip, xBack, 0.67), W * 0.82);
+  vec2 p4 = vec2(xBack, W);
+  float d = sdSegment2d(a, p0, p1);
+  d = min(d, sdSegment2d(a, p1, p2));
+  d = min(d, sdSegment2d(a, p2, p3));
+  d = min(d, sdSegment2d(a, p3, p4));
+  return d;
+}
+
+// Signed distance to any of the 14 STIXGeneral delimiter arrowheads in tip-local
+// coordinates (tip at (0, 0), pointing +X, spanning x in [-L, 0], y in [-W, +W]).
+float sdStixArrowHead(vec2 p, float L, float W, int styleId) {
+  vec2 a = vec2(p.x, abs(p.y));
+
+  if (styleId == 0) {
+    // ) Paren Arc
+    return sdParabolicHalfArc(a, 0.0, -L, W);
+  }
+  if (styleId == 1) {
+    // ] Square Bracket
+    return min(
+      sdSegment2d(a, vec2(0.0, 0.0), vec2(0.0, W)),
+      sdSegment2d(a, vec2(0.0, W), vec2(-L, W))
+    );
+  }
+  if (styleId == 2) {
+    // } Curly Brace
+    vec2 c0 = vec2(0.0, 0.0);
+    vec2 c1 = vec2(-L * 0.38, W * 0.16);
+    vec2 c2 = vec2(-L * 0.48, W * 0.52);
+    vec2 c3 = vec2(-L * 0.58, W * 0.86);
+    vec2 c4 = vec2(-L, W);
+    float d = sdSegment2d(a, c0, c1);
+    d = min(d, sdSegment2d(a, c1, c2));
+    d = min(d, sdSegment2d(a, c2, c3));
+    d = min(d, sdSegment2d(a, c3, c4));
+    return d;
+  }
+  if (styleId == 3) {
+    // ⟩ Angle Chevron
+    return sdSegment2d(a, vec2(0.0, 0.0), vec2(-L, W));
+  }
+  if (styleId == 4) {
+    // ⟧ Double Square
+    float ix = -L * 0.46;
+    float d = sdSegment2d(a, vec2(0.0, 0.0), vec2(0.0, W));
+    d = min(d, sdSegment2d(a, vec2(ix, 0.0), vec2(ix, W)));
+    d = min(d, sdSegment2d(a, vec2(0.0, W), vec2(-L, W)));
+    return d;
+  }
+  if (styleId == 5) {
+    // ⟫ Double Angle
+    float leg = L * 0.72;
+    float sh = L * 0.44;
+    return min(
+      sdSegment2d(a, vec2(0.0, 0.0), vec2(-leg, W)),
+      sdSegment2d(a, vec2(-sh, 0.0), vec2(-sh - leg, W))
+    );
+  }
+  if (styleId == 6) {
+    // ⦊ Bevel Bar
+    float ix = -L * 0.52;
+    float sy = W * 0.52;
+    float by = W * 0.77;
+    float d = sdSegment2d(a, vec2(0.0, 0.0), vec2(0.0, sy));
+    d = min(d, sdSegment2d(a, vec2(0.0, sy), vec2(-L, W)));
+    d = min(d, sdSegment2d(a, vec2(ix, 0.0), vec2(ix, by)));
+    return d;
+  }
+  if (styleId == 7) {
+    // ⟯ Slim Paren (flatter vertical middle with tapered tips)
+    vec2 s0 = vec2(0.0, 0.0);
+    vec2 s1 = vec2(-L * 0.03, W * 0.36);
+    vec2 s2 = vec2(-L * 0.14, W * 0.64);
+    vec2 s3 = vec2(-L * 0.38, W * 0.86);
+    vec2 s4 = vec2(-L * 0.72, W);
+    float d = sdSegment2d(a, s0, s1);
+    d = min(d, sdSegment2d(a, s1, s2));
+    d = min(d, sdSegment2d(a, s2, s3));
+    d = min(d, sdSegment2d(a, s3, s4));
+    return d;
+  }
+  if (styleId == 8) {
+    // 〕 Tortoise Shell
+    float sy = W * 0.52;
+    return min(
+      sdSegment2d(a, vec2(0.0, 0.0), vec2(0.0, sy)),
+      sdSegment2d(a, vec2(0.0, sy), vec2(-L, W))
+    );
+  }
+  if (styleId == 9) {
+    // ⦄ Hollow Curly
+    float ix = -L * 0.58;
+    float d = sdSegment2d(a, vec2(ix, 0.0), vec2(ix, W));
+    d = min(d, sdSegment2d(a, vec2(ix, W), vec2(-L, W)));
+    vec2 c0 = vec2(0.0, 0.0);
+    vec2 c1 = vec2(-L * 0.28, W * 0.18);
+    vec2 c2 = vec2(-L * 0.34, W * 0.56);
+    vec2 c3 = vec2(-L * 0.42, W * 0.88);
+    vec2 c4 = vec2(ix, W);
+    d = min(d, sdSegment2d(a, c0, c1));
+    d = min(d, sdSegment2d(a, c1, c2));
+    d = min(d, sdSegment2d(a, c2, c3));
+    d = min(d, sdSegment2d(a, c3, c4));
+    return d;
+  }
+  if (styleId == 10) {
+    // ⦆ Crescent Paren
+    return min(
+      sdParabolicHalfArc(a, 0.0, -L, W),
+      sdParabolicHalfArc(a, -L * 0.45, -L, W)
+    );
+  }
+  if (styleId == 11) {
+    // ⦈ D-Lens
+    return min(
+      sdParabolicHalfArc(a, 0.0, -L, W),
+      sdSegment2d(a, vec2(-L, 0.0), vec2(-L, W))
+    );
+  }
+  if (styleId == 12) {
+    // ▷ Hollow Triangle
+    return min(
+      sdSegment2d(a, vec2(0.0, 0.0), vec2(-L, W)),
+      sdSegment2d(a, vec2(-L, 0.0), vec2(-L, W))
+    );
+  }
+  // 13: ⦘ Solid Tortoise
+  float ix = -L * 0.52;
+  float sy = W * 0.52;
+  float by = W * 0.77;
+  vec2 nTop = normalize(vec2(by - sy, -ix));
+  float dFill = max(max(a.x, ix - a.x), dot(a - vec2(0.0, sy), nTop));
+  float dWing = sdSegment2d(a, vec2(ix, by), vec2(-L, W));
+  return min(dFill, dWing);
+}
+
 // Procedural 2D displacement arrow overlay in control space: returns vec2(alpha, normalizedMag).
-vec2 evalDisplacementArrow(vec2 startXY, vec2 disp, float orthoScale, float pixelWorld) {
+vec2 evalDisplacementArrow(vec2 startXY, vec2 disp, float orthoScale, float pixelWorld, int styleId) {
   float dLen = length(disp);
   float magNorm = clamp(dLen / max(orthoScale * 0.65, 0.25), 0.0, 1.0);
   if (dLen < 1e-4) return vec2(0.0, 0.0);
@@ -587,18 +743,17 @@ vec2 evalDisplacementArrow(vec2 startXY, vec2 disp, float orthoScale, float pixe
   vec2 perp = vec2(-dir.y, dir.x);
   vec2 q = vec2(dot(local, dir), dot(local, perp));
 
-  float shaftHalf = cellSize * mix(0.11, 0.36, smoothstep(0.02, 0.75, magNorm));
-  float headLen = cellSize * 0.13;
-  float headHalfW = cellSize * 0.085;
+  float shaftHalf = cellSize * mix(0.14, 0.38, smoothstep(0.02, 0.75, magNorm));
+  float headLen = cellSize * 0.155;
+  float headHalfW = cellSize * 0.108;
+  float shaftEnd = max(-shaftHalf, shaftHalf - stixArrowShaftTrim(styleId) * headLen);
 
-  float dShaft = sdSegment2d(q, vec2(-shaftHalf, 0.0), vec2(shaftHalf, 0.0));
-  vec2 tip = vec2(shaftHalf, 0.0);
-  float dBarb1 = sdSegment2d(q, tip, tip + vec2(-headLen, headHalfW));
-  float dBarb2 = sdSegment2d(q, tip, tip + vec2(-headLen, -headHalfW));
-  float dArrow = min(dShaft, min(dBarb1, dBarb2));
+  float dShaft = sdSegment2d(q, vec2(-shaftHalf, 0.0), vec2(shaftEnd, 0.0));
+  float dHead = sdStixArrowHead(q - vec2(shaftHalf, 0.0), headLen, headHalfW, styleId);
+  float dArrow = min(dShaft, dHead);
 
-  float strokeHalf = max(pixelWorld * 0.85, cellSize * 0.024);
-  float aa = max(pixelWorld * 1.15, cellSize * 0.02);
+  float strokeHalf = max(pixelWorld * 0.85, cellSize * 0.021);
+  float aa = max(pixelWorld * 1.15, cellSize * 0.018);
   float alpha = (1.0 - smoothstep(strokeHalf, strokeHalf + aa, dArrow)) * smoothstep(0.015, 0.08, magNorm);
   return vec2(alpha, magNorm);
 }
@@ -643,6 +798,60 @@ void main() {
     startPos = vec3(p.x * orthoScale + uControlCenter.x, p.y * orthoScale + uControlCenter.y, ORTHO_START_Z);
     position = startPos;
     ray = vec3(0.0, 0.0, -1.0);
+
+    // Formal Metric Mode (uSolverMode == 1): bypass 3D SDF raymarching completely
+    if (uSolverMode == 1) {
+      vec2 dStartX = dFdx(startPos.xy);
+      vec2 dStartY = dFdy(startPos.xy);
+      float pixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
+
+      vec3 metricBase = vec3(0.030, 0.043, 0.066);
+      vec3 col = metricBase;
+
+      // 1. Reuse flat Cartesian coordinate grid (g_ij = I_2 -> unwarped Euclidean lattice)
+      if (uCatastropheLayers.x > 0.5) {
+        col = evalCartesianGrid(startPos.xy, dStartX, dStartY, uControlGridDensity, col);
+      }
+
+      // 2. Concentric Euclidean geodesic distance rings & orthogonal radial straight geodesics
+      vec2 rel = startPos.xy - uMetricPin;
+      float r = length(rel);
+      float dr = max(fwidth(r), pixelWorld);
+      float ringAlpha = 0.0;
+      float spokeAlpha = 0.0;
+      float pinAlpha = 0.0;
+
+      if (uMetricParams.x > 0.5) {
+        // Concentric distance circles at r = 1, 2, 3, ...
+        float ringPhase = abs(fract(r + 0.5) - 0.5);
+        float ringPx = ringPhase / max(dr, 1e-5);
+        float majorRing = (abs(fract(r * 0.5 + 0.5) - 0.5) < 0.05) ? 1.0 : 0.0;
+        ringAlpha = (1.0 - smoothstep(0.65, 1.75, ringPx)) * smoothstep(0.18, 0.45, r);
+        ringAlpha *= mix(0.52, 0.86, majorRing);
+
+        // 8 straight Euclidean radial geodesics orthogonal to every distance ring
+        float ang = atan(rel.y, rel.x);
+        float sector = ang * (8.0 / PI2);
+        float spokePhase = abs(fract(sector + 0.5) - 0.5);
+        float spokeWorldDist = spokePhase * (PI2 / 8.0) * r;
+        spokeAlpha = (1.0 - smoothstep(pixelWorld * 0.55, pixelWorld * 1.55, spokeWorldDist))
+          * smoothstep(0.12, 0.32, r) * 0.42;
+
+        // Reference pin reticle at uMetricPin
+        float pinRing = 1.0 - smoothstep(pixelWorld * 0.65, pixelWorld * 1.65, abs(r - pixelWorld * 7.5));
+        float pinDot = 1.0 - smoothstep(pixelWorld * 1.8, pixelWorld * 3.2, r);
+        pinAlpha = max(pinRing * 0.9, pinDot);
+
+        col = mix(col, vec3(0.32, 0.78, 0.94), spokeAlpha);
+        col = mix(col, vec3(0.18, 0.88, 0.76), ringAlpha);
+        col = mix(col, vec3(0.98, 0.92, 0.65), pinAlpha);
+      }
+
+      /*ISO_METRIC_WRITES*/
+
+      fragColor = vec4(col, 1.0);
+      return;
+    }
   } else {
     ray = normalize(camRayRaw);
     ray = quatRotate(normalize(uCameraQuat), ray);
@@ -883,8 +1092,13 @@ void main() {
     // Subtle flow-magnitude undertone when Displacement Vectors layer is active.
     // Cyan on the flat sheet, violet where the grid has turned over.
     vec2 disp = finalPos.xy - startPos.xy;
-    vec2 arrowInfo = evalDisplacementArrow(startPos.xy, disp, orthoScale, pixelWorld);
     bool upsideDown = signedRatio2d < 0.0;
+    int baseArrowStyle = (currentUniverse > 0)
+      ? int(floor(uArrowHeadStyles.z + 0.5))
+      : (upsideDown
+          ? int(floor(uArrowHeadStyles.y + 0.5))
+          : int(floor(uArrowHeadStyles.x + 0.5)));
+    vec2 arrowInfo = evalDisplacementArrow(startPos.xy, disp, orthoScale, pixelWorld, baseArrowStyle);
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) {
       vec3 undertone = upsideDown ? vec3(0.09, 0.02, 0.11) : vec3(0.015, 0.065, 0.095);
       col = mix(col, col + undertone, arrowInfo.y * 0.45);
@@ -900,12 +1114,15 @@ void main() {
       col = mix(col, vec3(0.62, 0.92, 0.98), 0.72);
     }
 
-    // 3. Procedural 2D Displacement Vector Field Overlay
-    // Flat sheet arrows stay cyan. Upside-down sheet arrows are violet.
+    // 3. Procedural 2D Base Displacement Vector Field Overlay (from lines at infinity)
+    // Flat sheet arrows stay cyan, other-world rays shift sky-ice, upside-down sheets are violet.
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d && arrowInfo.x > 0.001) {
       vec3 flatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
+      vec3 otherWorldArrow = mix(vec3(0.32, 0.74, 0.98), vec3(0.88, 0.95, 1.0), arrowInfo.y);
       vec3 turnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
-      vec3 arrowCol = upsideDown ? turnedArrow : flatArrow;
+      vec3 arrowCol = upsideDown
+        ? turnedArrow
+        : (currentUniverse > 0 ? otherWorldArrow : flatArrow);
       col = mix(col, arrowCol, arrowInfo.x * 0.88);
     }
 
@@ -1082,11 +1299,26 @@ isoVecFlat = vec4(isoFlatArrow, upsideDown ? 0.0 : vecA);
 isoVecTurn = vec4(isoTurnedArrow, upsideDown ? vecA : 0.0);
 `;
 
+const ISO_METRIC_WRITES = `
+vec3 mSheet = vec3(0.030, 0.043, 0.066);
+if (uCatastropheLayers.x > 0.5) {
+  mSheet = evalCartesianGrid(startPos.xy, dStartX, dStartY, uControlGridDensity, mSheet);
+}
+isoFlat = vec4(mSheet, 1.0);
+isoFold = vec4(0.0);
+isoRoom = vec4(0.0);
+isoDoor = vec4(vec3(0.98, 0.92, 0.65), pinAlpha);
+isoCrease = vec4(vec3(0.18, 0.88, 0.76), ringAlpha);
+isoVecFlat = vec4(vec3(0.32, 0.78, 0.94), spokeAlpha);
+isoVecTurn = vec4(0.0);
+`;
+
 function wormholeFragmentShader(isometricLayers: boolean): string {
   return WORMHOLE_FRAGMENT_SOURCE.replace('/*ISO_DECLS*/', isometricLayers ? ISO_LAYER_DECLS : '')
     .replace('/*ISO_CLEAR*/', isometricLayers ? ISO_LAYER_CLEAR : '')
     .replace('/*ISO_CLEAR_CALL*/', isometricLayers ? 'clearIsoLayers();' : '')
-    .replace('/*ISO_WRITES*/', isometricLayers ? ISO_LAYER_WRITES : '');
+    .replace('/*ISO_WRITES*/', isometricLayers ? ISO_LAYER_WRITES : '')
+    .replace('/*ISO_METRIC_WRITES*/', isometricLayers ? ISO_METRIC_WRITES : '');
 }
 
 /** Screen path. One color output, so the flat view stays on the original shader. */

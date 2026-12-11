@@ -1,115 +1,153 @@
 /**
- * Isometric stack of the Catastrophe Lab sheets.
- *
- * A horizontal control plane at height h (pixels) projects as
- *   screenX = (x - y) * cos(30°)
- *   screenY = (x + y) * sin(30°) + h
- * with y up. Consecutive planes are one centimeter apart in CSS pixels
- * (96 px per inch), so the gap reads as a real centimeter on a typical screen.
+ * Isometric 7-layer stack projection helpers for Catastrophe Lab.
+ * Shares exact geometry constants with `CATASTROPHE_ISO_FRAGMENT_SHADER`.
  */
 
-export const ISO_LAYER_COUNT = 7;
-
-/** 1 cm at the CSS reference of 96 pixels per inch. */
-export const ISO_GAP_CSS_PX = 96 / 2.54;
-
-export const ISO_COS30 = Math.cos(Math.PI / 6);
-export const ISO_SIN30 = Math.sin(Math.PI / 6);
-
-export interface IsoLayerInfo {
+export interface IsoLayerMeta {
   id: string;
   label: string;
-  /** Edge color for the plane, as a css color. */
+  description: string;
   color: string;
 }
 
-/** Bottom plane first. The isometric view lifts later entries above earlier ones. */
-export const ISO_LAYERS: readonly IsoLayerInfo[] = [
-  { id: 'flat', label: 'Flat sheet', color: '#7dd3fc' },
-  { id: 'folded', label: 'Folded area', color: '#c761fa' },
-  { id: 'room', label: 'Other room', color: '#22d3ee' },
-  { id: 'door', label: 'Door rim', color: '#f5568c' },
-  { id: 'crease', label: 'Crease', color: '#fbbf24' },
-  { id: 'vec-flat', label: 'Flat vectors', color: '#67e8f9' },
-  { id: 'vec-turn', label: 'Turned vectors', color: '#e9d5ff' },
-];
+/** Vertical separation between stacked isometric sheets (~1 cm at 96 DPI). */
+export const ISO_GAP_CSS_PX = 38;
 
-const FIT = 0.88;
+/** Ordered bottom-to-top matching MRT attachments 1..7 in wormholeShader.ts. */
+export const ISO_LAYERS: readonly IsoLayerMeta[] = [
+  {
+    id: 'flat',
+    label: 'Flat sheet',
+    description: 'Warped Cartesian grid (right-side up)',
+    color: '#38bdf8',
+  },
+  {
+    id: 'fold',
+    label: 'Upside-down sheet',
+    description: 'Inverted parity sheet (det J < 0)',
+    color: '#9333ea',
+  },
+  {
+    id: 'room',
+    label: 'Other room',
+    description: 'Rays crossing into another world',
+    color: '#0e7490',
+  },
+  {
+    id: 'door',
+    label: 'Door rim',
+    description: 'Shape edges on the control plane',
+    color: '#f5568c',
+  },
+  {
+    id: 'crease',
+    label: 'Crease (det J = 0)',
+    description: 'Bifurcation folds where stretch hits zero',
+    color: '#fbbf24',
+  },
+  {
+    id: 'vecFlat',
+    label: 'Flat vectors',
+    description: 'Base ∞ flow on right-side-up sheet',
+    color: '#22d3ee',
+  },
+  {
+    id: 'vecTurn',
+    label: 'Turned vectors',
+    description: 'Base ∞ flow on upside-down sheet',
+    color: '#c761fa',
+  },
+] as const;
+
+const COS30 = Math.cos(Math.PI / 6); // 0.8660254037844387
+const SIN30 = 0.5;
+const LAYER_COUNT = ISO_LAYERS.length;
+const CENTER_LAYER = (LAYER_COUNT - 1) * 0.5;
+
+export interface IsometricLayerAnchor {
+  /** Exact top-down CSS pixel coordinates of the sheet's right-hand isometric vertex. */
+  cornerX: number;
+  cornerY: number;
+}
 
 /**
- * Uniform scale that fits every plane of the stack inside the viewport.
- * `width`, `height`, and `gap` must share a unit (CSS pixels or framebuffer pixels).
+ * Computes the exact top-down CSS pixel position of layer `layerIndex`'s
+ * right-hand isometric corner (`dx = +W/2, dy = -H/2`), matching
+ * `CATASTROPHE_ISO_FRAGMENT_SHADER`.
  */
-export function isometricScale(width: number, height: number, gap: number): number {
-  const span = Math.max(width + height, 1);
-  const sW = (FIT * Math.max(width, 1)) / (span * ISO_COS30);
-  const sH = (FIT * Math.max(height, 1) - (ISO_LAYER_COUNT - 1) * gap) / (span * ISO_SIN30);
-  return Math.max(0.08, Math.min(sW, sH));
-}
-
-export interface IsoSourcePixel {
-  /** Source pixel, origin at the top-left of the flat view. */
-  x: number;
-  yTop: number;
-  layer: number;
-}
-
-function centeredFromTopLeft(
-  x: number,
-  yTop: number,
+export function isometricLayerAnchor(
+  layerIndex: number,
   width: number,
   height: number
-): [number, number] {
-  return [x - width * 0.5, height * 0.5 - yTop];
-}
-
-/**
- * Projects a source pixel on one plane to a screen pixel (top-left origin).
- */
-export function sourcePixelToScreen(
-  x: number,
-  yTop: number,
-  layer: number,
-  width: number,
-  height: number,
-  gap: number = ISO_GAP_CSS_PX
-): { x: number; yTop: number } {
-  const scale = isometricScale(width, height, gap);
-  const [cx, cy] = centeredFromTopLeft(x, yTop, width, height);
-  const sx = (cx * scale - cy * scale) * ISO_COS30;
-  const sy = (cx * scale + cy * scale) * ISO_SIN30 + layer * gap;
-  const shift = ((ISO_LAYER_COUNT - 1) * gap) * 0.5;
+): IsometricLayerAnchor {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const gap = ISO_GAP_CSS_PX;
+  const s = isometricScale(safeW, safeH, gap);
+  const dx = safeW * 0.5;
+  const dy = -safeH * 0.5;
+  const u = (dx - dy) * s * COS30;
+  const v = (dx + dy) * s * SIN30 + (layerIndex - CENTER_LAYER) * gap;
   return {
-    x: sx + width * 0.5,
-    yTop: height * 0.5 - (sy - shift),
+    cornerX: safeW * 0.5 + u,
+    cornerY: safeH * 0.5 - v,
   };
 }
 
 /**
- * Front-most plane under a screen pixel. Returns null when the pointer misses every plane.
+ * Computes the uniform isometric scale factor so all 7 stacked sheets fit
+ * cleanly inside a viewport of dimensions `(width, height)` with spacing `gap`.
+ */
+export function isometricScale(width: number, height: number, gap: number): number {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const span = safeW + safeH;
+  const maxByWidth = (safeW * 0.9) / Math.max(COS30 * span, 1);
+  const availH = Math.max(safeH * 0.25, safeH * 0.9 - (LAYER_COUNT - 1) * gap);
+  const maxByHeight = availH / Math.max(SIN30 * span, 1);
+  return Math.max(0.12, Math.min(maxByWidth, maxByHeight));
+}
+
+export interface IsometricHit {
+  x: number;
+  yTop: number;
+  layerIndex: number;
+}
+
+/**
+ * Maps a top-down CSS pixel coordinate `(lx, ly)` on the isometric stack back
+ * to the corresponding source pixel `(x, yTop)` on the control plane, testing
+ * sheets from top to bottom.
  */
 export function isometricSourcePixel(
-  x: number,
-  yTop: number,
+  lx: number,
+  ly: number,
   width: number,
-  height: number,
-  gap: number = ISO_GAP_CSS_PX
-): IsoSourcePixel | null {
-  const scale = isometricScale(width, height, gap);
-  const sx = x - width * 0.5;
-  // Forward stores sy as screen-up plus the centering shift, so add the shift back.
-  const sy = height * 0.5 - yTop + ((ISO_LAYER_COUNT - 1) * gap) * 0.5;
+  height: number
+): IsometricHit | null {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const gap = ISO_GAP_CSS_PX;
+  const s = isometricScale(safeW, safeH, gap);
 
-  for (let layer = ISO_LAYER_COUNT - 1; layer >= 0; layer -= 1) {
-    const h = layer * gap;
-    const u = sx / ISO_COS30;
-    const v = (sy - h) / ISO_SIN30;
-    const cx = (0.5 * (u + v)) / scale;
-    const cy = (0.5 * (v - u)) / scale;
-    const srcX = cx + width * 0.5;
-    const srcYUp = cy + height * 0.5;
-    if (srcX >= 0 && srcX <= width && srcYUp >= 0 && srcYUp <= height) {
-      return { x: srcX, yTop: height - srcYUp, layer };
+  // Convert top-down CSS pixel into bottom-up centered coordinates matching GLSL
+  const u = lx - safeW * 0.5;
+  const v = safeH - ly - safeH * 0.5;
+  const a = u / (s * COS30);
+
+  for (let i = LAYER_COUNT - 1; i >= 0; i--) {
+    const zOff = (i - CENTER_LAYER) * gap;
+    const b = (v - zOff) / (s * SIN30);
+    const dx = 0.5 * (a + b);
+    const dy = 0.5 * (b - a);
+    const srcX = safeW * 0.5 + dx;
+    const srcYBottom = safeH * 0.5 + dy;
+    if (srcX >= 0 && srcX <= safeW && srcYBottom >= 0 && srcYBottom <= safeH) {
+      return {
+        x: srcX,
+        yTop: safeH - srcYBottom,
+        layerIndex: i,
+      };
     }
   }
   return null;

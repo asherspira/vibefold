@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  Sigma,
   Square,
   Trash2,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ import {
   type CatastropheLayersState,
 } from './CatastrophePanel';
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
+import { MathTelemetryHud } from './MathTelemetryHud';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
 import { WORMHOLE_SHAPES, type WormholeShapeId } from '../utils/wormholeSdf';
 import {
@@ -80,20 +82,38 @@ import {
   type WormholeEdge,
 } from '../utils/wormholeMultiverse';
 import {
+  compileMouthsForUniverse,
   createParticle,
   evalCatastropheField2D,
+  evalCompiledMouths2D,
   getRegimeParticleColors,
   MAX_CATASTROPHE_PARTICLES,
   sampleCatastropheProbe,
   spawnWavefrontBurst,
   stepCatastropheParticles,
   type CatastropheInteractionMode,
+  type CompiledMouth,
   type CatastropheParticle,
   type CatastropheProbeSample,
 } from '../utils/catastropheParticles';
 import {
+  DEFAULT_CATASTROPHE_ARROWHEADS,
+  drawCanvasArrowhead,
+  getArrowheadShaftTrim,
+  type CatastropheArrowheadConfig,
+} from '../utils/catastropheArrowheads';
+import {
+  createDefaultMetricState,
+  evalExplorerRayTelemetry,
+  evalMetricTelemetry,
+  evalSdfJacobianTelemetry,
+  type CatastropheMetricState,
+  type MathTelemetrySample,
+} from '../utils/catastropheMetric';
+import {
   ISO_GAP_CSS_PX,
   ISO_LAYERS,
+  isometricLayerAnchor,
   isometricScale,
   isometricSourcePixel,
 } from '../utils/catastropheIso';
@@ -430,10 +450,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [catastropheLayers, setCatastropheLayers] = useState<CatastropheLayersState>({
     cartesianGrid: true,
     displacementVectors: true,
+    forceVectors: true,
     bifurcationFolds: true,
     phaseRegimes: true,
     calcBoundary: true,
   });
+  const [arrowheadStyles, setArrowheadStyles] = useState<CatastropheArrowheadConfig>(() => ({
+    ...DEFAULT_CATASTROPHE_ARROWHEADS,
+  }));
   const [catastropheSpreadsheetOpen, setCatastropheSpreadsheetOpen] = useState<boolean>(false);
   const [catastropheViewportSize, setCatastropheViewportSize] = useState<{
     width: number;
@@ -458,6 +482,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [catastropheProbe, setCatastropheProbe] = useState<CatastropheProbeSample | null>(null);
   const [catastropheIso, setCatastropheIso] = useState(false);
   const catastropheIsoRef = useRef(false);
+  const [metricState, setMetricState] = useState<CatastropheMetricState>(() =>
+    createDefaultMetricState()
+  );
+  const metricStateRef = useRef<CatastropheMetricState>(metricState);
+  const [mathHudOpen, setMathHudOpen] = useState<boolean>(true);
+  const mathHudOpenRef = useRef<boolean>(mathHudOpen);
+  const [mathCursorSticky, setMathCursorSticky] = useState<boolean>(false);
+  const mathCursorStickyRef = useRef<boolean>(false);
+  const [mathTelemetry, setMathTelemetry] = useState<MathTelemetrySample | null>(null);
+  const telemetryWorldRef = useRef<[number, number]>([0, 0]);
+  const telemetryNdcRef = useRef<[number, number]>([0, 0]);
+  const telemetryDirtyRef = useRef<boolean>(true);
   const particleCanvasRef = useRef<HTMLCanvasElement>(null);
   const particlesRef = useRef<CatastropheParticle[]>([]);
   const particleBurstIndexRef = useRef<number>(0);
@@ -542,6 +578,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const controlGridDensityRef = useRef<number>(controlGridDensity);
   const axisDomainsRef = useRef<ControlAxisDomains>(axisDomains);
   const catastropheLayersRef = useRef<CatastropheLayersState>(catastropheLayers);
+  const arrowheadStylesRef = useRef<CatastropheArrowheadConfig>(arrowheadStyles);
   const catastropheInteractionModeRef = useRef<CatastropheInteractionMode>(
     catastropheInteractionMode
   );
@@ -570,6 +607,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
   appModeRef.current = appMode;
   catastropheIsoRef.current = catastropheIso;
+  metricStateRef.current = metricState;
+  mathHudOpenRef.current = mathHudOpen;
+  mathCursorStickyRef.current = mathCursorSticky;
+  telemetryDirtyRef.current = true;
   if (!isSolvingRef.current && !solverSettlingRef.current) {
     catastropheGraphRef.current = catastropheGraph;
   }
@@ -578,6 +619,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   controlGridDensityRef.current = controlGridDensity;
   axisDomainsRef.current = axisDomains;
   catastropheLayersRef.current = catastropheLayers;
+  arrowheadStylesRef.current = arrowheadStyles;
   catastropheInteractionModeRef.current = catastropheInteractionMode;
   selectedGeneratorIdRef.current = selectedGeneratorId;
   particlesRunningRef.current = particlesRunning;
@@ -730,6 +772,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uControlCenter: { value: new THREE.Vector2(0, 0) },
       uControlGridDensity: { value: 1.5 },
       uCatastropheLayers: { value: new THREE.Vector4(1, 1, 1, 1) },
+      uArrowHeadStyles: {
+        value: new THREE.Vector4(
+          DEFAULT_CATASTROPHE_ARROWHEADS.baseFlat,
+          DEFAULT_CATASTROPHE_ARROWHEADS.baseFolded,
+          DEFAULT_CATASTROPHE_ARROWHEADS.baseOtherWorld,
+          0
+        ),
+      },
+      uSolverMode: { value: 0 },
+      uMetricPreset: { value: 0 },
+      uMetricPin: { value: new THREE.Vector2(0, 0) },
+      uMetricParams: { value: new THREE.Vector4(1, 0, 0, 0) },
       uStartUniverse: { value: 0 },
       uUniverseCount: { value: packedGraph.universeCount },
       uMouthCount: { value: packedGraph.mouthCount },
@@ -857,9 +911,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     // Isolated 2D pan, zoom & particle fire/slingshot on the orthographic control plane
     let isPanningCatastrophe = false;
     let panPointerId = -1;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panDidMove = false;
     let panLastX = 0;
     let panLastY = 0;
     let panAnchorWorld: [number, number] | null = null;
+
+    let hexDragState: {
+      pointerId: number;
+      mode: 'catastrophe' | 'explorer';
+      offsetX: number;
+      offsetY: number;
+    } | null = null;
+    let hoveredHex = false;
+    let explorerClickStart: { pointerId: number; x: number; y: number } | null = null;
 
     let slingshotState: {
       pointerId: number;
@@ -967,18 +1033,195 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       return bestGen;
     };
 
-    const onCatastrophePointerDown = (event: PointerEvent) => {
-      if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
-      if (event.button !== 0) return;
+    const getTelemetryHexScreenPos = (): [number, number] | null => {
+      if (!mathHudOpenRef.current) return null;
+      const w = Math.max(container.clientWidth, 1);
+      const h = Math.max(container.clientHeight, 1);
+      if (appModeRef.current === 'catastrophe') {
+        if (catastropheIsoRef.current) return null;
+        const scale = Math.max(orthoScaleRef.current, 0.25);
+        const [cx, cy] = controlCenterRef.current;
+        const pxPerUnit = (h * 0.5) / scale;
+        return [
+          w * 0.5 + (telemetryWorldRef.current[0] - cx) * pxPerUnit,
+          h * 0.5 - (telemetryWorldRef.current[1] - cy) * pxPerUnit,
+        ];
+      }
+      return [
+        (telemetryNdcRef.current[0] * 0.5 + 0.5) * w,
+        (0.5 - telemetryNdcRef.current[1] * 0.5) * h,
+      ];
+    };
 
-      if (catastropheInteractionModeRef.current === 'probe') {
+    const hitTestTelemetryHex = (clientX: number, clientY: number): boolean => {
+      const hexPos = getTelemetryHexScreenPos();
+      if (!hexPos) return false;
+      const rect = container.getBoundingClientRect();
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      return Math.hypot(lx - hexPos[0], ly - hexPos[1]) <= 18;
+    };
+
+    const clientToExplorerNdc = (clientX: number, clientY: number): [number, number] | null => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      return [
+        clamp(((clientX - rect.left) / rect.width) * 2 - 1, -0.98, 0.98),
+        clamp(1 - ((clientY - rect.top) / rect.height) * 2, -0.98, 0.98),
+      ];
+    };
+
+    const evaluateMathTelemetryAtCurrentHex = () => {
+      if (!mathHudOpenRef.current) return;
+      if (appModeRef.current === 'catastrophe') {
+        const [wx, wy] = telemetryWorldRef.current;
+        if (metricStateRef.current.solverMode === 'metric') {
+          setMathTelemetry(
+            evalMetricTelemetry(metricStateRef.current, wx, wy, axisDomainsRef.current)
+          );
+        } else {
+          setMathTelemetry(
+            evalSdfJacobianTelemetry(
+              catastropheGraphRef.current,
+              wx,
+              wy,
+              orthoScaleRef.current,
+              axisDomainsRef.current,
+              Math.min(stepsRef.current, 96),
+              maxCrossingsRef.current
+            )
+          );
+        }
+        return;
+      }
+      const rect = renderer.domElement.getBoundingClientRect();
+      const aspect = rect.height > 0 ? rect.width / rect.height : 16 / 9;
+      const g = graphRef.current;
+      const startU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
+      const [ndcX, ndcY] = telemetryNdcRef.current;
+      setMathTelemetry(
+        evalExplorerRayTelemetry(
+          g,
+          startU,
+          [viewCamera.position.x, viewCamera.position.y, viewCamera.position.z],
+          [
+            viewCamera.quaternion.x,
+            viewCamera.quaternion.y,
+            viewCamera.quaternion.z,
+            viewCamera.quaternion.w,
+          ],
+          ndcX,
+          ndcY,
+          aspect,
+          Math.min(stepsRef.current, 96),
+          maxCrossingsRef.current
+        )
+      );
+    };
+
+    const onCatastrophePointerDown = (event: PointerEvent) => {
+      if (isRenderingMovieRef.current || event.button !== 0) return;
+
+      // Priority 1: When Pinned, direct drag on the telemetry hexagon (works in Catastrophe Lab & 3D Explorer)
+      if (mathCursorStickyRef.current && hitTestTelemetryHex(event.clientX, event.clientY)) {
+        hoveredHex = true;
+        if (appModeRef.current === 'catastrophe') {
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (world) {
+            hexDragState = {
+              pointerId: event.pointerId,
+              mode: 'catastrophe',
+              offsetX: telemetryWorldRef.current[0] - world[0],
+              offsetY: telemetryWorldRef.current[1] - world[1],
+            };
+          }
+        } else {
+          const ndc = clientToExplorerNdc(event.clientX, event.clientY);
+          if (ndc) {
+            hexDragState = {
+              pointerId: event.pointerId,
+              mode: 'explorer',
+              offsetX: telemetryNdcRef.current[0] - ndc[0],
+              offsetY: telemetryNdcRef.current[1] - ndc[1],
+            };
+          }
+        }
+        if (hexDragState) {
+          event.stopImmediatePropagation();
+          renderer.domElement.style.cursor = 'grabbing';
+          renderer.domElement.setPointerCapture(event.pointerId);
+          particleOverlayDirtyRef.current = true;
+          return;
+        }
+      }
+
+      // Priority 2: Shift+Click anywhere explicitly pins & drags the telemetry hexagon in either mode
+      if (mathHudOpenRef.current && event.shiftKey) {
+        mathCursorStickyRef.current = true;
+        setMathCursorSticky(true);
+        if (appModeRef.current === 'catastrophe' && !catastropheIsoRef.current) {
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (world) {
+            telemetryWorldRef.current = [clamp(world[0], -16, 16), clamp(world[1], -16, 16)];
+            hexDragState = {
+              pointerId: event.pointerId,
+              mode: 'catastrophe',
+              offsetX: 0,
+              offsetY: 0,
+            };
+            hoveredHex = true;
+            event.stopImmediatePropagation();
+            renderer.domElement.style.cursor = 'grabbing';
+            renderer.domElement.setPointerCapture(event.pointerId);
+            evaluateMathTelemetryAtCurrentHex();
+            particleOverlayDirtyRef.current = true;
+            return;
+          }
+        } else if (appModeRef.current !== 'catastrophe') {
+          const ndc = clientToExplorerNdc(event.clientX, event.clientY);
+          if (ndc) {
+            telemetryNdcRef.current = ndc;
+            hexDragState = {
+              pointerId: event.pointerId,
+              mode: 'explorer',
+              offsetX: 0,
+              offsetY: 0,
+            };
+            hoveredHex = true;
+            event.stopImmediatePropagation();
+            renderer.domElement.style.cursor = 'grabbing';
+            renderer.domElement.setPointerCapture(event.pointerId);
+            evaluateMathTelemetryAtCurrentHex();
+            particleOverlayDirtyRef.current = true;
+            return;
+          }
+        }
+      }
+
+      if (appModeRef.current !== 'catastrophe') {
+        // In 3D Explorer when Pinned: record pointer-down so a quick click (non-orbit) repositions the pinned hex
+        if (mathHudOpenRef.current && mathCursorStickyRef.current) {
+          explorerClickStart = {
+            pointerId: event.pointerId,
+            x: event.clientX,
+            y: event.clientY,
+          };
+        } else {
+          explorerClickStart = null;
+        }
+        return;
+      }
+
+      const isSdfPipeline = metricStateRef.current.solverMode === 'sdf';
+
+      if (isSdfPipeline && catastropheInteractionModeRef.current === 'probe') {
         probePointerId = event.pointerId;
         updateSheetProbe(event.clientX, event.clientY, true);
         renderer.domElement.setPointerCapture(event.pointerId);
         return;
       }
 
-      if (catastropheInteractionModeRef.current === 'brush') {
+      if (isSdfPipeline && catastropheInteractionModeRef.current === 'brush') {
         const world = clientToControlWorld(event.clientX, event.clientY);
         if (!world) return;
         const [wx, wy] = world;
@@ -1001,7 +1244,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
-      if (catastropheInteractionModeRef.current === 'fire') {
+      if (isSdfPipeline && catastropheInteractionModeRef.current === 'fire') {
         const world = clientToControlWorld(event.clientX, event.clientY);
         if (!world) return;
         const [wx, wy] = world;
@@ -1021,39 +1264,44 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
-      // In Pan mode: clicking a fold generator handle selects & drags it directly
-      const hitGen = hitTestGenerator(event.clientX, event.clientY);
-      if (hitGen) {
-        if (isSolvingRef.current || solverSettlingRef.current) {
-          isSolvingRef.current = false;
-          solverRef.current = null;
-          solverSettlingRef.current = false;
-          solverSettleRemainingRef.current = 0;
-          solverBestGraphRef.current = null;
-          setIsSolving(false);
+      // In SDF Pan mode: clicking a fold generator handle selects & drags it directly
+      if (isSdfPipeline) {
+        const hitGen = hitTestGenerator(event.clientX, event.clientY);
+        if (hitGen) {
+          if (isSolvingRef.current || solverSettlingRef.current) {
+            isSolvingRef.current = false;
+            solverRef.current = null;
+            solverSettlingRef.current = false;
+            solverSettleRemainingRef.current = 0;
+            solverBestGraphRef.current = null;
+            setIsSolving(false);
+          }
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (!world) return;
+          const [wx, wy] = world;
+          selectedGeneratorIdRef.current = hitGen.id;
+          setSelectedGeneratorId(hitGen.id);
+          hoveredGeneratorId = hitGen.id;
+          generatorDragState = {
+            pointerId: event.pointerId,
+            generatorId: hitGen.id,
+            offsetX: hitGen.mouthA.position[0] - wx,
+            offsetY: hitGen.mouthA.position[1] - wy,
+          };
+          renderer.domElement.style.cursor = 'grabbing';
+          renderer.domElement.setPointerCapture(event.pointerId);
+          particleOverlayDirtyRef.current = true;
+          return;
         }
-        const world = clientToControlWorld(event.clientX, event.clientY);
-        if (!world) return;
-        const [wx, wy] = world;
-        selectedGeneratorIdRef.current = hitGen.id;
-        setSelectedGeneratorId(hitGen.id);
-        hoveredGeneratorId = hitGen.id;
-        generatorDragState = {
-          pointerId: event.pointerId,
-          generatorId: hitGen.id,
-          offsetX: hitGen.mouthA.position[0] - wx,
-          offsetY: hitGen.mouthA.position[1] - wy,
-        };
-        renderer.domElement.style.cursor = 'grabbing';
-        renderer.domElement.setPointerCapture(event.pointerId);
-        particleOverlayDirtyRef.current = true;
-        return;
       }
 
       panAnchorWorld = clientToControlWorld(event.clientX, event.clientY);
       if (catastropheIsoRef.current && !panAnchorWorld) return;
       isPanningCatastrophe = true;
       panPointerId = event.pointerId;
+      panStartX = event.clientX;
+      panStartY = event.clientY;
+      panDidMove = false;
       panLastX = event.clientX;
       panLastY = event.clientY;
       renderer.domElement.setPointerCapture(event.pointerId);
@@ -1061,6 +1309,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     let pointerHoveringCatastrophe = false;
     let lastCatastropheHudUpdate = 0;
+    let lastMathHudUpdate = 0;
+
+    const sampleCatastropheMathTelemetry = (
+      wx: number,
+      wy: number,
+      now: number,
+      allowMoveCursor: boolean = true
+    ) => {
+      if (!mathHudOpenRef.current) return;
+      if (allowMoveCursor && !mathCursorStickyRef.current) {
+        telemetryWorldRef.current = [wx, wy];
+        particleOverlayDirtyRef.current = true;
+      }
+      if (now - lastMathHudUpdate < 50) return;
+      lastMathHudUpdate = now;
+      evaluateMathTelemetryAtCurrentHex();
+    };
 
     const updateSheetProbe = (clientX: number, clientY: number, force: boolean) => {
       const world = clientToControlWorld(clientX, clientY);
@@ -1074,13 +1339,78 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         lastCatastropheHudUpdate = now;
         setCatastropheProbe(probeSample);
       }
+      sampleCatastropheMathTelemetry(wx, wy, now, !mathCursorStickyRef.current);
     };
 
     const onCatastrophePointerMove = (event: PointerEvent) => {
-      if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
-      pointerHoveringCatastrophe = true;
+      if (isRenderingMovieRef.current) return;
 
-      if (catastropheInteractionModeRef.current === 'probe') {
+      // Active drag of the sticky telemetry hexagon
+      if (hexDragState && event.pointerId === hexDragState.pointerId) {
+        const now = performance.now();
+        if (hexDragState.mode === 'catastrophe') {
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (world) {
+            telemetryWorldRef.current = [
+              clamp(world[0] + hexDragState.offsetX, -16, 16),
+              clamp(world[1] + hexDragState.offsetY, -16, 16),
+            ];
+            particleOverlayDirtyRef.current = true;
+            if (now - lastMathHudUpdate >= 35) {
+              lastMathHudUpdate = now;
+              evaluateMathTelemetryAtCurrentHex();
+            }
+          }
+        } else {
+          const ndc = clientToExplorerNdc(event.clientX, event.clientY);
+          if (ndc) {
+            telemetryNdcRef.current = [
+              clamp(ndc[0] + hexDragState.offsetX, -0.98, 0.98),
+              clamp(ndc[1] + hexDragState.offsetY, -0.98, 0.98),
+            ];
+            particleOverlayDirtyRef.current = true;
+            if (now - lastMathHudUpdate >= 45) {
+              lastMathHudUpdate = now;
+              evaluateMathTelemetryAtCurrentHex();
+            }
+          }
+        }
+        return;
+      }
+
+      // 3D Wormhole Explorer: hover highlight when Pinned, or live-follow when Unpinned
+      if (appModeRef.current !== 'catastrophe') {
+        if (!mathHudOpenRef.current) return;
+        if (mathCursorStickyRef.current) {
+          const overHex = hitTestTelemetryHex(event.clientX, event.clientY);
+          if (overHex !== hoveredHex) {
+            hoveredHex = overHex;
+            renderer.domElement.style.cursor = overHex ? 'grab' : '';
+            particleOverlayDirtyRef.current = true;
+          }
+        } else {
+          if (hoveredHex) {
+            hoveredHex = false;
+            renderer.domElement.style.cursor = '';
+          }
+          const ndc = clientToExplorerNdc(event.clientX, event.clientY);
+          if (ndc) {
+            telemetryNdcRef.current = ndc;
+            particleOverlayDirtyRef.current = true;
+            const now = performance.now();
+            if (now - lastMathHudUpdate >= 50) {
+              lastMathHudUpdate = now;
+              evaluateMathTelemetryAtCurrentHex();
+            }
+          }
+        }
+        return;
+      }
+
+      pointerHoveringCatastrophe = true;
+      const isSdfPipeline = metricStateRef.current.solverMode === 'sdf';
+
+      if (isSdfPipeline && catastropheInteractionModeRef.current === 'probe') {
         if (hoveredGeneratorId !== null) {
           hoveredGeneratorId = null;
           renderer.domElement.style.cursor = '';
@@ -1089,7 +1419,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
-      if (catastropheInteractionModeRef.current === 'brush') {
+      if (isSdfPipeline && catastropheInteractionModeRef.current === 'brush') {
         if (hoveredGeneratorId !== null) {
           hoveredGeneratorId = null;
           renderer.domElement.style.cursor = '';
@@ -1129,6 +1459,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             driftY: field.ay,
           });
         }
+        sampleCatastropheMathTelemetry(wx, wy, now, !mathCursorStickyRef.current);
         return;
       }
 
@@ -1137,7 +1468,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         particleOverlayDirtyRef.current = true;
       }
 
-      if (generatorDragState && event.pointerId === generatorDragState.pointerId) {
+      if (isSdfPipeline && generatorDragState && event.pointerId === generatorDragState.pointerId) {
         const world = clientToControlWorld(event.clientX, event.clientY);
         if (!world) return;
         const [wx, wy] = world;
@@ -1175,10 +1506,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             driftY: field.ay,
           });
         }
+        // Re-evaluate telemetry at the stuck hexagon as the generator deforms the field
+        sampleCatastropheMathTelemetry(nx, ny, now, false);
         return;
       }
 
-      if (slingshotState && event.pointerId === slingshotState.pointerId) {
+      if (isSdfPipeline && slingshotState && event.pointerId === slingshotState.pointerId) {
         const world = clientToControlWorld(event.clientX, event.clientY);
         if (!world) return;
         const [wx, wy] = world;
@@ -1204,6 +1537,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (isPanningCatastrophe && event.pointerId === panPointerId) {
+        if (!panDidMove && Math.hypot(event.clientX - panStartX, event.clientY - panStartY) >= 5) {
+          panDidMove = true;
+        }
         let dx = 0;
         let dy = 0;
         if (catastropheIsoRef.current && panAnchorWorld) {
@@ -1219,37 +1555,58 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           panLastX = event.clientX;
           panLastY = event.clientY;
         }
-        const nextCenter: [number, number] = [
-          clamp(controlCenterRef.current[0] + dx, -16, 16),
-          clamp(controlCenterRef.current[1] + dy, -16, 16),
-        ];
-        controlCenterRef.current = nextCenter;
-        setControlCenter(nextCenter);
-        dirtyRef.current = true;
-        particleOverlayDirtyRef.current = true;
+        if (panDidMove) {
+          const nextCenter: [number, number] = [
+            clamp(controlCenterRef.current[0] + dx, -16, 16),
+            clamp(controlCenterRef.current[1] + dy, -16, 16),
+          ];
+          controlCenterRef.current = nextCenter;
+          setControlCenter(nextCenter);
+          dirtyRef.current = true;
+          particleOverlayDirtyRef.current = true;
+        }
         return;
       }
 
-      if (catastropheInteractionModeRef.current === 'pan') {
+      const overHex =
+        mathCursorStickyRef.current && hitTestTelemetryHex(event.clientX, event.clientY);
+      if (overHex !== hoveredHex) {
+        hoveredHex = overHex;
+        particleOverlayDirtyRef.current = true;
+      }
+
+      if (overHex) {
+        if (hoveredGeneratorId !== null) {
+          hoveredGeneratorId = null;
+          particleOverlayDirtyRef.current = true;
+        }
+        renderer.domElement.style.cursor = 'grab';
+      } else if (isSdfPipeline && catastropheInteractionModeRef.current === 'pan') {
         const hitGen = hitTestGenerator(event.clientX, event.clientY);
         const nextHoverId = hitGen?.id ?? null;
         if (nextHoverId !== hoveredGeneratorId) {
           hoveredGeneratorId = nextHoverId;
           renderer.domElement.style.cursor = nextHoverId ? 'grab' : '';
           particleOverlayDirtyRef.current = true;
+        } else if (!nextHoverId && renderer.domElement.style.cursor === 'grab') {
+          renderer.domElement.style.cursor = '';
         }
-      } else if (hoveredGeneratorId !== null) {
-        hoveredGeneratorId = null;
-        renderer.domElement.style.cursor = '';
-        particleOverlayDirtyRef.current = true;
+      } else {
+        if (hoveredGeneratorId !== null) {
+          hoveredGeneratorId = null;
+          particleOverlayDirtyRef.current = true;
+        }
+        if (renderer.domElement.style.cursor === 'grab') {
+          renderer.domElement.style.cursor = '';
+        }
       }
 
       const now = performance.now();
-      if (now - lastCatastropheHudUpdate >= 36) {
+      const world = clientToControlWorld(event.clientX, event.clientY);
+      if (!world) return;
+      const [wx, wy] = world;
+      if (isSdfPipeline && now - lastCatastropheHudUpdate >= 36) {
         lastCatastropheHudUpdate = now;
-        const world = clientToControlWorld(event.clientX, event.clientY);
-        if (!world) return;
-        const [wx, wy] = world;
         const field = evalCatastropheField2D(catastropheGraphRef.current, 0, wx, wy);
         setCatastropheReadout({
           source: 'hover',
@@ -1259,10 +1616,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           driftY: field.ay,
         });
       }
+      if (!mathCursorStickyRef.current) {
+        sampleCatastropheMathTelemetry(wx, wy, now, true);
+      }
     };
 
     const onCatastrophePointerLeave = () => {
       pointerHoveringCatastrophe = false;
+      if (hoveredHex && !hexDragState) {
+        hoveredHex = false;
+        renderer.domElement.style.cursor = '';
+        particleOverlayDirtyRef.current = true;
+      }
       if (brushHoverWorld !== null) {
         brushHoverWorld = null;
         particleOverlayDirtyRef.current = true;
@@ -1278,6 +1643,41 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const onCatastrophePointerUp = (event: PointerEvent) => {
+      if (hexDragState && event.pointerId === hexDragState.pointerId) {
+        hexDragState = null;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        hoveredHex =
+          mathCursorStickyRef.current && hitTestTelemetryHex(event.clientX, event.clientY);
+        renderer.domElement.style.cursor = hoveredHex ? 'grab' : '';
+        evaluateMathTelemetryAtCurrentHex();
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
+      if (explorerClickStart && event.pointerId === explorerClickStart.pointerId) {
+        const dist = Math.hypot(
+          event.clientX - explorerClickStart.x,
+          event.clientY - explorerClickStart.y
+        );
+        explorerClickStart = null;
+        if (
+          dist < 5 &&
+          appModeRef.current !== 'catastrophe' &&
+          mathHudOpenRef.current &&
+          mathCursorStickyRef.current
+        ) {
+          const ndc = clientToExplorerNdc(event.clientX, event.clientY);
+          if (ndc) {
+            telemetryNdcRef.current = ndc;
+            evaluateMathTelemetryAtCurrentHex();
+            particleOverlayDirtyRef.current = true;
+          }
+        }
+        return;
+      }
+
       if (probePointerId === event.pointerId) {
         probePointerId = -1;
         updateSheetProbe(event.clientX, event.clientY, true);
@@ -1295,6 +1695,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const stillHover = hitTestGenerator(event.clientX, event.clientY);
         hoveredGeneratorId = stillHover?.id ?? null;
         renderer.domElement.style.cursor = stillHover ? 'grab' : '';
+        evaluateMathTelemetryAtCurrentHex();
         particleOverlayDirtyRef.current = true;
         return;
       }
@@ -1342,10 +1743,26 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (!isPanningCatastrophe || event.pointerId !== panPointerId) return;
+      const wasClick = !panDidMove;
       isPanningCatastrophe = false;
       panPointerId = -1;
       if (renderer.domElement.hasPointerCapture(event.pointerId)) {
         renderer.domElement.releasePointerCapture(event.pointerId);
+      }
+
+      // When Pinned: a quick click without panning moves the pinned telemetry hexagon right there
+      if (
+        wasClick &&
+        mathHudOpenRef.current &&
+        mathCursorStickyRef.current &&
+        !catastropheIsoRef.current
+      ) {
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (world) {
+          telemetryWorldRef.current = [clamp(world[0], -16, 16), clamp(world[1], -16, 16)];
+          evaluateMathTelemetryAtCurrentHex();
+          particleOverlayDirtyRef.current = true;
+        }
       }
     };
 
@@ -1353,8 +1770,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
       event.preventDefault();
 
-      // In Brush Field mode: Scroll adjusts Radius, Shift+Scroll adjusts Strength, Ctrl/Cmd+Scroll zooms viewport
-      if (catastropheInteractionModeRef.current === 'brush' && !event.ctrlKey && !event.metaKey) {
+      // In SDF Brush Field mode: Scroll adjusts Radius, Shift+Scroll adjusts Strength, Ctrl/Cmd+Scroll zooms viewport
+      if (
+        metricStateRef.current.solverMode === 'sdf' &&
+        catastropheInteractionModeRef.current === 'brush' &&
+        !event.ctrlKey &&
+        !event.metaKey
+      ) {
         const hover = clientToControlWorld(event.clientX, event.clientY);
         if (hover) brushHoverWorld = hover;
         const rawDelta =
@@ -1383,7 +1805,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       particleOverlayDirtyRef.current = true;
     };
 
-    renderer.domElement.addEventListener('pointerdown', onCatastrophePointerDown);
+    renderer.domElement.addEventListener('pointerdown', onCatastrophePointerDown, { capture: true });
     renderer.domElement.addEventListener('pointermove', onCatastrophePointerMove);
     renderer.domElement.addEventListener('pointerleave', onCatastrophePointerLeave);
     renderer.domElement.addEventListener('pointerup', onCatastrophePointerUp);
@@ -1496,21 +1918,134 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       particleOverlayDirtyRef.current = true;
     };
 
+    let cachedForceGraph: MultiverseGraph | null = null;
+    let cachedForceMouths: CompiledMouth[] = [];
+
+    const drawTelemetryHexagon = (
+      ctx: CanvasRenderingContext2D,
+      width: number,
+      height: number
+    ) => {
+      if (!mathHudOpenRef.current || isRenderingMovieRef.current) return;
+      const pos = getTelemetryHexScreenPos();
+      if (!pos) return;
+      const [hx, hy] = pos;
+      if (hx < -28 || hx > width + 28 || hy < -28 || hy > height + 28) return;
+
+      const isCat = appModeRef.current === 'catastrophe';
+      const isMet = isCat && metricStateRef.current.solverMode === 'metric';
+      const isActive = Boolean(hexDragState) || hoveredHex;
+      const strokeColor = !isCat
+        ? isActive
+          ? '#f0abfc'
+          : '#e879f9'
+        : isMet
+          ? isActive
+            ? '#6ee7b7'
+            : '#34d399'
+          : isActive
+            ? '#67e8f9'
+            : '#22d3ee';
+      const glowFill = !isCat
+        ? 'rgba(232, 121, 249, 0.14)'
+        : isMet
+          ? 'rgba(52, 211, 153, 0.14)'
+          : 'rgba(34, 211, 238, 0.14)';
+
+      const r = isActive ? 12.5 : 11;
+      const drawHexPath = (rad: number) => {
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3;
+          const vx = hx + Math.cos(a) * rad;
+          const vy = hy + Math.sin(a) * rad;
+          if (i === 0) ctx.moveTo(vx, vy);
+          else ctx.lineTo(vx, vy);
+        }
+        ctx.closePath();
+      };
+
+      ctx.save();
+      // Subtle translucent interior wash
+      drawHexPath(r);
+      ctx.fillStyle = glowFill;
+      ctx.fill();
+
+      // Dark halo for high contrast on any sky or grid
+      drawHexPath(r);
+      ctx.strokeStyle = 'rgba(2, 6, 23, 0.84)';
+      ctx.lineWidth = isActive ? 4.2 : 3.6;
+      ctx.lineJoin = 'miter';
+      ctx.stroke();
+
+      // Crisp colored regular hexagon
+      drawHexPath(r);
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = isActive ? 2.0 : 1.65;
+      ctx.stroke();
+
+      // Optional subtle outer dashed halo while dragging
+      if (hexDragState) {
+        drawHexPath(r + 5);
+        ctx.strokeStyle = strokeColor;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+      }
+
+      // Tiny vertex alignment ticks on alternating corners
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let i = 0; i < 6; i += 2) {
+        const a = (i * Math.PI) / 3;
+        ctx.moveTo(hx + Math.cos(a) * (r + 1.5), hy + Math.sin(a) * (r + 1.5));
+        ctx.lineTo(hx + Math.cos(a) * (r + 4.5), hy + Math.sin(a) * (r + 4.5));
+      }
+      ctx.stroke();
+
+      // Exact center sample point dot
+      ctx.beginPath();
+      ctx.arc(hx, hy, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(hx, hy, 1.45, 0, Math.PI * 2);
+      ctx.fillStyle = strokeColor;
+      ctx.fill();
+
+      ctx.restore();
+    };
+
     const renderParticleOverlay = () => {
       const pCanvas = particleCanvasRef.current;
       if (!pCanvas) return;
+      const width = container.clientWidth || 1;
+      const height = container.clientHeight || 1;
+      const targetDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.round(width * targetDpr));
+      const targetH = Math.max(1, Math.round(height * targetDpr));
+      if (pCanvas.width !== targetW || pCanvas.height !== targetH) {
+        pCanvas.width = targetW;
+        pCanvas.height = targetH;
+      }
       const ctx = pCanvas.getContext('2d');
       if (!ctx) return;
 
-      const width = container.clientWidth || 1;
-      const height = container.clientHeight || 1;
       const dpr = pCanvas.width / Math.max(width, 1);
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      if (appModeRef.current !== 'catastrophe') {
+      if (
+        appModeRef.current !== 'catastrophe' ||
+        metricStateRef.current.solverMode === 'metric'
+      ) {
+        drawTelemetryHexagon(ctx, width, height);
         ctx.restore();
         return;
       }
@@ -1665,10 +2200,99 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ctx.restore();
       }
 
+      const ahStyles = arrowheadStylesRef.current;
+
+      // 1.5. Local Force Field Vector Grid (actual summed forces at each control-plane position)
+      if (catastropheLayersRef.current.forceVectors) {
+        const activeForceGraph = catastropheGraphRef.current;
+        if (activeForceGraph !== cachedForceGraph) {
+          cachedForceGraph = activeForceGraph;
+          cachedForceMouths = compileMouthsForUniverse(activeForceGraph, 0);
+        }
+
+        if (cachedForceMouths.length > 0) {
+          const forceCell = Math.max(scale / 5.2, 0.22);
+          const halfWorldW = (width / Math.max(height, 1)) * scale;
+          const minWx = cx - halfWorldW - forceCell;
+          const maxWx = cx + halfWorldW + forceCell;
+          const minWy = cy - scale - forceCell;
+          const maxWy = cy + scale + forceCell;
+          const ixStart = Math.floor(minWx / forceCell);
+          const ixEnd = Math.ceil(maxWx / forceCell);
+          const iyStart = Math.floor(minWy / forceCell);
+          const iyEnd = Math.ceil(maxWy / forceCell);
+          const forceCellPx = forceCell * pxPerUnit;
+          const maxForcePx = Math.max(10, Math.min(34, forceCellPx * 0.62));
+          const forceStyle = ahStyles.forceField;
+
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+
+          for (let ix = ixStart; ix <= ixEnd; ix++) {
+            const wx = (ix + 0.5) * forceCell;
+            const px = toPxX(wx);
+            if (px < -24 || px > width + 24) continue;
+
+            for (let iy = iyStart; iy <= iyEnd; iy++) {
+              const wy = (iy + 0.5) * forceCell;
+              const py = toPxY(wy);
+              if (py < -24 || py > height + 24) continue;
+
+              const sample = evalCompiledMouths2D(cachedForceMouths, wx, wy);
+              const mag = Math.hypot(sample.ax, sample.ay);
+              if (mag < 0.08) continue;
+
+              const norm = Math.min(1, mag / (mag + 3.2));
+              const lenPx = 7 + norm * (maxForcePx - 7);
+              const ux = sample.ax / mag;
+              const uy = -sample.ay / mag;
+              const halfLen = lenPx * 0.5;
+              const x0 = px - ux * halfLen;
+              const y0 = py - uy * halfLen;
+              const x1 = px + ux * halfLen;
+              const y1 = py + uy * halfLen;
+
+              const headLen = Math.min(8.5, Math.max(5.0, lenPx * 0.36));
+              const headHalfW = headLen * 0.68;
+              const trim = Math.min(lenPx * 0.85, getArrowheadShaftTrim(forceStyle, headLen));
+              const sx1 = x1 - ux * trim;
+              const sy1 = y1 - uy * trim;
+
+              const alpha = 0.28 + norm * 0.64;
+              const strokeCol = `rgba(52, 211, 153, ${alpha.toFixed(3)})`;
+              const headCol = `rgba(167, 243, 208, ${Math.min(0.96, alpha + 0.14).toFixed(3)})`;
+
+              ctx.strokeStyle = strokeCol;
+              ctx.lineWidth = 1.2 + norm * 0.55;
+              ctx.beginPath();
+              ctx.moveTo(x0, y0);
+              ctx.lineTo(sx1, sy1);
+              ctx.stroke();
+
+              drawCanvasArrowhead(
+                ctx,
+                x1,
+                y1,
+                ux,
+                uy,
+                headLen,
+                headHalfW,
+                forceStyle,
+                headCol,
+                1.2 + norm * 0.45
+              );
+            }
+          }
+          ctx.restore();
+        }
+      }
+
       // 2. Painted Target Vector Field Overlay (full visible area; dimmer outside calculation bounds)
       const targetGrid = targetGridRef.current;
       const cellPx = targetGrid.cellSize * pxPerUnit;
       const maxArrowPx = Math.max(8, Math.min(34, cellPx * 0.92));
+      const targetStyle = ahStyles.paintedTarget;
 
       ctx.save();
       ctx.lineCap = 'round';
@@ -1694,6 +2318,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const x1 = px + ux * halfLen;
         const y1 = py + uy * halfLen;
 
+        const headLen = Math.min(7.5, Math.max(4.5, lenPx * 0.42));
+        const headHalfW = headLen * 0.66;
+        const trim = Math.min(lenPx * 0.85, getArrowheadShaftTrim(targetStyle, headLen));
+        const sx1 = x1 - ux * trim;
+        const sy1 = y1 - uy * trim;
+
         const inBounds = cell.inBounds;
         const alpha = inBounds
           ? 0.32 + Math.min(1, cell.weight) * 0.62
@@ -1705,22 +2335,26 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ctx.setLineDash(inBounds ? [3, 2] : [2, 3]);
         ctx.beginPath();
         ctx.moveTo(x0, y0);
-        ctx.lineTo(x1, y1);
+        ctx.lineTo(sx1, sy1);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Crisp arrowhead
-        const headLen = Math.min(6.5, lenPx * 0.42);
-        const headW = headLen * 0.56;
-        ctx.fillStyle = inBounds
-          ? `rgba(249, 168, 212, ${Math.min(1, alpha + 0.1).toFixed(3)})`
-          : `rgba(252, 165, 165, ${Math.min(0.55, alpha + 0.08).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x1 - ux * headLen - uy * headW, y1 - uy * headLen + ux * headW);
-        ctx.lineTo(x1 - ux * headLen + uy * headW, y1 - uy * headLen - ux * headW);
-        ctx.closePath();
-        ctx.fill();
+        // STIXGeneral arrowhead
+        const headColor = inBounds
+          ? `rgba(249, 168, 212, ${Math.min(1, alpha + 0.12).toFixed(3)})`
+          : `rgba(252, 165, 165, ${Math.min(0.6, alpha + 0.08).toFixed(3)})`;
+        drawCanvasArrowhead(
+          ctx,
+          x1,
+          y1,
+          ux,
+          uy,
+          headLen,
+          headHalfW,
+          targetStyle,
+          headColor,
+          inBounds ? 1.35 : 1.1
+        );
 
         // Anchor cell dot
         ctx.fillStyle = inBounds
@@ -1903,26 +2537,33 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         if (distPx >= 6) {
           const ux = dxPx / distPx;
           const uy = dyPx / distPx;
+          const launchStyle = ahStyles.slingshot;
+          const headLen = 10.5;
+          const headW = 6.8;
+          const trim = Math.min(distPx * 0.85, getArrowheadShaftTrim(launchStyle, headLen));
 
           ctx.strokeStyle = 'rgba(251, 191, 36, 0.95)';
           ctx.lineWidth = 1.8;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
           ctx.moveTo(sx, sy);
-          ctx.lineTo(ex, ey);
+          ctx.lineTo(ex - ux * trim, ey - uy * trim);
           ctx.stroke();
           ctx.setLineDash([]);
 
-          // Arrowhead
-          const headLen = 9;
-          const headW = 4.8;
-          ctx.fillStyle = 'rgba(251, 191, 36, 0.98)';
-          ctx.beginPath();
-          ctx.moveTo(ex, ey);
-          ctx.lineTo(ex - ux * headLen - uy * headW, ey - uy * headLen + ux * headW);
-          ctx.lineTo(ex - ux * headLen + uy * headW, ey - uy * headLen - ux * headW);
-          ctx.closePath();
-          ctx.fill();
+          // STIXGeneral arrowhead
+          drawCanvasArrowhead(
+            ctx,
+            ex,
+            ey,
+            ux,
+            uy,
+            headLen,
+            headW,
+            launchStyle,
+            'rgba(251, 191, 36, 0.98)',
+            1.8
+          );
 
           // Real-world calibrated launch vector readout
           const launchVx = clamp(
@@ -2038,6 +2679,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ctx.lineTo(px, py + 11);
         ctx.stroke();
 
+        const probeStyle = ahStyles.probeResult;
         for (let i = probeSample.sheets.length - 1; i >= 0; i--) {
           const sheet = probeSample.sheets[i];
           const mag = Math.hypot(sheet.ax, sheet.ay);
@@ -2047,26 +2689,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           const uy = -sheet.ay / mag;
           const ex = px + ux * len;
           const ey = py + uy * len;
+          const head = i === 0 ? 10 : 8.5;
+          const wing = i === 0 ? 6.5 : 5.4;
+          const trim = Math.min(len * 0.8, getArrowheadShaftTrim(probeStyle, head));
           const [r, g, b] = getRegimeParticleColors(sheet.universeIdx).trailRgb;
-          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.95)`;
-          ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.95)`;
-          ctx.lineWidth = i === 0 ? 2.1 : 1.35;
+          const colStr = `rgba(${r}, ${g}, ${b}, 0.95)`;
+          const lw = i === 0 ? 2.1 : 1.4;
+          ctx.strokeStyle = colStr;
+          ctx.lineWidth = lw;
           ctx.beginPath();
           ctx.moveTo(px, py);
-          ctx.lineTo(ex, ey);
+          ctx.lineTo(ex - ux * trim, ey - uy * trim);
           ctx.stroke();
-          const head = 8;
-          const wing = 4.2;
-          ctx.beginPath();
-          ctx.moveTo(ex, ey);
-          ctx.lineTo(ex - ux * head - uy * wing, ey - uy * head + ux * wing);
-          ctx.lineTo(ex - ux * head + uy * wing, ey - uy * head - ux * wing);
-          ctx.closePath();
-          ctx.fill();
+          drawCanvasArrowhead(ctx, ex, ey, ux, uy, head, wing, probeStyle, colStr, lw);
         }
         ctx.restore();
       }
 
+      drawTelemetryHexagon(ctx, width, height);
       ctx.restore();
     };
 
@@ -2308,6 +2948,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         layersState.displacementVectors ? 1 : 0,
         layersState.bifurcationFolds ? 1 : 0,
         layersState.phaseRegimes ? 1 : 0
+      );
+      const activeArrowheads = arrowheadStylesRef.current;
+      uniforms.uArrowHeadStyles.value.set(
+        activeArrowheads.baseFlat,
+        activeArrowheads.baseFolded,
+        activeArrowheads.baseOtherWorld,
+        0
+      );
+      const activeMetric = metricStateRef.current;
+      uniforms.uSolverMode.value = activeMetric.solverMode === 'metric' ? 1 : 0;
+      uniforms.uMetricPreset.value = 0; // Phase 1: Euclidean plane (0)
+      uniforms.uMetricPin.value.set(activeMetric.priorPin[0], activeMetric.priorPin[1]);
+      uniforms.uMetricParams.value.set(
+        activeMetric.showDistanceRings ? 1 : 0,
+        activeMetric.showCurvature ? 1 : 0,
+        0,
+        0
       );
 
       const nextPacked = packMultiverseToFloatBuffers(buildRenderGraph(), {
@@ -2551,7 +3208,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       lastTime = time;
 
       const isCatastrophe = appModeRef.current === 'catastrophe';
-      const shouldEnableControls = !isCatastrophe && !isRenderingMovieRef.current;
+      const shouldEnableControls =
+        !isCatastrophe && !isRenderingMovieRef.current && !hexDragState;
       if (controls.enabled !== shouldEnableControls) {
         controls.enabled = shouldEnableControls;
       }
@@ -2703,6 +3361,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       syncShaderUniforms();
       renderViewportPasses(true);
+
+      if (
+        mathHudOpenRef.current &&
+        (telemetryDirtyRef.current || time - lastMathHudUpdate >= 90)
+      ) {
+        lastMathHudUpdate = time;
+        telemetryDirtyRef.current = false;
+        evaluateMathTelemetryAtCurrentHex();
+      }
 
       if (perfMonitorRef.current.recordRenderedFrame(time, qualityRef.current)) {
         qualityRef.current = MIN_QUALITY;
@@ -2912,7 +3579,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       controls.removeEventListener('start', onControlsStart);
       controls.removeEventListener('change', onControlsChange);
       renderer.domElement.removeEventListener('touchmove', onCanvasTouchMove);
-      renderer.domElement.removeEventListener('pointerdown', onCatastrophePointerDown);
+      renderer.domElement.removeEventListener('pointerdown', onCatastrophePointerDown, {
+        capture: true,
+      });
       renderer.domElement.removeEventListener('pointermove', onCatastrophePointerMove);
       renderer.domElement.removeEventListener('pointerleave', onCatastrophePointerLeave);
       renderer.domElement.removeEventListener('pointerup', onCatastrophePointerUp);
@@ -3288,7 +3957,33 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     }
     appModeRef.current = nextMode;
     setAppMode(nextMode);
+    telemetryDirtyRef.current = true;
     overlayDirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleChangeMetricState = (next: CatastropheMetricState) => {
+    if (next.solverMode === 'metric' && metricStateRef.current.solverMode !== 'metric') {
+      stopCatastropheSolver(false);
+      setCatastropheSpreadsheetOpen(false);
+      setCatastropheProbe(null);
+      setCatastropheReadout(null);
+    }
+    metricStateRef.current = next;
+    setMetricState(next);
+    telemetryDirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleRecenterMathCursor = () => {
+    if (appModeRef.current === 'catastrophe') {
+      telemetryWorldRef.current = [...controlCenterRef.current];
+    } else {
+      telemetryNdcRef.current = [0, 0];
+    }
+    telemetryDirtyRef.current = true;
     particleOverlayDirtyRef.current = true;
     dirtyRef.current = true;
   };
@@ -3448,12 +4143,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         }`}
       />
 
-      {/* Catastrophe Lab 2D Particle Probe, Chart Frame & Brush Overlay Canvas (strictly hidden in Explorer) */}
+      {/* 2D Overlay Canvas: Catastrophe Lab layers + Sticky Hexagon Telemetry Reticle */}
       <canvas
         ref={particleCanvasRef}
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 z-[5] h-full w-full ${
-          isCatastropheMode && !catastropheIso ? 'block' : 'hidden'
+          (!catastropheIso && isCatastropheMode) || (!isCatastropheMode && mathHudOpen && !isRenderingMovie)
+            ? 'block'
+            : 'hidden'
         }`}
       />
 
@@ -3477,6 +4174,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onChangeAxisDomains={setAxisDomains}
           layers={catastropheLayers}
           onChangeLayers={setCatastropheLayers}
+          arrowheadStyles={arrowheadStyles}
+          onChangeArrowheadStyles={setArrowheadStyles}
           interactionMode={catastropheInteractionMode}
           onChangeInteractionMode={(mode) => {
             setCatastropheInteractionMode(mode);
@@ -3513,6 +4212,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           spreadsheetOpen={catastropheSpreadsheetOpen}
           onToggleSpreadsheet={() => setCatastropheSpreadsheetOpen((prev) => !prev)}
           onCreateBlankSetup={handleCreateBlankCatastropheSetup}
+          metricState={metricState}
+          onChangeMetricState={handleChangeMetricState}
+          mathHudOpen={mathHudOpen}
+          onToggleMathHud={() => setMathHudOpen((prev) => !prev)}
           onToggleUi={toggleUi}
         />
       )}
@@ -3560,16 +4263,30 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               {graph.universes.length}U · {graph.wormholes.length}W
             </span>
           </div>
-          <button
-            type="button"
-            onClick={toggleUi}
-            className="flex items-center gap-1.5 rounded border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800 hover:text-fuchsia-200 transition"
-            title="Hide user interface (Press Shift)"
-          >
-            <EyeOff className="w-3 h-3 text-slate-400" />
-            <span>Hide</span>
-            <kbd className="font-mono text-[9px] text-fuchsia-300">Shift</kbd>
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setMathHudOpen((prev) => !prev)}
+              className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                mathHudOpen
+                  ? 'border-fuchsia-400/70 bg-fuchsia-950/70 text-fuchsia-100'
+                  : 'border-slate-700/80 bg-slate-900/80 text-slate-400 hover:bg-slate-800 hover:text-fuchsia-200'
+              }`}
+              title="Toggle Live Math Telemetry HUD (3D ray Jacobian & governing equations)"
+            >
+              <Sigma className="h-3 w-3" />
+              <span>HUD</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleUi}
+              className="flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800 hover:text-fuchsia-200 transition"
+              title="Hide user interface (Press Shift)"
+            >
+              <EyeOff className="w-3 h-3 text-slate-400" />
+              <span>Hide</span>
+            </button>
+          </div>
         </div>
 
         {/* Observer Status & Navigation */}
@@ -4523,80 +5240,117 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </span>
       </div>
 
-      {/* Catastrophe Lab Calibrated Axis Rulers & Live Domain Telemetry */}
+      {/* Unified Top-Right Math Telemetry HUD & Stacked Sheet Probe (Both Explorer & Catastrophe Lab) */}
+      {!isRenderingMovie && showControlsOverlay && (
+        <div className="pointer-events-none absolute right-4 top-4 z-20 flex flex-col items-end gap-2">
+          <MathTelemetryHud
+            open={mathHudOpen}
+            onToggleOpen={() => setMathHudOpen((prev) => !prev)}
+            appMode={appMode}
+            metricState={metricState}
+            sample={mathTelemetry}
+            stickyCursor={mathCursorSticky}
+            onToggleStickyCursor={() => setMathCursorSticky((prev) => !prev)}
+            onRecenterCursor={handleRecenterMathCursor}
+            sdfGeneratorCount={catastropheGraph.wormholes.length}
+            explorerUniverseCount={graph.universes.length}
+            explorerWormholeCount={graph.wormholes.length}
+            explorerActiveUniverseName={activeUniverse?.name ?? 'Universe A'}
+            explorerCameraPos={[hud.x, hud.y, hud.z]}
+            explorerClearance={clearance}
+          />
+          {isCatastropheMode &&
+            metricState.solverMode === 'sdf' &&
+            catastropheInteractionMode === 'probe' && (
+              <CatastropheProbeCard
+                stacked
+                sample={catastropheProbe}
+                axisDomains={axisDomains}
+                arrowheadStyle={arrowheadStyles.probeResult}
+              />
+            )}
+          {!mathHudOpen &&
+            isCatastropheMode &&
+            metricState.solverMode === 'sdf' &&
+            !catastropheIso &&
+            catastropheReadout &&
+            catastropheInteractionMode !== 'probe' && (
+              <div
+                aria-live="polite"
+                className="pointer-events-none hidden max-w-[calc(100vw-24rem)] items-center gap-2 rounded border border-slate-800/90 bg-[#080c14]/90 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 tabular-nums sm:flex"
+              >
+                {catastropheReadout.source === 'particle' && catastropheReadout.regimeId && (
+                  <span className="text-cyan-300">
+                    Probe [{catastropheReadout.regimeId}]
+                  </span>
+                )}
+                {catastropheReadout.source === 'launch' && (
+                  <span className="text-amber-300">Launch</span>
+                )}
+                <span>
+                  <span className="text-slate-400">
+                    {axisDomains.x.label.trim() || 'X'}:
+                  </span>{' '}
+                  <span className="text-slate-100">
+                    {formatAxisValue(
+                      simToReal(
+                        catastropheReadout.worldX,
+                        DEFAULT_CALIBRATION_SPAN,
+                        axisDomains.x
+                      ),
+                      axisDomains.x
+                    )}
+                  </span>
+                </span>
+                <span className="text-slate-600">|</span>
+                <span>
+                  <span className="text-slate-400">
+                    {axisDomains.y.label.trim() || 'Y'}:
+                  </span>{' '}
+                  <span className="text-slate-100">
+                    {formatAxisValue(
+                      simToReal(
+                        catastropheReadout.worldY,
+                        DEFAULT_CALIBRATION_SPAN,
+                        axisDomains.y
+                      ),
+                      axisDomains.y
+                    )}
+                  </span>
+                </span>
+                <span className="text-slate-600">|</span>
+                <span>
+                  <span className="text-slate-400">
+                    {catastropheReadout.source === 'launch' ? 'Vec:' : 'Drift:'}
+                  </span>{' '}
+                  <span className="text-amber-300">
+                    {formatAxisDelta(
+                      simDeltaToReal(
+                        catastropheReadout.driftX,
+                        DEFAULT_CALIBRATION_SPAN,
+                        axisDomains.x
+                      ),
+                      axisDomains.x
+                    )}
+                    ,{' '}
+                    {formatAxisDelta(
+                      simDeltaToReal(
+                        catastropheReadout.driftY,
+                        DEFAULT_CALIBRATION_SPAN,
+                        axisDomains.y
+                      ),
+                      axisDomains.y
+                    )}
+                  </span>
+                </span>
+              </div>
+            )}
+        </div>
+      )}
+
+      {/* Catastrophe Lab Calibrated Axis Rulers */}
       {isCatastropheMode && showControlsOverlay && !catastropheIso && (
         <>
-          {catastropheReadout && catastropheInteractionMode !== 'probe' && (
-            <div
-              aria-live="polite"
-              className="pointer-events-none absolute right-4 top-4 z-10 hidden max-w-[calc(100%-24rem)] items-center gap-2 rounded border border-slate-800/90 bg-[#080c14]/90 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 tabular-nums sm:flex"
-            >
-              {catastropheReadout.source === 'particle' && catastropheReadout.regimeId && (
-                <span className="text-cyan-300">
-                  Probe [{catastropheReadout.regimeId}]
-                </span>
-              )}
-              {catastropheReadout.source === 'launch' && (
-                <span className="text-amber-300">Launch</span>
-              )}
-              <span>
-                <span className="text-slate-400">
-                  {axisDomains.x.label.trim() || 'X'}:
-                </span>{' '}
-                <span className="text-slate-100">
-                  {formatAxisValue(
-                    simToReal(
-                      catastropheReadout.worldX,
-                      DEFAULT_CALIBRATION_SPAN,
-                      axisDomains.x
-                    ),
-                    axisDomains.x
-                  )}
-                </span>
-              </span>
-              <span className="text-slate-600">|</span>
-              <span>
-                <span className="text-slate-400">
-                  {axisDomains.y.label.trim() || 'Y'}:
-                </span>{' '}
-                <span className="text-slate-100">
-                  {formatAxisValue(
-                    simToReal(
-                      catastropheReadout.worldY,
-                      DEFAULT_CALIBRATION_SPAN,
-                      axisDomains.y
-                    ),
-                    axisDomains.y
-                  )}
-                </span>
-              </span>
-              <span className="text-slate-600">|</span>
-              <span>
-                <span className="text-slate-400">
-                  {catastropheReadout.source === 'launch' ? 'Vec:' : 'Drift:'}
-                </span>{' '}
-                <span className="text-amber-300">
-                  {formatAxisDelta(
-                    simDeltaToReal(
-                      catastropheReadout.driftX,
-                      DEFAULT_CALIBRATION_SPAN,
-                      axisDomains.x
-                    ),
-                    axisDomains.x
-                  )}
-                  ,{' '}
-                  {formatAxisDelta(
-                    simDeltaToReal(
-                      catastropheReadout.driftY,
-                      DEFAULT_CALIBRATION_SPAN,
-                      axisDomains.y
-                    ),
-                    axisDomains.y
-                  )}
-                </span>
-              </span>
-            </div>
-          )}
 
           <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 font-mono text-[10px] text-slate-400/90 tabular-nums sm:flex">
             <span>
@@ -4676,30 +5430,79 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </>
       )}
 
-      {isCatastropheMode && !catastropheIso && <CatastropheSheetLegend />}
+      {isCatastropheMode && metricState.solverMode === 'sdf' && !catastropheIso && (
+        <CatastropheSheetLegend arrowheadStyles={arrowheadStyles} />
+      )}
       {isCatastropheMode && catastropheIso && (
-        <ol
-          aria-label="Isometric layers, bottom to top"
-          className="pointer-events-none absolute left-[22rem] top-4 z-20 flex flex-col gap-1 rounded-lg border border-slate-800 bg-[#080c14]/92 px-2.5 py-2 shadow-lg"
+        <div
+          aria-label="Isometric plane labels"
+          className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
         >
-          <li className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
-            Stack · about 1 cm apart
-          </li>
-          {[...ISO_LAYERS].reverse().map((layer, index) => (
-            <li key={layer.id} className="flex items-center gap-1.5 font-mono text-[10px] text-slate-200">
-              <span
-                className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/20"
-                style={{ backgroundColor: layer.color }}
-              />
-              <span className="text-slate-500">{ISO_LAYERS.length - index}</span>
-              {layer.label}
-            </li>
-          ))}
-        </ol>
+          {ISO_LAYERS.map((layer, layerIndex) => {
+            const { width: vw, height: vh } = catastropheViewportSize;
+            const { cornerX, cornerY } = isometricLayerAnchor(layerIndex, vw, vh);
+            const roomOnRight = vw - cornerX;
+            const tuckRight = roomOnRight < 205;
+            const leaderLen = tuckRight ? 10 : 18;
+            const labelLeft = tuckRight ? Math.max(16, vw - 208) : cornerX + leaderLen + 4;
+            const clampedY = Math.max(18, Math.min(vh - 18, cornerY));
+            return (
+              <React.Fragment key={layer.id}>
+                {/* Corner registration dot + horizontal leader line touching the actual sheet */}
+                <svg
+                  className="absolute inset-0 h-full w-full overflow-visible"
+                  aria-hidden="true"
+                >
+                  <line
+                    x1={cornerX}
+                    y1={clampedY}
+                    x2={tuckRight ? labelLeft - 2 : cornerX + leaderLen}
+                    y2={clampedY}
+                    stroke={layer.color}
+                    strokeOpacity={0.75}
+                    strokeWidth={1.15}
+                  />
+                  <circle
+                    cx={cornerX}
+                    cy={clampedY}
+                    r={2.5}
+                    fill={layer.color}
+                  />
+                </svg>
+
+                {/* Inline callout anchored directly beside this plane */}
+                <div
+                  style={{
+                    left: `${labelLeft}px`,
+                    top: `${clampedY}px`,
+                    transform: 'translateY(-50%)',
+                  }}
+                  className={`absolute flex max-w-[204px] items-center gap-1.5 rounded border px-1.5 py-0.5 leading-tight ${
+                    tuckRight
+                      ? 'border-slate-700/80 bg-[#080c14]/88 backdrop-blur-[2px]'
+                      : 'border-slate-800/70 bg-[#080c14]/72'
+                  }`}
+                >
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-sm"
+                    style={{ backgroundColor: layer.color }}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-1 font-mono text-[9.5px] font-semibold text-slate-100">
+                      <span className="text-slate-500">{layerIndex + 1}</span>
+                      <span className="truncate">{layer.label}</span>
+                    </div>
+                    <div className="truncate font-mono text-[8.5px] text-slate-400">
+                      {layer.description}
+                    </div>
+                  </div>
+                </div>
+              </React.Fragment>
+            );
+          })}
+        </div>
       )}
-      {isCatastropheMode && catastropheInteractionMode === 'probe' && (
-        <CatastropheProbeCard sample={catastropheProbe} axisDomains={axisDomains} />
-      )}
+      {/* Sheet probe card is stacked inside the unified top-right telemetry container above */}
 
       {/* Obscure CAD-Style Workspace Switcher (Bottom-Left Corner) */}
       {!isRenderingMovie && (

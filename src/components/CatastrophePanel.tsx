@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Brush,
+  ChevronDown,
+  ChevronRight,
+  Compass,
   Cpu,
   Crosshair,
   EyeOff,
@@ -15,6 +18,7 @@ import {
   Plus,
   RotateCcw,
   Scan,
+  Sigma,
   Sparkles,
   Square,
   Table2,
@@ -55,10 +59,26 @@ import {
   type AxisDomain,
   type ControlAxisDomains,
 } from '../utils/catastropheDomain';
+import {
+  ARROWHEAD_LAYER_META,
+  ARROWHEAD_STYLES,
+  DEFAULT_CATASTROPHE_ARROWHEADS,
+  getArrowheadMeta,
+  getArrowheadSvgGeometry,
+  type ArrowheadLayerKey,
+  type ArrowheadStyleId,
+  type CatastropheArrowheadConfig,
+} from '../utils/catastropheArrowheads';
+import {
+  getMetricPresetMeta,
+  METRIC_PRESETS,
+  type CatastropheMetricState,
+} from '../utils/catastropheMetric';
 
 export interface CatastropheLayersState {
   cartesianGrid: boolean;
   displacementVectors: boolean;
+  forceVectors: boolean;
   bifurcationFolds: boolean;
   phaseRegimes: boolean;
   calcBoundary: boolean;
@@ -82,6 +102,8 @@ interface CatastrophePanelProps {
   onChangeAxisDomains: (domains: ControlAxisDomains) => void;
   layers: CatastropheLayersState;
   onChangeLayers: (layers: CatastropheLayersState) => void;
+  arrowheadStyles: CatastropheArrowheadConfig;
+  onChangeArrowheadStyles: (styles: CatastropheArrowheadConfig) => void;
   interactionMode: CatastropheInteractionMode;
   onChangeInteractionMode: (mode: CatastropheInteractionMode) => void;
   particlesRunning: boolean;
@@ -114,33 +136,118 @@ interface CatastrophePanelProps {
   spreadsheetOpen: boolean;
   onToggleSpreadsheet: () => void;
   onCreateBlankSetup: () => void;
+  metricState: CatastropheMetricState;
+  onChangeMetricState: (next: CatastropheMetricState) => void;
+  mathHudOpen: boolean;
+  onToggleMathHud: () => void;
   onToggleUi: () => void;
 }
 
-const SHEET_LEGEND: readonly { color: string; label: string; hint: string }[] = [
-  { color: '#22d3ee', label: 'Flat sheet', hint: 'Cyan arrows. The grid is right-side up.' },
-  { color: '#c761fa', label: 'Upside-down sheet', hint: 'Violet arrows. The same flow, grid turned over.' },
+function ArrowheadPreviewSvg({
+  styleId,
+  color = 'currentColor',
+  width = 28,
+  height = 16,
+  className = '',
+  rotationDeg = 0,
+}: {
+  styleId: ArrowheadStyleId;
+  color?: string;
+  width?: number;
+  height?: number;
+  className?: string;
+  rotationDeg?: number;
+}) {
+  const geom = getArrowheadSvgGeometry(styleId);
+  return (
+    <svg
+      width={width}
+      height={height}
+      viewBox="0 0 28 18"
+      aria-hidden="true"
+      className={`shrink-0 ${className}`}
+      style={rotationDeg ? { transform: `rotate(${rotationDeg}deg)` } : undefined}
+    >
+      <line
+        x1="2"
+        y1="9"
+        x2={geom.shaftX2}
+        y2="9"
+        stroke={color}
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+      {geom.fillPath && <path d={geom.fillPath} fill={color} stroke={color} strokeWidth="0.9" strokeLinejoin="round" />}
+      <path
+        d={geom.strokePath}
+        fill="none"
+        stroke={color}
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+const SHEET_LEGEND: readonly {
+  color: string;
+  label: string;
+  hint: string;
+  arrowKey?: ArrowheadLayerKey;
+}[] = [
+  {
+    color: '#22d3ee',
+    label: 'Base flat (∞)',
+    hint: 'Cyan base arrows from lines at infinity. Grid is right-side up.',
+    arrowKey: 'baseFlat',
+  },
+  {
+    color: '#c761fa',
+    label: 'Base folded (∞)',
+    hint: 'Violet base arrows where the sheet has turned over.',
+    arrowKey: 'baseFolded',
+  },
+  {
+    color: '#34d399',
+    label: 'Local forces',
+    hint: 'Emerald arrows showing the actual local force vector at each position.',
+    arrowKey: 'forceField',
+  },
   { color: '#f5568c', label: 'Door rim', hint: 'Rose outline. The edge of a shape, the door into another room.' },
   { color: '#fbbf24', label: 'Crease', hint: 'Gold curve. Where the stretch hits zero (det J = 0).' },
   { color: '#0e7490', label: 'Other room', hint: 'Colored fill. The ray went through a door.' },
 ];
 
-export function CatastropheSheetLegend() {
+export function CatastropheSheetLegend({
+  arrowheadStyles = DEFAULT_CATASTROPHE_ARROWHEADS,
+}: {
+  arrowheadStyles?: CatastropheArrowheadConfig;
+}) {
   return (
     <div
       aria-label="Sheet legend"
-      className="pointer-events-none absolute bottom-4 right-4 z-20 flex max-w-[calc(100%-23rem)] flex-wrap gap-1.5 rounded-lg border border-slate-800 bg-[#080c14]/92 px-2.5 py-2 shadow-lg"
+      className="pointer-events-none absolute bottom-4 right-4 z-20 flex max-w-[calc(100%-23rem)] flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-slate-800 bg-[#080c14]/92 px-2.5 py-1.5 shadow-lg"
     >
       {SHEET_LEGEND.map((item) => (
         <span
           key={item.label}
           title={item.hint}
-          className="flex items-center gap-1.5 font-mono text-[10px] text-slate-200"
+          className="flex items-center gap-1 font-mono text-[10px] text-slate-200"
         >
-          <span
-            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/20"
-            style={{ backgroundColor: item.color }}
-          />
+          {item.arrowKey ? (
+            <ArrowheadPreviewSvg
+              styleId={arrowheadStyles[item.arrowKey]}
+              color={item.color}
+              width={22}
+              height={13}
+            />
+          ) : (
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/20"
+              style={{ backgroundColor: item.color }}
+            />
+          )}
           {item.label}
         </span>
       ))}
@@ -154,24 +261,28 @@ function formatSigned(value: number): string {
   return `${sign}${Math.abs(value).toFixed(2)}`;
 }
 
-function VectorGlyph({ x, y }: { x: number; y: number }) {
+function VectorGlyph({
+  x,
+  y,
+  styleId,
+}: {
+  x: number;
+  y: number;
+  styleId: ArrowheadStyleId;
+}) {
   const mag = Math.hypot(x, y);
   if (mag < 0.04) {
     return <span className="inline-block h-1.5 w-1.5 rounded-full bg-slate-500" title="Still" />;
   }
   const deg = (Math.atan2(-y, x) * 180) / Math.PI;
   return (
-    <svg
-      width="28"
-      height="14"
-      viewBox="0 0 28 14"
-      aria-hidden="true"
-      className="shrink-0"
-      style={{ transform: `rotate(${deg}deg)` }}
-    >
-      <line x1="2" y1="7" x2="20" y2="7" stroke="currentColor" strokeWidth="1.4" />
-      <polygon points="18,3.2 26,7 18,10.8" fill="currentColor" />
-    </svg>
+    <ArrowheadPreviewSvg
+      styleId={styleId}
+      color="currentColor"
+      width={28}
+      height={16}
+      rotationDeg={deg}
+    />
   );
 }
 
@@ -188,14 +299,20 @@ function sheetStatus(sheet: ProbeSheetSample): string {
 export function CatastropheProbeCard({
   sample,
   axisDomains,
+  arrowheadStyle = DEFAULT_CATASTROPHE_ARROWHEADS.probeResult,
+  stacked = false,
 }: {
   sample: CatastropheProbeSample | null;
   axisDomains: ControlAxisDomains;
+  arrowheadStyle?: ArrowheadStyleId;
+  stacked?: boolean;
 }) {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none absolute right-4 top-4 z-20 w-72 max-w-[calc(100%-2rem)] rounded-lg border border-fuchsia-500/40 bg-[#080c14]/95 p-3 text-slate-100 shadow-2xl"
+      className={`pointer-events-none ${
+        stacked ? '' : 'absolute right-4 top-4 z-20 '
+      }w-72 max-w-[calc(100%-2rem)] rounded-lg border border-fuchsia-500/40 bg-[#080c14]/95 p-3 text-slate-100 shadow-2xl`}
     >
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
         <span className="text-[10px] font-semibold uppercase tracking-wider text-fuchsia-200">
@@ -237,7 +354,7 @@ export function CatastropheProbeCard({
                   )}
                 </div>
                 <div className="mt-1 flex items-center gap-2 text-cyan-200">
-                  <VectorGlyph x={sheet.ax} y={sheet.ay} />
+                  <VectorGlyph x={sheet.ax} y={sheet.ay} styleId={arrowheadStyle} />
                   <span className="font-mono text-[10px] tabular-nums text-slate-200">
                     {formatSigned(sheet.ax)}, {formatSigned(sheet.ay)}
                   </span>
@@ -435,6 +552,8 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   onChangeAxisDomains,
   layers,
   onChangeLayers,
+  arrowheadStyles = DEFAULT_CATASTROPHE_ARROWHEADS,
+  onChangeArrowheadStyles,
   interactionMode,
   onChangeInteractionMode,
   particlesRunning,
@@ -467,8 +586,17 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   spreadsheetOpen,
   onToggleSpreadsheet,
   onCreateBlankSetup,
+  metricState,
+  onChangeMetricState,
+  mathHudOpen,
+  onToggleMathHud,
   onToggleUi,
 }) => {
+  const isMetricMode = metricState.solverMode === 'metric';
+  const activeMetricPreset = getMetricPresetMeta(metricState.metricPreset);
+  const [activeArrowheadLayer, setActiveArrowheadLayer] = useState<ArrowheadLayerKey | null>(null);
+  const [arrowheadSectionOpen, setArrowheadSectionOpen] = useState<boolean>(true);
+
   const selectedGen = useMemo<WormholeEdge | null>(() => {
     if (graph.wormholes.length === 0) return null;
     return (
@@ -566,29 +694,206 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
       }`}
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
-        <div className="flex items-baseline gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wider text-slate-100">
+      <div className="flex items-center justify-between gap-1.5 border-b border-slate-800 pb-2.5">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="truncate text-xs font-semibold uppercase tracking-wider text-slate-100">
             Catastrophe Lab
           </span>
-          <span className="font-mono text-[10px] text-cyan-400 tabular-nums">
-            {graph.wormholes.length} SDF
+          <span
+            className={`shrink-0 font-mono text-[10px] tabular-nums ${
+              isMetricMode ? 'text-emerald-400' : 'text-cyan-400'
+            }`}
+          >
+            {isMetricMode ? 'Metric' : `${graph.wormholes.length} SDF`}
           </span>
         </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onToggleMathHud}
+            className={`flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
+              mathHudOpen
+                ? 'border-cyan-500/70 bg-cyan-950/60 text-cyan-200'
+                : 'border-slate-800 bg-slate-900/90 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Toggle Live Math Telemetry HUD (Jacobian, metric tensor, and governing equations)"
+          >
+            <Sigma className="h-3 w-3" />
+            <span>HUD</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleUi}
+            className="flex items-center gap-1 whitespace-nowrap rounded border border-slate-800 bg-slate-900/90 px-2 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-slate-700 hover:text-cyan-200"
+            title="Hide interface (Shift)"
+          >
+            <EyeOff className="h-3 w-3 text-slate-400" />
+            <span>Hide</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Top-Level Solver Pipeline Switcher: SDF Mode vs Formal Metric Mode */}
+      <div
+        role="tablist"
+        aria-label="Catastrophe Lab Solver Mode"
+        className="grid grid-cols-2 gap-1 rounded border border-slate-800/90 bg-slate-950/90 p-1"
+      >
         <button
           type="button"
-          onClick={onToggleUi}
-          className="flex items-center gap-1.5 whitespace-nowrap rounded border border-slate-800 bg-slate-900/90 px-2 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-slate-700 hover:text-cyan-200"
-          title="Hide interface (Shift)"
+          role="tab"
+          aria-selected={!isMetricMode}
+          onClick={() =>
+            onChangeMetricState({
+              ...metricState,
+              solverMode: 'sdf',
+            })
+          }
+          className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded px-2 py-1 text-[10px] font-semibold transition ${
+            !isMetricMode
+              ? 'bg-cyan-950/80 text-cyan-100 ring-1 ring-inset ring-cyan-500/70'
+              : 'text-slate-400 hover:bg-slate-900/80 hover:text-slate-200'
+          }`}
+          title="3D Signed Distance Field raymarching, fold generators, brush grooming, and inverse solver"
         >
-          <EyeOff className="h-3 w-3 text-slate-400" />
-          <span>Hide</span>
-          <kbd className="font-mono text-[9px] text-slate-400">Shift</kbd>
+          <span>SDF Mode</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isMetricMode}
+          onClick={() =>
+            onChangeMetricState({
+              ...metricState,
+              solverMode: 'metric',
+            })
+          }
+          className={`flex items-center justify-center gap-1.5 whitespace-nowrap rounded px-2 py-1 text-[10px] font-semibold transition ${
+            isMetricMode
+              ? 'bg-emerald-950/80 text-emerald-100 ring-1 ring-inset ring-emerald-500/70'
+              : 'text-slate-400 hover:bg-slate-900/80 hover:text-slate-200'
+          }`}
+          title="Formal Riemannian metric pipeline (Phase 1: clean flat Euclidean reference manifold)"
+        >
+          <span>Metric Mode</span>
         </button>
       </div>
 
-      {/* Quick Workspace Actions: Data Grid & New Blank Setup */}
-      <div className="grid grid-cols-2 gap-1.5">
+      {isMetricMode ? (
+        <>
+          {/* Phase 1 Metric Presets */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Metric Manifold
+              </span>
+              <span className="font-mono text-[9px] text-emerald-300/90">
+                Phase 1 · Analytical
+              </span>
+            </div>
+            <div className="flex flex-col gap-1">
+              {METRIC_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    onChangeMetricState({
+                      ...metricState,
+                      metricPreset: preset.id,
+                    })
+                  }
+                  className={`flex flex-col gap-0.5 rounded border px-2.5 py-1.5 text-left transition ${
+                    metricState.metricPreset === preset.id
+                      ? 'border-emerald-500/80 bg-emerald-950/50 text-emerald-100'
+                      : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold">{preset.label}</span>
+                    <span className="font-mono text-[9px] text-emerald-300">
+                      {preset.shortLabel}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[9px] text-slate-400">
+                    {preset.lineElement} · {preset.metricFormula}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <p className="rounded border border-slate-800/80 bg-slate-950/70 px-2 py-1.5 font-mono text-[9px] leading-relaxed text-slate-400">
+              {activeMetricPreset.description}
+            </p>
+          </div>
+
+          {/* Metric Reference Pin */}
+          <div className="flex flex-col gap-1.5 border-t border-slate-800/90 pt-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Reference Pin (x₀, y₀)
+              </span>
+              {(Math.abs(metricState.priorPin[0]) > 0.001 ||
+                Math.abs(metricState.priorPin[1]) > 0.001) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeMetricState({
+                      ...metricState,
+                      priorPin: [0, 0],
+                    })
+                  }
+                  className="flex items-center gap-1 whitespace-nowrap font-mono text-[9px] text-emerald-400 transition hover:text-emerald-200"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  <span>Origin</span>
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-950/90 px-2 py-1">
+                <span className="font-mono text-[9px] text-slate-400">x₀</span>
+                <input
+                  type="number"
+                  step={0.25}
+                  min={-12}
+                  max={12}
+                  value={Number(metricState.priorPin[0].toFixed(2))}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (!Number.isFinite(v)) return;
+                    onChangeMetricState({
+                      ...metricState,
+                      priorPin: [Math.max(-12, Math.min(12, v)), metricState.priorPin[1]],
+                    });
+                  }}
+                  className="w-16 bg-transparent text-right font-mono text-[10px] text-slate-100 tabular-nums outline-none"
+                />
+              </label>
+              <label className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-950/90 px-2 py-1">
+                <span className="font-mono text-[9px] text-slate-400">y₀</span>
+                <input
+                  type="number"
+                  step={0.25}
+                  min={-12}
+                  max={12}
+                  value={Number(metricState.priorPin[1].toFixed(2))}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (!Number.isFinite(v)) return;
+                    onChangeMetricState({
+                      ...metricState,
+                      priorPin: [metricState.priorPin[0], Math.max(-12, Math.min(12, v))],
+                    });
+                  }}
+                  className="w-16 bg-transparent text-right font-mono text-[10px] text-slate-100 tabular-nums outline-none"
+                />
+              </label>
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          {/* Quick Workspace Actions: Data Grid & New Blank Setup */}
+          <div className="grid grid-cols-2 gap-1.5">
         <button
           type="button"
           onClick={onToggleSpreadsheet}
@@ -949,6 +1254,8 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           />
         </div>
       </div>
+        </>
+      )}
 
       {/* Visual Layers */}
       <div className="flex flex-col gap-1.5 border-t border-slate-800/90 pt-2.5">
@@ -971,6 +1278,28 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             <span>Cartesian Grid</span>
           </button>
 
+          {isMetricMode ? (
+            <button
+              type="button"
+              onClick={() =>
+                onChangeMetricState({
+                  ...metricState,
+                  showDistanceRings: !metricState.showDistanceRings,
+                })
+              }
+              className={`flex items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+                metricState.showDistanceRings
+                  ? 'border-emerald-500/70 bg-emerald-950/50 text-emerald-100'
+                  : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+              }`}
+              title="Toggle concentric Euclidean distance rings and radial straight geodesics around the reference pin"
+            >
+              <Crosshair className="h-3 w-3 shrink-0" />
+              <span>Distance Rings</span>
+            </button>
+          ) : (
+            <>
+
           <button
             type="button"
             onClick={() =>
@@ -984,9 +1313,29 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
                 ? 'border-cyan-500/70 bg-cyan-950/50 text-cyan-100'
                 : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
             }`}
+            title="Base raymarched displacement vectors from lines at infinity in each world"
           >
             <MoveUpRight className="h-3 w-3 shrink-0" />
-            <span>Vector Field</span>
+            <span>Base Flow (∞)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onChangeLayers({
+                ...layers,
+                forceVectors: !layers.forceVectors,
+              })
+            }
+            className={`flex items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+              layers.forceVectors
+                ? 'border-emerald-500/75 bg-emerald-950/50 text-emerald-100'
+                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Actual summed local force vectors evaluated at each control-plane position"
+          >
+            <Compass className="h-3 w-3 shrink-0" />
+            <span>Local Forces</span>
           </button>
 
           <button
@@ -1027,21 +1376,152 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             onClick={() =>
               onChangeLayers({ ...layers, calcBoundary: !layers.calcBoundary })
             }
-            className={`col-span-2 flex items-center justify-between gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
+            className={`flex items-center justify-between gap-1.5 whitespace-nowrap rounded border px-2 py-1.5 text-[10px] font-medium transition ${
               layers.calcBoundary
                 ? 'border-rose-500/70 bg-rose-950/40 text-rose-100'
                 : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
             }`}
             title="Show or hide the dashed red calculation bounding box [-4, +4] marking what is excluded from solving"
           >
-            <span className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5 truncate">
               <Scan className="h-3 w-3 shrink-0" />
-              <span>Calc Exclusion Bounds</span>
+              <span className="truncate">Calc Bounds</span>
             </span>
-            <span className="font-mono text-[8.5px] opacity-75">[-4, +4]</span>
+            <span className="font-mono text-[8.5px] opacity-75">±4</span>
           </button>
+            </>
+          )}
         </div>
       </div>
+
+      {/* Per-Layer STIXGeneral Arrowhead Customization (SDF Mode only) */}
+      {!isMetricMode && (
+      <div className="flex flex-col gap-1.5 border-t border-slate-800/90 pt-2.5">
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setArrowheadSectionOpen((prev) => !prev)}
+            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 transition hover:text-slate-200"
+          >
+            {arrowheadSectionOpen ? (
+              <ChevronDown className="h-3 w-3 text-slate-500" />
+            ) : (
+              <ChevronRight className="h-3 w-3 text-slate-500" />
+            )}
+            <span>Arrowhead Styles</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeArrowheadStyles({ ...DEFAULT_CATASTROPHE_ARROWHEADS })}
+            className="flex items-center gap-1 whitespace-nowrap font-mono text-[9px] text-slate-400 transition hover:text-cyan-300"
+            title="Reset all vector layer arrowheads to defaults"
+          >
+            <RotateCcw className="h-2.5 w-2.5" />
+            <span>Reset</span>
+          </button>
+        </div>
+
+        {arrowheadSectionOpen && (
+          <div className="flex flex-col gap-1">
+            {ARROWHEAD_LAYER_META.map((layer) => {
+              const currentId = arrowheadStyles[layer.key];
+              const currentMeta = getArrowheadMeta(currentId);
+              const isExpanded = activeArrowheadLayer === layer.key;
+              return (
+                <div
+                  key={layer.key}
+                  className={`rounded border transition ${
+                    isExpanded
+                      ? 'border-cyan-500/60 bg-slate-950/90'
+                      : 'border-slate-800/80 bg-slate-900/45'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveArrowheadLayer(isExpanded ? null : layer.key)
+                    }
+                    title={layer.hint}
+                    className="flex w-full items-center justify-between gap-2 px-2 py-1 text-left transition hover:bg-slate-800/40"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: layer.swatch }}
+                      />
+                      <span className="truncate text-[10px] font-medium text-slate-200">
+                        {layer.label}
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <span className="font-mono text-[9px] text-slate-400">
+                        {currentMeta.shortLabel}
+                      </span>
+                      <span className="flex items-center justify-center rounded border border-slate-700/80 bg-slate-950 px-1 py-0.5">
+                        <ArrowheadPreviewSvg
+                          styleId={currentId}
+                          color={layer.swatch}
+                          width={24}
+                          height={14}
+                        />
+                      </span>
+                    </span>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="flex flex-col gap-1.5 border-t border-slate-800/80 px-2 py-2">
+                      {([1, 2, 3] as const).map((rowNum) => {
+                        const rowStyles = ARROWHEAD_STYLES.filter((s) => s.row === rowNum);
+                        return (
+                          <div
+                            key={rowNum}
+                            className={`grid gap-1 ${
+                              rowStyles.length === 4 ? 'grid-cols-4' : 'grid-cols-5'
+                            }`}
+                          >
+                            {rowStyles.map((style) => {
+                              const selected = currentId === style.id;
+                              return (
+                                <button
+                                  key={style.id}
+                                  type="button"
+                                  onClick={() => {
+                                    onChangeArrowheadStyles({
+                                      ...arrowheadStyles,
+                                      [layer.key]: style.id,
+                                    });
+                                  }}
+                                  title={`${style.label} (${style.glyph})`}
+                                  className={`flex flex-col items-center justify-center gap-0.5 rounded border px-1 py-1 transition ${
+                                    selected
+                                      ? 'border-cyan-400 bg-cyan-950/65 text-white shadow-sm'
+                                      : 'border-slate-800 bg-slate-900/75 text-slate-300 hover:border-slate-600 hover:bg-slate-800/80'
+                                  }`}
+                                >
+                                  <ArrowheadPreviewSvg
+                                    styleId={style.id}
+                                    color={selected ? layer.swatch : '#cbd5e1'}
+                                    width={26}
+                                    height={15}
+                                  />
+                                  <span className="w-full truncate text-center font-mono text-[7.5px] leading-none text-slate-400">
+                                    {style.shortLabel}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      )}
 
       {/* Control Space */}
       <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
@@ -1099,7 +1579,8 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
         />
       </div>
 
-      {/* Fold Generators (SDFs) */}
+      {/* Fold Generators (SDFs — SDF Mode only) */}
+      {!isMetricMode && (
       <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -1476,16 +1957,19 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Footer note */}
       <p className="border-t border-slate-800/80 pt-2 font-mono text-[9px] leading-relaxed text-slate-500 tabular-nums">
-        {interactionMode === 'brush'
-          ? 'Drag to groom target vectors'
-          : interactionMode === 'fire'
-            ? 'Click to drop · Drag to launch'
-            : interactionMode === 'probe'
-              ? 'Drag to read each sheet’s vector'
-              : 'Drag viewport to pan'}{' '}
+        {isMetricMode
+          ? 'Drag viewport to pan · Hover for live g_ij / J / R telemetry'
+          : interactionMode === 'brush'
+            ? 'Drag to groom target vectors'
+            : interactionMode === 'fire'
+              ? 'Click to drop · Drag to launch'
+              : interactionMode === 'probe'
+                ? 'Drag to read each sheet’s vector'
+                : 'Drag viewport to pan'}{' '}
         · Scroll to zoom · Center (
         {formatAxisValue(
           simToReal(controlCenter[0], DEFAULT_CALIBRATION_SPAN, axisDomains.x),
