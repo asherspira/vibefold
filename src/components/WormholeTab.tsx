@@ -181,6 +181,11 @@ import {
   DEFAULT_RENDER_QUALITY,
   MIN_RENDER_QUALITY,
 } from '../utils/wormholePerfMonitor';
+import {
+  serializeCatastropheLabScene,
+  serializeWormholeExplorerScene,
+  triggerJsonFileDownload,
+} from '../utils/sceneExportJson';
 
 const DEFAULT_POSITION: [number, number, number] = [0, 0, 3];
 const DEFAULT_RADIUS = 1;
@@ -4560,6 +4565,118 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     particleOverlayDirtyRef.current = true;
   };
 
+  const [explorerJsonSaved, setExplorerJsonSaved] = useState(false);
+
+  useEffect(() => {
+    if (!explorerJsonSaved) return;
+    const timer = window.setTimeout(() => setExplorerJsonSaved(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [explorerJsonSaved]);
+
+  const handleDownloadCatastropheJson = () => {
+    const json = serializeCatastropheLabScene({
+      theme: {
+        paletteId: activeTheme.id,
+        paletteName: activeTheme.name,
+        isDark: activeTheme.isDark,
+      },
+      activePreset: catastrophePreset,
+      graph: catastropheGraphRef.current,
+      selectedGeneratorId: selectedGeneratorIdRef.current,
+      controlCenter: controlCenterRef.current,
+      orthoScale: orthoScaleRef.current,
+      gridDensity: controlGridDensityRef.current,
+      axisDomains: axisDomainsRef.current,
+      layers: catastropheLayersRef.current,
+      arrowheadStyles: arrowheadStylesRef.current,
+      interactionMode: catastropheInteractionModeRef.current,
+      metricState: metricStateRef.current,
+      isometricEnabled: catastropheIsoRef.current,
+      isoLayerVisible: isoLayerVisibleRef.current,
+      brush: {
+        radius: brushRadiusRef.current,
+        strength: brushStrengthRef.current,
+        falloff: brushFalloffRef.current,
+      },
+      solver: {
+        seedMode: solverSeedMode,
+        pace: solverPaceRef.current,
+        isSolving: isSolvingRef.current,
+        fitError: solverFitError,
+        evaluations: solverEvaluations,
+      },
+      targetGrid: targetGridRef.current,
+      particles: {
+        running: particlesRunningRef.current,
+        speed: particleSpeedRef.current,
+        damping: particleDampingRef.current,
+        items: particlesRef.current,
+      },
+      telemetry: {
+        hudOpen: mathHudOpenRef.current,
+        stickyCursor: mathCursorStickyRef.current,
+        cursorSimCoords: telemetryWorldRef.current,
+        sample: mathTelemetry,
+      },
+    });
+    const modeSlug = metricStateRef.current.solverMode === 'metric' ? 'metric' : 'sdf';
+    triggerJsonFileDownload(json, `catastrophe-lab-${modeSlug}-scene`);
+  };
+
+  const handleDownloadExplorerJson = () => {
+    const livePose = captureKeyframeRef.current();
+    const skyFileLabels: Record<string, string | null> = {};
+    for (const [id, meta] of Object.entries(skyMetaById)) {
+      skyFileLabels[id] = meta.fileLabel;
+    }
+    const json = serializeWormholeExplorerScene({
+      theme: {
+        paletteId: activeTheme.id,
+        paletteName: activeTheme.name,
+        isDark: activeTheme.isDark,
+      },
+      activePreset,
+      graph: graphRef.current,
+      activeUniverseIndex: safeRoomIndex,
+      camera: livePose
+        ? {
+            position: livePose.position,
+            quaternion: livePose.quaternion,
+            target: livePose.target,
+            clearance,
+          }
+        : {
+            position: [hud.x, hud.y, hud.z],
+            quaternion: [0, 0, 0, 1],
+            target: [0, 0, 3],
+            clearance,
+          },
+      rendering: {
+        maxSteps,
+        maxCrossings,
+        diagnosticMode,
+        quality,
+        showOverlay3d,
+      },
+      skyFileLabelsByUniverseId: skyFileLabels,
+      overlaps,
+      keyframes,
+      animation: {
+        interpolation: interpMode,
+        durationSec,
+        loop: loopAnim,
+        format: movieFormat,
+      },
+      telemetry: {
+        hudOpen: mathHudOpenRef.current,
+        stickyCursor: mathCursorStickyRef.current,
+        sample: mathTelemetry,
+      },
+    });
+    triggerJsonFileDownload(json, 'wormhole-explorer-scene');
+    setExplorerJsonSaved(true);
+  };
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-[var(--theme-canvas)] text-slate-100">
       <div
@@ -4648,6 +4765,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onChangeMetricState={handleChangeMetricState}
           mathHudOpen={mathHudOpen}
           onToggleMathHud={() => setMathHudOpen((prev) => !prev)}
+          onDownloadSceneJson={handleDownloadCatastropheJson}
           onToggleUi={toggleUi}
         />
       )}
@@ -4696,6 +4814,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleDownloadExplorerJson}
+              className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                explorerJsonSaved
+                  ? 'border-emerald-500/70 bg-emerald-950/70 text-emerald-100'
+                  : 'border-slate-700/80 bg-slate-900/80 text-slate-300 hover:border-fuchsia-400/70 hover:text-fuchsia-200'
+              }`}
+              title="Download complete Wormhole Explorer scene definition as JSON (universes, wormholes, associations, camera pose, keyframes & render settings)"
+            >
+              {explorerJsonSaved ? (
+                <Check className="h-3 w-3 text-emerald-300" />
+              ) : (
+                <Download className="h-3 w-3 text-fuchsia-300" />
+              )}
+              <span>{explorerJsonSaved ? 'Saved' : 'JSON'}</span>
+            </button>
             <button
               type="button"
               onClick={() => setMathHudOpen((prev) => !prev)}

@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Brush,
+  Check,
   ChevronDown,
   ChevronRight,
   Compass,
   Cpu,
   Crosshair,
+  Download,
   EyeOff,
   FilePlus2,
   Grid,
@@ -145,6 +147,7 @@ interface CatastrophePanelProps {
   onChangeMetricState: (next: CatastropheMetricState) => void;
   mathHudOpen: boolean;
   onToggleMathHud: () => void;
+  onDownloadSceneJson: () => void;
   onToggleUi: () => void;
 }
 
@@ -604,12 +607,20 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   onChangeMetricState,
   mathHudOpen,
   onToggleMathHud,
+  onDownloadSceneJson,
   onToggleUi,
 }) => {
   const isMetricMode = metricState.solverMode === 'metric';
   const activeMetricPreset = getMetricPresetMeta(metricState.metricPreset);
   const [activeArrowheadLayer, setActiveArrowheadLayer] = useState<ArrowheadLayerKey | null>(null);
   const [arrowheadSectionOpen, setArrowheadSectionOpen] = useState<boolean>(true);
+  const [jsonSaved, setJsonSaved] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!jsonSaved) return;
+    const timer = window.setTimeout(() => setJsonSaved(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [jsonSaved]);
 
   const selectedGen = useMemo<WormholeEdge | null>(() => {
     if (graph.wormholes.length === 0) return null;
@@ -722,6 +733,26 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              onDownloadSceneJson();
+              setJsonSaved(true);
+            }}
+            className={`flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
+              jsonSaved
+                ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
+                : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/70 hover:text-cyan-200'
+            }`}
+            title="Download complete Catastrophe Lab scene definition as JSON (objects, attributes, associations, domains, painted field, layers & metric state)"
+          >
+            {jsonSaved ? (
+              <Check className="h-3 w-3 text-emerald-300" />
+            ) : (
+              <Download className="h-3 w-3 text-cyan-400" />
+            )}
+            <span>{jsonSaved ? 'Saved' : 'JSON'}</span>
+          </button>
           <button
             type="button"
             onClick={onToggleMathHud}

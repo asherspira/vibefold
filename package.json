@@ -14,7 +14,7 @@
     "prelint": "node scripts/ensure-sdf-core.mjs",
     "lint": "tsc --noEmit",
     "pretest": "node scripts/ensure-sdf-core.mjs",
-    "test": "node --experimental-strip-types --test src/utils/wormholeSdf.test.ts src/utils/wormholeAnimation.test.ts src/utils/wormholeMultiverse.test.ts src/utils/wormholePerfMonitor.test.ts src/utils/catastropheParticles.test.ts src/utils/catastropheDomain.test.ts src/utils/catastropheSolver.test.ts src/utils/catastropheIso.test.ts src/utils/catastropheMetric.test.ts src/utils/paletteTheme.test.ts"
+    "test": "node --experimental-strip-types --test src/utils/wormholeSdf.test.ts src/utils/wormholeAnimation.test.ts src/utils/wormholeMultiverse.test.ts src/utils/wormholePerfMonitor.test.ts src/utils/catastropheParticles.test.ts src/utils/catastropheDomain.test.ts src/utils/catastropheSolver.test.ts src/utils/catastropheIso.test.ts src/utils/catastropheMetric.test.ts src/utils/paletteTheme.test.ts src/utils/sceneExportJson.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
