@@ -1,0 +1,386 @@
+{
+  "targetApplication": "Primary Target",
+  "paletteSet": "Primary Palette Set",
+  "description": "Primary master collection of extracted photographic palettes",
+  "ordering": "9 paired slots sorted by ascending foreground hue (0° - 360°)",
+  "palettes": [
+    {
+      "id": "mandella",
+      "name": "Mandella",
+      "isDark": true,
+      "hues": [
+        "#5A88A4",
+        "#3A4584",
+        "#8483AB",
+        "#472D7A",
+        "#947BA6",
+        "#6E2778",
+        "#B589AD",
+        "#AF1D72",
+        "#F0437B"
+      ],
+      "backgroundHues": [
+        "#3C4685",
+        "#662978",
+        "#32327C",
+        "#2C1E48",
+        "#47337C",
+        "#451C4A",
+        "#BB1C73",
+        "#862476",
+        "#BB1C73"
+      ]
+    },
+    {
+      "id": "green",
+      "name": "Green",
+      "isDark": true,
+      "hues": [
+        "#F5FAEB",
+        "#39AB03",
+        "#ACFB9E",
+        "#5BD65D",
+        "#015F1A",
+        "#21A85E",
+        "#67CFAC",
+        "#1A918A",
+        "#60A6B6"
+      ],
+      "backgroundHues": [
+        "#67D959",
+        "#146802",
+        "#56CB67",
+        "#27A959",
+        "#0B5D02",
+        "#1B916A",
+        "#55B997",
+        "#0D8161",
+        "#46A897"
+      ]
+    },
+    {
+      "id": "math",
+      "name": "Math",
+      "isDark": true,
+      "hues": [
+        "#FFB500",
+        "#FBF06D",
+        "#B9EF00",
+        "#62F72C",
+        "#30F292",
+        "#00F1F0",
+        "#4040EF",
+        "#EC00DD",
+        "#E80002"
+      ],
+      "backgroundHues": [
+        "#A87801",
+        "#FEDA00",
+        "#A87801",
+        "#4D9557",
+        "#4D9557",
+        "#1A7776",
+        "#33339B",
+        "#794189",
+        "#7D030B"
+      ]
+    },
+    {
+      "id": "matrix",
+      "name": "Matrix",
+      "isDark": true,
+      "hues": [
+        "#C16417",
+        "#6E4C01",
+        "#F9EB00",
+        "#026B60",
+        "#00E3FF",
+        "#005591",
+        "#0060F9",
+        "#6954F1",
+        "#E55AEE"
+      ],
+      "backgroundHues": [
+        "#695648",
+        "#3A3629",
+        "#776648",
+        "#28363B",
+        "#38444D",
+        "#283646",
+        "#484867",
+        "#484867",
+        "#654A67"
+      ]
+    },
+    {
+      "id": "gifts",
+      "name": "Gifts",
+      "isDark": true,
+      "hues": [
+        "#D1704B",
+        "#EEC59B",
+        "#CEDFA1",
+        "#B0A1E2",
+        "#522F7A",
+        "#AA5292",
+        "#DB88B4",
+        "#DD002B",
+        "#FD898A"
+      ],
+      "backgroundHues": [
+        "#886866",
+        "#D98679",
+        "#C8CA95",
+        "#685778",
+        "#352948",
+        "#76587A",
+        "#C7012A",
+        "#B80428",
+        "#D98679"
+      ]
+    },
+    {
+      "id": "sunset",
+      "name": "Sunset",
+      "isDark": true,
+      "hues": [
+        "#380C0A",
+        "#FF4713",
+        "#975813",
+        "#FFBC27",
+        "#E5FA7B",
+        "#A6EF83",
+        "#69CE7F",
+        "#179B74",
+        "#441C2E"
+      ],
+      "backgroundHues": [
+        "#532C0D",
+        "#973714",
+        "#663C0E",
+        "#883714",
+        "#FFD63D",
+        "#A7B498",
+        "#59A988",
+        "#264937",
+        "#441C2D"
+      ]
+    },
+    {
+      "id": "crt1",
+      "name": "CRT1",
+      "isDark": true,
+      "hues": [
+        "#3B1510",
+        "#FF6525",
+        "#F0D6BE",
+        "#F8F8E7",
+        "#E3ECE3",
+        "#6C967E",
+        "#D6EEE6",
+        "#00B6B0",
+        "#0D383F"
+      ],
+      "backgroundHues": [
+        "#542416",
+        "#D65B2A",
+        "#F8672A",
+        "#D6D7CA",
+        "#6C947A",
+        "#08B1AC",
+        "#76C5BE",
+        "#135756",
+        "#135656"
+      ]
+    },
+    {
+      "id": "crt2",
+      "name": "CRT2",
+      "isDark": true,
+      "hues": [
+        "#6A2822",
+        "#F1AF96",
+        "#FB801C",
+        "#0D3129",
+        "#01A49B",
+        "#132634",
+        "#EA03CC",
+        "#770E50",
+        "#E82F76"
+      ],
+      "backgroundHues": [
+        "#552717",
+        "#F78227",
+        "#874A27",
+        "#14494B",
+        "#000420",
+        "#14494B",
+        "#791369",
+        "#570D49",
+        "#871569"
+      ]
+    },
+    {
+      "id": "explosion",
+      "name": "Explosion",
+      "isDark": true,
+      "hues": [
+        "#FC3101",
+        "#956900",
+        "#F3FE01",
+        "#688B00",
+        "#01A2A6",
+        "#014BC0",
+        "#170097",
+        "#F90467",
+        "#830106"
+      ],
+      "backgroundHues": [
+        "#D50A07",
+        "#583816",
+        "#B5A907",
+        "#36620B",
+        "#174B55",
+        "#050676",
+        "#050569",
+        "#9A0716",
+        "#590917"
+      ]
+    },
+    {
+      "id": "sky",
+      "name": "Sky",
+      "isDark": false,
+      "hues": [
+        "#F5F5E2",
+        "#EAEDE0",
+        "#E5EAE6",
+        "#EAF0EC",
+        "#EAF0EE",
+        "#E1E7E6",
+        "#BEF7FF",
+        "#A8E0F8",
+        "#0063BD"
+      ],
+      "backgroundHues": [
+        "#D0D0B8",
+        "#D0D0B8",
+        "#AAE2F8",
+        "#AAE2F8",
+        "#AAE2F8",
+        "#AAE2F8",
+        "#A8E0F8",
+        "#5CA8DB",
+        "#3A3C3E"
+      ]
+    },
+    {
+      "id": "glitch",
+      "name": "Glitch",
+      "isDark": false,
+      "hues": [
+        "#924E3A",
+        "#E8B083",
+        "#2A92B3",
+        "#82ACDF",
+        "#434CA6",
+        "#7E50B0",
+        "#501765",
+        "#6B1C4B",
+        "#CD607E"
+      ],
+      "backgroundHues": [
+        "#683A34",
+        "#A69688",
+        "#24456C",
+        "#496988",
+        "#24456C",
+        "#5B4B65",
+        "#442643",
+        "#3C2639",
+        "#876679"
+      ]
+    },
+    {
+      "id": "green-extra",
+      "name": "Green Extra",
+      "isDark": true,
+      "hues": [
+        "#F86754",
+        "#98471A",
+        "#F5FFA5",
+        "#C4FF2D",
+        "#34BA05",
+        "#065601",
+        "#189869",
+        "#46D9E6",
+        "#F497E4"
+      ],
+      "backgroundHues": [
+        "#876847",
+        "#563929",
+        "#C6F737",
+        "#98C828",
+        "#1C5C10",
+        "#1C5C10",
+        "#293A39",
+        "#43585A",
+        "#C63FB0"
+      ]
+    },
+    {
+      "id": "wblut-1",
+      "name": "Wblut 1",
+      "isDark": true,
+      "hues": [
+        "#B86663",
+        "#F6AB98",
+        "#8A4010",
+        "#FECD47",
+        "#F7F3B7",
+        "#D6F0E6",
+        "#335473",
+        "#D859A4",
+        "#57132C"
+      ],
+      "backgroundHues": [
+        "#886757",
+        "#E77D49",
+        "#482727",
+        "#A29569",
+        "#F7D498",
+        "#CBD7D5",
+        "#2B373A",
+        "#93386A",
+        "#481A28"
+      ]
+    },
+    {
+      "id": "crystals",
+      "name": "Crystals",
+      "isDark": false,
+      "hues": [
+        "#FD776B",
+        "#F7530A",
+        "#F0D3AF",
+        "#2A5B14",
+        "#00AA4A",
+        "#01B2BF",
+        "#93B1E0",
+        "#D77CAB",
+        "#CF0144"
+      ],
+      "backgroundHues": [
+        "#C9644B",
+        "#991906",
+        "#C9644B",
+        "#374D1B",
+        "#03772A",
+        "#0197A3",
+        "#8A9BA7",
+        "#C50337",
+        "#870534"
+      ]
+    }
+  ]
+}

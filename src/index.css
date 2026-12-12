@@ -1,1 +1,20 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --theme-canvas: #030712;
+  --theme-panel: #080c14;
+  --theme-panel-alt: #0a1020;
+  --theme-surface: #0f172a;
+  --theme-text-strong: #f8fafc;
+  --theme-swatch-border: rgba(255, 255, 255, 0.26);
+  --theme-accent-explorer: #e879f9;
+  --theme-accent-catastrophe: #22d3ee;
+  --theme-accent-metric: #34d399;
+}
+
+body {
+  background-color: var(--theme-canvas);
+  color: var(--theme-text-strong);
+}
+

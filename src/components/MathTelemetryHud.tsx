@@ -91,7 +91,7 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
         type="button"
         onClick={onToggleOpen}
         aria-label="Open Math Telemetry HUD"
-        className="pointer-events-auto flex items-center gap-1.5 self-end rounded border border-slate-700/80 bg-[#080c14]/88 px-2.5 py-1 font-mono text-[10px] font-medium text-slate-300 shadow-lg transition hover:border-cyan-400/70 hover:text-cyan-100"
+        className="pointer-events-auto flex items-center gap-1.5 self-end rounded border border-slate-700/80 bg-[var(--theme-panel)]/92 px-2.5 py-1 font-mono text-[10px] font-medium text-slate-300 shadow-lg transition hover:border-cyan-400/70 hover:text-cyan-100"
       >
         <Sigma className="h-3 w-3 text-cyan-400" />
         <span>Math HUD</span>
@@ -125,7 +125,7 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
     <section
       aria-label="Live Math Telemetry HUD"
       aria-live="polite"
-      className="pointer-events-auto w-[18.5rem] max-w-[calc(100vw-2rem)] rounded-lg border border-slate-800/95 bg-[#080c14]/94 p-2.5 font-mono text-[10px] text-slate-200 shadow-2xl tabular-nums"
+      className="pointer-events-auto w-[18.5rem] max-w-[calc(100vw-2rem)] rounded-lg border border-slate-800/95 bg-[var(--theme-panel)]/95 p-2.5 font-mono text-[10px] text-slate-200 shadow-2xl tabular-nums"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-800/90 pb-1.5">

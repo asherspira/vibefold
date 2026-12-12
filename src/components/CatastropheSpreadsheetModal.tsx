@@ -346,7 +346,7 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
   return (
     <section
       aria-label="Catastrophe Lab Spreadsheet Data Grid"
-      className={`fixed z-30 flex flex-col overflow-hidden rounded-lg border border-slate-700/90 bg-[#060a12]/96 text-slate-100 shadow-2xl backdrop-blur-md transition-all duration-150 ${
+      className={`fixed z-30 flex flex-col overflow-hidden rounded-lg border border-slate-700/90 bg-[var(--theme-panel)]/96 text-slate-100 shadow-2xl backdrop-blur-md transition-all duration-150 ${
         expanded
           ? 'inset-4'
           : 'bottom-4 left-4 right-4 h-[54vh] min-h-[340px] max-h-[calc(100vh-5rem)]'

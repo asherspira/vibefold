@@ -38,6 +38,7 @@ import {
   type WormholeShapeId,
 } from '../utils/wormholeSdf';
 import { GridLineOverridesEditor } from './GridLineOverridesEditor';
+import type { ResolvedPaletteTheme } from '../utils/paletteTheme';
 
 export interface UniverseSkyMeta {
   fileLabel: string | null;
@@ -75,6 +76,7 @@ interface MultiverseWorkspaceDrawerProps {
     keyframes: SerializedCameraKeyframe[],
     warnings: string[]
   ) => void;
+  activeTheme?: ResolvedPaletteTheme;
 }
 
 const GRID_PALETTES = [
@@ -181,6 +183,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
   onDeleteUniverseCleanup,
   keyframes,
   onImportGraph,
+  activeTheme,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [linkSourceId, setLinkSourceId] = useState<string | null>(null);
@@ -493,12 +496,12 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
   return (
     <aside
       aria-label="Multiverse Architect Workspace"
-      className={`absolute right-4 top-4 bottom-4 z-20 flex flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-[#070c18]/96 text-slate-100 shadow-2xl transition-[width] duration-200 ${
+      className={`absolute right-4 top-4 bottom-4 z-20 flex flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-[var(--theme-panel)]/96 text-slate-100 shadow-2xl transition-[width] duration-200 ${
         expanded ? 'w-[min(780px,calc(100%-2rem))]' : 'w-[min(450px,calc(100%-2rem))]'
       }`}
     >
       {/* Top Studio Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[#0a1020] px-3.5 py-2.5">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[var(--theme-panel-alt)] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-fuchsia-500/40 bg-fuchsia-950/70 text-fuchsia-300">
             <GitBranch className="h-3.5 w-3.5" />
@@ -581,7 +584,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
       </div>
 
       {/* Preset Bar & Import Feedback */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-[#080d1a] px-3.5 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-[var(--theme-panel)] px-3.5 py-2">
         <div className="flex items-center gap-1">
           <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
             Templates
@@ -710,7 +713,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
               : 'h-52 shrink-0 border-b'
           }`}
         >
-          <div className="flex items-center justify-between bg-[#060a14] px-3 py-1.5 border-b border-slate-800/80">
+          <div className="flex items-center justify-between bg-[var(--theme-panel-alt)] px-3 py-1.5 border-b border-slate-800/80">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               {linkSourceId
                 ? `Select target universe to bridge from ${universeNameById.get(linkSourceId) ?? linkSourceId}`
@@ -726,7 +729,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
             </button>
           </div>
 
-          <div className="relative flex-1 bg-[#050811]">
+          <div className="relative flex-1 bg-[var(--theme-canvas)]">
             <svg
               ref={svgRef}
               viewBox={`0 0 ${GRAPH_VIEW_W} ${GRAPH_VIEW_H}`}
@@ -742,7 +745,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                   height="24"
                   patternUnits="userSpaceOnUse"
                 >
-                  <circle cx="2" cy="2" r="0.9" fill="#1e293b" />
+                  <circle cx="2" cy="2" r="0.9" fill={activeTheme?.multiverseSvg.gridDot ?? '#1e293b'} />
                 </pattern>
               </defs>
               <rect width={GRAPH_VIEW_W} height={GRAPH_VIEW_H} fill="url(#multiverse-grid-dots)" />
@@ -759,10 +762,10 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                 const shapeLabel = WORMHOLE_SHAPES[wh.shape]?.label ?? 'Sphere';
 
                 const strokeColor = isOverlapping
-                  ? '#fb7185'
+                  ? (activeTheme?.multiverseSvg.edgeOverlap ?? '#fb7185')
                   : isSelected
-                    ? '#f0abfc'
-                    : '#64748b';
+                    ? (activeTheme?.multiverseSvg.edgeSelected ?? '#f0abfc')
+                    : (activeTheme?.multiverseSvg.edgeDefault ?? '#64748b');
 
                 if (wh.mouthA.universeId === wh.mouthB.universeId) {
                   // Teardrop self-loop curving outward from node center relative to canvas center
@@ -808,7 +811,11 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                         width={56}
                         height={16}
                         rx={4}
-                        fill={isSelected ? '#4a044e' : '#0f172a'}
+                        fill={
+                          isSelected
+                            ? (activeTheme?.multiverseSvg.badgeFillSelected ?? '#4a044e')
+                            : (activeTheme?.multiverseSvg.badgeFill ?? '#0f172a')
+                        }
                         stroke={strokeColor}
                         strokeWidth={1}
                       />
@@ -865,7 +872,11 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                       width={56}
                       height={16}
                       rx={4}
-                      fill={isSelected ? '#4a044e' : '#0f172a'}
+                      fill={
+                        isSelected
+                          ? (activeTheme?.multiverseSvg.badgeFillSelected ?? '#4a044e')
+                          : (activeTheme?.multiverseSvg.badgeFill ?? '#0f172a')
+                      }
                       stroke={strokeColor}
                       strokeWidth={1}
                     />
@@ -902,7 +913,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                       <circle
                         r={NODE_RADIUS + 5}
                         fill="none"
-                        stroke="#38bdf8"
+                        stroke="var(--color-sky-400)"
                         strokeWidth={1.6}
                         strokeDasharray="4 2"
                       />
@@ -912,7 +923,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                       <circle
                         r={NODE_RADIUS + 8}
                         fill="none"
-                        stroke="#f59e0b"
+                        stroke="var(--color-amber-500)"
                         strokeWidth={2}
                       />
                     )}
@@ -920,8 +931,14 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                     {/* Node body */}
                     <circle
                       r={NODE_RADIUS}
-                      fill="#0b1222"
-                      stroke={isSelected ? '#f0abfc' : isObserver ? '#38bdf8' : '#475569'}
+                      fill="var(--theme-panel)"
+                      stroke={
+                        isSelected
+                          ? 'var(--color-fuchsia-400)'
+                          : isObserver
+                            ? 'var(--color-sky-400)'
+                            : 'var(--color-slate-600)'
+                      }
                       strokeWidth={isSelected ? 2.4 : 1.5}
                     />
 
@@ -930,14 +947,14 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                       <circle
                         r={10}
                         cy={-4}
-                        fill={u.isHdr ? '#f59e0b' : '#38bdf8'}
+                        fill={u.isHdr ? 'var(--color-amber-500)' : 'var(--color-sky-400)'}
                         opacity={0.85}
                       />
                     ) : (
                       <g transform="translate(0, -4)">
                         <path d="M -8 0 A 8 8 0 0 1 8 0 Z" fill={u.gridVerticalColor} />
                         <path d="M -8 0 A 8 8 0 0 0 8 0 Z" fill={u.gridHorizontalColor} />
-                        <circle r={8} fill="none" stroke="#e2e8f0" strokeOpacity={0.3} strokeWidth={0.8} />
+                        <circle r={8} fill="none" stroke="var(--color-slate-200)" strokeOpacity={0.35} strokeWidth={0.8} />
                       </g>
                     )}
 
@@ -1123,7 +1140,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                       <label className="flex cursor-pointer items-center justify-between rounded border border-slate-800 bg-slate-900 px-2 py-1">
                         <span className="flex items-center gap-1.5 text-[10px] text-slate-300">
                           <span
-                            className="h-3.5 w-3.5 rounded border border-white/30"
+                            className="h-3.5 w-3.5 rounded border border-[var(--theme-swatch-border)]"
                             style={{ backgroundColor: selectedUniverse.gridVerticalColor }}
                           />
                           Longitude
@@ -1146,7 +1163,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                       <label className="flex cursor-pointer items-center justify-between rounded border border-slate-800 bg-slate-900 px-2 py-1">
                         <span className="flex items-center gap-1.5 text-[10px] text-slate-300">
                           <span
-                            className="h-3.5 w-3.5 rounded border border-white/30"
+                            className="h-3.5 w-3.5 rounded border border-[var(--theme-swatch-border)]"
                             style={{ backgroundColor: selectedUniverse.gridHorizontalColor }}
                           />
                           Latitude
@@ -1169,7 +1186,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
 
                     <div className="flex flex-wrap items-center gap-1">
                       <span className="text-[9px] text-slate-500">Palettes:</span>
-                      {GRID_PALETTES.map((pal) => (
+                      {(activeTheme?.wormhole.gridPresets ?? GRID_PALETTES).map((pal) => (
                         <button
                           key={pal.name}
                           type="button"

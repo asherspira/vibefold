@@ -78,6 +78,7 @@ import {
   METRIC_PRESETS,
   type CatastropheMetricState,
 } from '../utils/catastropheMetric';
+import type { CatastropheThemeColors } from '../utils/paletteTheme';
 
 export interface CatastropheLayersState {
   cartesianGrid: boolean;
@@ -195,66 +196,75 @@ function ArrowheadPreviewSvg({
 }
 
 const SHEET_LEGEND: readonly {
+  legendKey: keyof CatastropheThemeColors['legend'];
   color: string;
   label: string;
   hint: string;
   arrowKey?: ArrowheadLayerKey;
 }[] = [
   {
+    legendKey: 'baseFlat',
     color: '#22d3ee',
     label: 'Base flat (∞)',
-    hint: 'Cyan base arrows from lines at infinity. Grid is right-side up.',
+    hint: 'Base arrows from lines at infinity. Grid is right-side up.',
     arrowKey: 'baseFlat',
   },
   {
+    legendKey: 'baseFolded',
     color: '#c761fa',
     label: 'Base folded (∞)',
-    hint: 'Violet base arrows where the sheet has turned over.',
+    hint: 'Base arrows where the sheet has turned over.',
     arrowKey: 'baseFolded',
   },
   {
+    legendKey: 'forceField',
     color: '#34d399',
     label: 'Local forces',
-    hint: 'Emerald arrows showing the actual local force vector at each position.',
+    hint: 'Arrows showing the actual local force vector at each position.',
     arrowKey: 'forceField',
   },
-  { color: '#f5568c', label: 'Door rim', hint: 'Rose outline. The edge of a shape, the door into another room.' },
-  { color: '#fbbf24', label: 'Crease', hint: 'Gold curve. Where the stretch hits zero (det J = 0).' },
-  { color: '#0e7490', label: 'Other room', hint: 'Colored fill. The ray went through a door.' },
+  { legendKey: 'doorRim', color: '#f5568c', label: 'Door rim', hint: 'Outline of a shape, the door into another room.' },
+  { legendKey: 'crease', color: '#fbbf24', label: 'Crease', hint: 'Curve where the stretch hits zero (det J = 0).' },
+  { legendKey: 'otherRoom', color: '#0e7490', label: 'Other room', hint: 'Colored fill. The ray went through a door.' },
 ];
 
 export function CatastropheSheetLegend({
   arrowheadStyles = DEFAULT_CATASTROPHE_ARROWHEADS,
+  legendColors,
 }: {
   arrowheadStyles?: CatastropheArrowheadConfig;
+  legendColors?: CatastropheThemeColors['legend'];
 }) {
   return (
     <div
       aria-label="Sheet legend"
-      className="pointer-events-none absolute bottom-4 right-4 z-20 flex max-w-[calc(100%-23rem)] flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-slate-800 bg-[#080c14]/92 px-2.5 py-1.5 shadow-lg"
+      className="pointer-events-none absolute bottom-4 right-4 z-20 flex max-w-[calc(100%-23rem)] flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-slate-800 bg-[var(--theme-panel)]/94 px-2.5 py-1.5 shadow-lg"
     >
-      {SHEET_LEGEND.map((item) => (
-        <span
-          key={item.label}
-          title={item.hint}
-          className="flex items-center gap-1 font-mono text-[10px] text-slate-200"
-        >
-          {item.arrowKey ? (
-            <ArrowheadPreviewSvg
-              styleId={arrowheadStyles[item.arrowKey]}
-              color={item.color}
-              width={22}
-              height={13}
-            />
-          ) : (
-            <span
-              className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/20"
-              style={{ backgroundColor: item.color }}
-            />
-          )}
-          {item.label}
-        </span>
-      ))}
+      {SHEET_LEGEND.map((item) => {
+        const swatchColor = legendColors ? legendColors[item.legendKey] : item.color;
+        return (
+          <span
+            key={item.label}
+            title={item.hint}
+            className="flex items-center gap-1 font-mono text-[10px] text-slate-200"
+          >
+            {item.arrowKey ? (
+              <ArrowheadPreviewSvg
+                styleId={arrowheadStyles[item.arrowKey]}
+                color={swatchColor}
+                width={22}
+                height={13}
+              />
+            ) : (
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-sm border border-[var(--theme-swatch-border)]"
+                style={{ backgroundColor: swatchColor }}
+              />
+            )}
+            {item.label}
+          </span>
+        );
+      })}
     </div>
   );
 }
@@ -316,7 +326,7 @@ export function CatastropheProbeCard({
       aria-live="polite"
       className={`pointer-events-none ${
         stacked ? '' : 'absolute right-4 top-4 z-20 '
-      }w-72 max-w-[calc(100%-2rem)] rounded-lg border border-fuchsia-500/40 bg-[#080c14]/95 p-3 text-slate-100 shadow-2xl`}
+      }w-72 max-w-[calc(100%-2rem)] rounded-lg border border-fuchsia-500/40 bg-[var(--theme-panel)]/95 p-3 text-slate-100 shadow-2xl`}
     >
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
         <span className="text-[10px] font-semibold uppercase tracking-wider text-fuchsia-200">
@@ -691,7 +701,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   return (
     <aside
       aria-label="Catastrophe Lab Controls"
-      className={`absolute left-4 top-4 z-10 flex max-h-[calc(100%-5.25rem)] w-80 max-w-[calc(100%-2rem)] flex-col gap-3 overflow-y-auto rounded-lg border border-slate-800 bg-[#080c14]/95 p-3.5 text-slate-100 transition-all duration-200 ${
+      className={`absolute left-4 top-4 z-10 flex max-h-[calc(100%-5.25rem)] w-80 max-w-[calc(100%-2rem)] flex-col gap-3 overflow-y-auto rounded-lg border border-slate-800 bg-[var(--theme-panel)]/95 p-3.5 text-slate-100 transition-all duration-200 ${
         visible
           ? 'translate-x-0 opacity-100'
           : 'pointer-events-none -translate-x-6 opacity-0'
@@ -1498,13 +1508,13 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
                                   title={`${style.label} (${style.glyph})`}
                                   className={`flex flex-col items-center justify-center gap-0.5 rounded border px-1 py-1 transition ${
                                     selected
-                                      ? 'border-cyan-400 bg-cyan-950/65 text-white shadow-sm'
+                                      ? 'border-cyan-400 bg-cyan-950/65 text-cyan-50 shadow-sm'
                                       : 'border-slate-800 bg-slate-900/75 text-slate-300 hover:border-slate-600 hover:bg-slate-800/80'
                                   }`}
                                 >
                                   <ArrowheadPreviewSvg
                                     styleId={style.id}
-                                    color={selected ? layer.swatch : '#cbd5e1'}
+                                    color={selected ? layer.swatch : 'currentColor'}
                                     width={26}
                                     height={15}
                                   />

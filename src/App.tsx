@@ -7,7 +7,7 @@ export default function App() {
   const [wormholeUiVisible, setWormholeUiVisible] = useState(true);
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#030712] flex flex-col font-sans select-none">
+    <div className="relative w-screen h-screen overflow-hidden bg-[var(--theme-canvas)] flex flex-col font-sans select-none">
       {/* Main Viewport */}
       <main className="w-full h-full relative">
         <WormholeTab

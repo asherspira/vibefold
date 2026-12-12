@@ -228,7 +228,7 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
                   }`}
                 >
                   <span
-                    className="h-2 w-2 rounded-full border border-white/30"
+                    className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)]"
                     style={{ backgroundColor: activeColor ?? lm.color }}
                   />
                   <span>{lm.label}</span>
@@ -336,7 +336,7 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       <label
-                        className="relative h-3.5 w-3.5 shrink-0 cursor-pointer overflow-hidden rounded border border-white/30"
+                        className="relative h-3.5 w-3.5 shrink-0 cursor-pointer overflow-hidden rounded border border-[var(--theme-swatch-border)]"
                         title={`Change color (${entry.color})`}
                       >
                         <span

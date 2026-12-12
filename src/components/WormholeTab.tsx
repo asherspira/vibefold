@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowUp,
   Box,
+  Check,
   Clapperboard,
   Compass,
   Crosshair,
@@ -13,6 +14,8 @@ import {
   Eye,
   EyeOff,
   GitBranch,
+  Moon,
+  Palette,
   Pause,
   Play,
   Plus,
@@ -20,6 +23,7 @@ import {
   Repeat,
   Sigma,
   Square,
+  Sun,
   Trash2,
 } from 'lucide-react';
 import {
@@ -47,6 +51,14 @@ import {
   WORMHOLE_SHAPES,
   type WormholeShapeId,
 } from '../utils/wormholeSdf';
+import {
+  applyPaletteThemeToDocument,
+  getPaletteTheme,
+  loadSavedPaletteId,
+  PALETTES as PHOTOGRAPHIC_PALETTES,
+  savePaletteId,
+  type ResolvedPaletteTheme,
+} from '../utils/paletteTheme';
 import {
   buildMultiverseTimeline,
   computeRenderDimensions,
@@ -90,7 +102,6 @@ import {
   createParticle,
   evalCatastropheField2D,
   evalCompiledMouths2D,
-  getRegimeParticleColors,
   MAX_CATASTROPHE_PARTICLES,
   sampleCatastropheProbe,
   spawnWavefrontBurst,
@@ -376,6 +387,90 @@ const SliderRow: React.FC<SliderRowProps> = ({
   </div>
 );
 
+function applyThemeToMultiverseGraph(
+  source: MultiverseGraph,
+  theme: ResolvedPaletteTheme
+): MultiverseGraph {
+  const pairs = theme.wormhole.universeGridPairs;
+  if (pairs.length === 0) return source;
+  return {
+    ...source,
+    universes: source.universes.map((u, idx) => {
+      const pair = pairs[idx % pairs.length];
+      return {
+        ...u,
+        gridVerticalColor: pair.verticalColor,
+        gridHorizontalColor: pair.horizontalColor,
+      };
+    }),
+  };
+}
+
+function createThemePalVecs(): THREE.Vector3[] {
+  return Array.from({ length: 36 }, () => new THREE.Vector3());
+}
+
+function createIsoRimVecs(): THREE.Vector3[] {
+  return Array.from({ length: 7 }, () => new THREE.Vector3());
+}
+
+function syncThemeToUniforms(
+  theme: ResolvedPaletteTheme,
+  palVecs: THREE.Vector3[],
+  isDarkUniform: { value: number },
+  isoUniforms: {
+    uBgBottom: { value: THREE.Vector3 };
+    uBgTop: { value: THREE.Vector3 };
+    uGlassBase: { value: THREE.Vector3 };
+    uRimColors: { value: THREE.Vector3[] };
+  }
+): void {
+  const setSlot = (idx: number, rgb: readonly [number, number, number]) => {
+    palVecs[idx].set(rgb[0], rgb[1], rgb[2]);
+  };
+  const c = theme.catastrophe;
+  const w = theme.wormhole;
+  setSlot(0, w.skyBgRgb);
+  setSlot(1, c.flatSheet);
+  setSlot(2, c.foldedSheet);
+  setSlot(3, c.bounceCap);
+  for (let i = 0; i < 6; i++) {
+    setSlot(4 + i, c.regimes[i % c.regimes.length]);
+  }
+  setSlot(10, c.gridX);
+  setSlot(11, c.gridY);
+  setSlot(12, c.gridAxis);
+  setSlot(13, c.arrowFlat);
+  setSlot(14, c.arrowFlatHi);
+  setSlot(15, c.arrowOther);
+  setSlot(16, c.arrowOtherHi);
+  setSlot(17, c.arrowTurned);
+  setSlot(18, c.arrowTurnedHi);
+  setSlot(19, c.foldGlow);
+  setSlot(20, c.foldCore);
+  setSlot(21, c.doorRim);
+  setSlot(22, c.doorCore);
+  setSlot(23, c.topoSeam);
+  setSlot(24, c.metricSpoke);
+  setSlot(25, c.metricRing);
+  setSlot(26, c.metricPin);
+  setSlot(27, w.diagnosticBounceCap);
+  for (let i = 0; i < 6; i++) {
+    setSlot(28 + i, w.diagnosticRegions[i % w.diagnosticRegions.length]);
+  }
+  setSlot(34, w.diagnosticFoldGlow);
+  setSlot(35, w.diagnosticFoldCore);
+  isDarkUniform.value = theme.isDark ? 1.0 : 0.0;
+
+  isoUniforms.uBgBottom.value.set(c.isoBgBottom[0], c.isoBgBottom[1], c.isoBgBottom[2]);
+  isoUniforms.uBgTop.value.set(c.isoBgTop[0], c.isoBgTop[1], c.isoBgTop[2]);
+  isoUniforms.uGlassBase.value.set(c.isoGlassBase[0], c.isoGlassBase[1], c.isoGlassBase[2]);
+  for (let i = 0; i < 7; i++) {
+    const rim = c.isoRimRgb[i % c.isoRimRgb.length];
+    isoUniforms.uRimColors.value[i].set(rim[0], rim[1], rim[2]);
+  }
+}
+
 interface WormholeTabProps {
   uiVisible?: boolean;
   onToggleUi?: () => void;
@@ -422,8 +517,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const toggleUiRef = useRef(toggleUi);
   toggleUiRef.current = toggleUi;
 
+  // Active photographic color palette (skins UI, Wormhole Explorer, and Catastrophe Lab)
+  const [activePaletteId, setActivePaletteId] = useState<string>(() => loadSavedPaletteId());
+  const activeTheme = useMemo(() => getPaletteTheme(activePaletteId), [activePaletteId]);
+  const activeThemeRef = useRef<ResolvedPaletteTheme>(activeTheme);
+  const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
+  const paletteMenuRef = useRef<HTMLDivElement>(null);
+
   // Single source of truth for the entire multiverse topology
-  const [graph, setGraph] = useState<MultiverseGraph>(() => createInitialGraph('classic-binary'));
+  const [graph, setGraph] = useState<MultiverseGraph>(() =>
+    applyThemeToMultiverseGraph(createInitialGraph('classic-binary'), activeTheme)
+  );
   const [activePreset, setActivePreset] = useState<MultiversePresetId | 'custom'>('classic-binary');
   const [skyMetaById, setSkyMetaById] = useState<Record<string, UniverseSkyMeta>>({});
 
@@ -624,7 +728,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     !solverSettlingRef.current &&
     catastropheGraph !== catastropheGraphRef.current;
 
+  const themeChanged = activeTheme !== activeThemeRef.current;
+
   const shaderStateChanged =
+    themeChanged ||
     appMode !== appModeRef.current ||
     catastropheIso !== catastropheIsoRef.current ||
     metricState !== metricStateRef.current ||
@@ -642,9 +749,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     quality !== qualityRef.current ||
     room !== roomRef.current;
 
-  const isoLayerVisibilityChanged = isoLayerVisible !== isoLayerVisibleRef.current;
+  const isoLayerVisibilityChanged = themeChanged || isoLayerVisible !== isoLayerVisibleRef.current;
 
   const overlay3dChanged =
+    themeChanged ||
     appMode !== appModeRef.current ||
     graph !== graphRef.current ||
     room !== roomRef.current ||
@@ -653,6 +761,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     timeline !== timelineRef.current;
 
   const overlay2dChanged =
+    themeChanged ||
     appMode !== appModeRef.current ||
     metricState !== metricStateRef.current ||
     catastropheGraphChanged ||
@@ -677,6 +786,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     appMode === 'explorer' &&
     (showOverlay3d || showOverlay3dRef.current);
 
+  activeThemeRef.current = activeTheme;
   appModeRef.current = appMode;
   catastropheIsoRef.current = catastropheIso;
   isoLayerVisibleRef.current = isoLayerVisible;
@@ -735,16 +845,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     particleOverlayDirtyRef.current = true;
   }
 
-  // Close the bottom-left workspace switcher when clicking outside or pressing Escape
+  // Apply the active photographic palette to :root CSS custom properties & dark/light class
   useEffect(() => {
-    if (!modeMenuOpen) return;
+    applyPaletteThemeToDocument(activeTheme);
+    savePaletteId(activeTheme.id);
+  }, [activeTheme]);
+
+  // Close the bottom-left workspace switcher or palette menu when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!modeMenuOpen && !paletteMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
-      if (modeMenuRef.current && !modeMenuRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (modeMenuOpen && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
         setModeMenuOpen(false);
+      }
+      if (paletteMenuOpen && paletteMenuRef.current && !paletteMenuRef.current.contains(target)) {
+        setPaletteMenuOpen(false);
       }
     };
     const handleEsc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setModeMenuOpen(false);
+      if (event.key === 'Escape') {
+        setModeMenuOpen(false);
+        setPaletteMenuOpen(false);
+      }
     };
     window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleEsc);
@@ -752,7 +875,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [modeMenuOpen]);
+  }, [modeMenuOpen, paletteMenuOpen]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -902,6 +1025,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uMouthData: { value: mouthDataTex },
       uGridLineOverrides: { value: gridOverrideTex },
       uSkyArray: { value: skyArrayManager.getTexture() },
+      uThemePal: { value: createThemePalVecs() },
+      uThemeIsDark: { value: activeThemeRef.current.isDark ? 1.0 : 0.0 },
     };
 
     const extractActiveShapeIds = (g: MultiverseGraph): number[] =>
@@ -985,7 +1110,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uLayer4: { value: isoTarget.textures[5] },
       uLayer5: { value: isoTarget.textures[6] },
       uLayer6: { value: isoTarget.textures[7] },
+      uBgBottom: { value: new THREE.Vector3() },
+      uBgTop: { value: new THREE.Vector3() },
+      uGlassBase: { value: new THREE.Vector3() },
+      uRimColors: { value: createIsoRimVecs() },
     };
+    let lastSyncedThemeId = activeThemeRef.current.id;
+    syncThemeToUniforms(
+      activeThemeRef.current,
+      uniforms.uThemePal.value,
+      uniforms.uThemeIsDark,
+      isoUniforms
+    );
     const isoMaterial = new THREE.ShaderMaterial({
       uniforms: isoUniforms,
       vertexShader: WORMHOLE_VERTEX_SHADER,
@@ -2069,22 +2205,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const isCat = appModeRef.current === 'catastrophe';
       const isMet = isCat && metricStateRef.current.solverMode === 'metric';
       const isActive = Boolean(hexDragState) || hoveredHex;
+      const o2d = activeThemeRef.current.catastrophe.overlay2d;
       const strokeColor = !isCat
         ? isActive
-          ? '#f0abfc'
-          : '#e879f9'
+          ? o2d.hexExplorerActive
+          : o2d.hexExplorer
         : isMet
           ? isActive
-            ? '#6ee7b7'
-            : '#34d399'
+            ? o2d.hexMetricActive
+            : o2d.hexMetric
           : isActive
-            ? '#67e8f9'
-            : '#22d3ee';
+            ? o2d.hexCatastropheActive
+            : o2d.hexCatastrophe;
       const glowFill = !isCat
-        ? 'rgba(232, 121, 249, 0.14)'
+        ? o2d.hexExplorerGlow
         : isMet
-          ? 'rgba(52, 211, 153, 0.14)'
-          : 'rgba(34, 211, 238, 0.14)';
+          ? o2d.hexMetricGlow
+          : o2d.hexCatastropheGlow;
 
       const r = isActive ? 12.5 : 11;
       const drawHexPath = (rad: number) => {
@@ -2105,9 +2242,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       ctx.fillStyle = glowFill;
       ctx.fill();
 
-      // Dark halo for high contrast on any sky or grid
+      // Theme-contrasting halo for high legibility on any sky or grid
       drawHexPath(r);
-      ctx.strokeStyle = 'rgba(2, 6, 23, 0.84)';
+      ctx.strokeStyle = o2d.hexHalo;
       ctx.lineWidth = isActive ? 4.2 : 3.6;
       ctx.lineJoin = 'miter';
       ctx.stroke();
@@ -2144,7 +2281,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       // Exact center sample point dot
       ctx.beginPath();
       ctx.arc(hx, hy, 2.2, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+      ctx.fillStyle = o2d.hexCenterFill;
       ctx.fill();
       ctx.beginPath();
       ctx.arc(hx, hy, 1.45, 0, Math.PI * 2);
@@ -2171,6 +2308,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let staticCacheForceStyle = -1;
     let staticCacheTargetStyle = -1;
     let staticCacheTargetVersion = -1;
+    let staticCacheThemeId = '';
 
     const renderParticleOverlay = () => {
       const pCanvas = particleCanvasRef.current;
@@ -2216,7 +2354,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const activeForceGraph = catastropheGraphRef.current;
       const targetGridVersion = targetGridVersionRef.current;
 
+      const activeThemeNow = activeThemeRef.current;
+      const o2d = activeThemeNow.catastrophe.overlay2d;
+      const themeRegimeParticles = o2d.regimeParticles;
+      const getThemedRegimeParticle = (universeIdx: number) =>
+        themeRegimeParticles[
+          ((universeIdx % themeRegimeParticles.length) + themeRegimeParticles.length) %
+            themeRegimeParticles.length
+        ];
+
       const staticCacheDirty =
+        staticCacheThemeId !== activeThemeNow.id ||
         staticCacheWidth !== targetW ||
         staticCacheHeight !== targetH ||
         staticCacheDpr !== dpr ||
@@ -2260,8 +2408,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           ) {
             sctx.save();
 
-            // Subtle red exclusion wash outside the [-4, +4] calculation bounding box
-            sctx.fillStyle = 'rgba(239, 68, 68, 0.05)';
+            // Subtle exclusion wash outside the [-4, +4] calculation bounding box
+            sctx.fillStyle = o2d.calcExclusionWash;
             sctx.beginPath();
             sctx.rect(0, 0, width, height);
             sctx.rect(boxLeft, boxTop, boxW, boxH);
@@ -2270,7 +2418,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             // Subtle origin crosshairs anchored to Sim (0, 0)
             const midX = toPxX(0);
             const midY = toPxY(0);
-            sctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+            sctx.strokeStyle = o2d.calcOrigin;
             sctx.lineWidth = 1;
             sctx.setLineDash([3, 5]);
             sctx.beginPath();
@@ -2280,16 +2428,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             sctx.lineTo(midX, boxBottom);
             sctx.stroke();
 
-            // Faint dashed red calculation exclusion perimeter around [-4, +4]
-            sctx.strokeStyle = 'rgba(248, 113, 113, 0.56)';
+            // Dashed calculation exclusion perimeter around [-4, +4]
+            sctx.strokeStyle = o2d.calcBorder;
             sctx.lineWidth = 1.25;
             sctx.setLineDash([6, 5]);
             sctx.strokeRect(boxLeft, boxTop, boxW, boxH);
             sctx.setLineDash([]);
 
-            // Crisp muted-red corner registration brackets
+            // Crisp corner registration brackets
             const cornerLen = 9;
-            sctx.strokeStyle = 'rgba(248, 113, 113, 0.78)';
+            sctx.strokeStyle = o2d.calcBracket;
             sctx.lineWidth = 1.4;
             sctx.beginPath();
             sctx.moveTo(boxLeft, boxTop + cornerLen);
@@ -2319,7 +2467,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               // X-axis tick along bottom frame edge
               const tx = toPxX(tick);
               if (tx >= -40 && tx <= width + 40 && boxBottom >= -24 && boxBottom <= height + 24) {
-                sctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
+                sctx.strokeStyle = isMid ? o2d.calcTickMid : o2d.calcTick;
                 sctx.beginPath();
                 sctx.moveTo(tx, boxBottom);
                 sctx.lineTo(tx, boxBottom + tickLen);
@@ -2331,17 +2479,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                 );
                 sctx.textAlign = 'center';
                 sctx.textBaseline = 'top';
-                sctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+                sctx.fillStyle = o2d.calcLabelBg;
                 const labelW = sctx.measureText(xLabel).width;
                 sctx.fillRect(tx - labelW * 0.5 - 3, boxBottom + tickLen + 1, labelW + 6, 12);
-                sctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
+                sctx.fillStyle = isMid ? o2d.calcLabelTextMid : o2d.calcLabelText;
                 sctx.fillText(xLabel, tx, boxBottom + tickLen + 2);
               }
 
               // Y-axis tick along left frame edge
               const ty = toPxY(tick);
               if (ty >= -24 && ty <= height + 24 && boxLeft >= -60 && boxLeft <= width + 60) {
-                sctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
+                sctx.strokeStyle = isMid ? o2d.calcTickMid : o2d.calcTick;
                 sctx.beginPath();
                 sctx.moveTo(boxLeft - tickLen, ty);
                 sctx.lineTo(boxLeft, ty);
@@ -2353,10 +2501,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                 );
                 sctx.textAlign = 'right';
                 sctx.textBaseline = 'middle';
-                sctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+                sctx.fillStyle = o2d.calcLabelBg;
                 const labelW = sctx.measureText(yLabel).width;
                 sctx.fillRect(boxLeft - tickLen - labelW - 7, ty - 6, labelW + 6, 12);
-                sctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
+                sctx.fillStyle = isMid ? o2d.calcLabelTextMid : o2d.calcLabelText;
                 sctx.fillText(yLabel, boxLeft - tickLen - 4, ty);
               }
             }
@@ -2367,7 +2515,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               sctx.textBaseline = 'bottom';
               if (boxLeft >= -40 && boxLeft <= width + 40) {
                 sctx.textAlign = 'left';
-                sctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+                sctx.fillStyle = o2d.calcTopLabelLeft;
                 sctx.fillText(
                   `CALC BOUNDS [${WORLD_ANCHOR_MIN.toFixed(0)}, +${WORLD_ANCHOR_MAX.toFixed(0)}]`,
                   boxLeft + 2,
@@ -2376,7 +2524,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               }
               if (boxRight >= 40 && boxRight <= width + 60 && boxW >= 210) {
                 sctx.textAlign = 'right';
-                sctx.fillStyle = 'rgba(252, 165, 165, 0.72)';
+                sctx.fillStyle = o2d.calcTopLabelRight;
                 sctx.fillText('OUTSIDE EXCLUDED FROM SOLVER', boxRight - 2, boxTop - 4);
               }
             }
@@ -2441,8 +2589,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   const sy1 = y1 - uy * trim;
 
                   const alpha = 0.28 + norm * 0.64;
-                  const strokeCol = `rgba(52, 211, 153, ${alpha.toFixed(3)})`;
-                  const headCol = `rgba(167, 243, 208, ${Math.min(0.96, alpha + 0.14).toFixed(3)})`;
+                  const [fr, fg, fb] = o2d.forceRgb;
+                  const [fhr, fhg, fhb] = o2d.forceHeadRgb;
+                  const strokeCol = `rgba(${fr}, ${fg}, ${fb}, ${alpha.toFixed(3)})`;
+                  const headCol = `rgba(${fhr}, ${fhg}, ${fhb}, ${Math.min(0.96, alpha + 0.14).toFixed(3)})`;
 
                   sctx.strokeStyle = strokeCol;
                   sctx.lineWidth = 1.2 + norm * 0.55;
@@ -2509,9 +2659,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             const alpha = inBounds
               ? 0.32 + Math.min(1, cell.weight) * 0.62
               : 0.16 + Math.min(1, cell.weight) * 0.28;
-            sctx.strokeStyle = inBounds
-              ? `rgba(244, 114, 182, ${alpha.toFixed(3)})`
-              : `rgba(248, 113, 113, ${alpha.toFixed(3)})`;
+            const [pr, pg, pb] = inBounds ? o2d.paintedInRgb : o2d.paintedOutRgb;
+            const [phr, phg, phb] = inBounds ? o2d.paintedInHeadRgb : o2d.paintedOutHeadRgb;
+            sctx.strokeStyle = `rgba(${pr}, ${pg}, ${pb}, ${alpha.toFixed(3)})`;
             sctx.lineWidth = inBounds ? 1.45 : 1.15;
             sctx.setLineDash(inBounds ? [3, 2] : [2, 3]);
             sctx.beginPath();
@@ -2522,8 +2672,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
             // STIXGeneral arrowhead
             const headColor = inBounds
-              ? `rgba(249, 168, 212, ${Math.min(1, alpha + 0.12).toFixed(3)})`
-              : `rgba(252, 165, 165, ${Math.min(0.6, alpha + 0.08).toFixed(3)})`;
+              ? `rgba(${phr}, ${phg}, ${phb}, ${Math.min(1, alpha + 0.12).toFixed(3)})`
+              : `rgba(${phr}, ${phg}, ${phb}, ${Math.min(0.6, alpha + 0.08).toFixed(3)})`;
             drawCanvasArrowhead(
               sctx,
               x1,
@@ -2538,9 +2688,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             );
 
             // Anchor cell dot
-            sctx.fillStyle = inBounds
-              ? `rgba(244, 114, 182, ${(alpha * 0.75).toFixed(3)})`
-              : `rgba(248, 113, 113, ${(alpha * 0.65).toFixed(3)})`;
+            sctx.fillStyle = `rgba(${pr}, ${pg}, ${pb}, ${(alpha * (inBounds ? 0.75 : 0.65)).toFixed(3)})`;
             sctx.beginPath();
             sctx.arc(x0, y0, 1.35, 0, Math.PI * 2);
             sctx.fill();
@@ -2561,6 +2709,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           staticCacheForceStyle = ahStyles.forceField;
           staticCacheTargetStyle = ahStyles.paintedTarget;
           staticCacheTargetVersion = targetGridVersion;
+          staticCacheThemeId = activeThemeNow.id;
         }
       }
 
@@ -2583,7 +2732,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           if (gx < -80 || gx > width + 80 || gy < -60 || gy > height + 60) continue;
 
           const ft = gen.fieldType ?? 0;
-          const rgb = ft === 1 ? '251, 191, 36' : ft === 2 ? '251, 113, 133' : '56, 189, 248';
+          const genRgb = ft === 1 ? o2d.genCuspRgb : ft === 2 ? o2d.genRepellerRgb : o2d.genAttractorRgb;
+          const rgb = `${genRgb[0]}, ${genRgb[1]}, ${genRgb[2]}`;
           const isSelected = gen.id === selectedGeneratorIdRef.current;
           const isHovered = gen.id === hoveredGeneratorId;
           const isDragging = generatorDragState?.generatorId === gen.id;
@@ -2606,7 +2756,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
           // Center CAD grab handle
           const nodeR = isDragging ? 8 : isSelected ? 7 : isHovered ? 6.5 : 5;
-          ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+          ctx.fillStyle = o2d.genNodeFill;
           ctx.beginPath();
           ctx.arc(gx, gy, nodeR, 0, Math.PI * 2);
           ctx.fill();
@@ -2644,12 +2794,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           const pillW = labelW + 10;
           const pillH = 14;
           const pillY = gy + nodeR + 10;
-          ctx.fillStyle = active ? 'rgba(2, 6, 23, 0.88)' : 'rgba(2, 6, 23, 0.68)';
+          ctx.fillStyle = active ? o2d.genTagBgActive : o2d.genTagBg;
           ctx.fillRect(gx - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
           ctx.strokeStyle = `rgba(${rgb}, ${active ? 0.78 : 0.34})`;
           ctx.lineWidth = active ? 1 : 0.8;
           ctx.strokeRect(gx - pillW * 0.5, pillY - pillH * 0.5, pillW, pillH);
-          ctx.fillStyle = active ? 'rgba(248, 250, 252, 0.96)' : 'rgba(226, 232, 240, 0.82)';
+          ctx.fillStyle = active ? o2d.genTagTextActive : o2d.genTagText;
           ctx.fillText(displayName, gx, pillY + 0.5);
         }
 
@@ -2672,7 +2822,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             const curr = trail[j];
             const t = j / (n - 1);
             const alpha = 0.07 + t * t * 0.82;
-            const [r, g, b] = getRegimeParticleColors(curr.universeIdx).trailRgb;
+            const [r, g, b] = getThemedRegimeParticle(curr.universeIdx).trailRgb;
             ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
             ctx.lineWidth = 1.1 + t * 1.45;
             ctx.beginPath();
@@ -2687,7 +2837,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const hy = toPxY(p.y);
         if (hx < -32 || hx > width + 32 || hy < -32 || hy > height + 32) continue;
 
-        const colors = getRegimeParticleColors(p.universeIdx);
+        const colors = getThemedRegimeParticle(p.universeIdx);
         const [r, g, b] = colors.trailRgb;
 
         // Expanding phase-transition snap ring right after crossing an SDF throat
@@ -2723,15 +2873,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const dxPx = ex - sx;
         const dyPx = ey - sy;
         const distPx = Math.hypot(dxPx, dyPx);
+        const [sr, sg, sb] = o2d.slingshotRgb;
 
         // Anchor crosshair circle
-        ctx.strokeStyle = 'rgba(251, 191, 36, 0.92)';
+        ctx.strokeStyle = `rgba(${sr}, ${sg}, ${sb}, 0.92)`;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.arc(sx, sy, 5.5, 0, Math.PI * 2);
         ctx.stroke();
 
-        ctx.fillStyle = '#fffbeb';
+        ctx.fillStyle = o2d.slingshotCore;
         ctx.beginPath();
         ctx.arc(sx, sy, 2.2, 0, Math.PI * 2);
         ctx.fill();
@@ -2744,7 +2895,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           const headW = 6.8;
           const trim = Math.min(distPx * 0.85, getArrowheadShaftTrim(launchStyle, headLen));
 
-          ctx.strokeStyle = 'rgba(251, 191, 36, 0.95)';
+          ctx.strokeStyle = `rgba(${sr}, ${sg}, ${sb}, 0.95)`;
           ctx.lineWidth = 1.8;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
@@ -2763,7 +2914,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             headLen,
             headW,
             launchStyle,
-            'rgba(251, 191, 36, 0.98)',
+            `rgba(${sr}, ${sg}, ${sb}, 0.98)`,
             1.8
           );
 
@@ -2782,7 +2933,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           const dvxReal = simDeltaToReal(launchVx, DEFAULT_CALIBRATION_SPAN, dom.x);
           const dvyReal = simDeltaToReal(launchVy, DEFAULT_CALIBRATION_SPAN, dom.y);
           ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.fillStyle = 'rgba(254, 243, 199, 0.96)';
+          ctx.fillStyle = o2d.slingshotText;
           ctx.fillText(
             `Δ ${formatAxisDelta(dvxReal, dom.x)}, ${formatAxisDelta(dvyReal, dom.y)}`,
             ex + 8,
@@ -2799,6 +2950,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const falloff = brushFalloffRef.current;
         const strength = brushStrengthRef.current;
         const activeStroke = Boolean(brushStrokeState);
+        const [br, bg, bb] = o2d.brushRgb;
+        const [bir, big, bib] = o2d.brushInnerRgb;
 
         ctx.save();
 
@@ -2809,7 +2962,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         for (const s of stops) {
           const w = s === 1.0 && falloff !== 'constant' ? 0 : evaluateBrushFalloff(s, falloff);
           const a = Math.max(0, Math.min(0.45, w * peakAlpha));
-          grad.addColorStop(s, `rgba(244, 114, 182, ${a.toFixed(3)})`);
+          grad.addColorStop(s, `rgba(${br}, ${bg}, ${bb}, ${a.toFixed(3)})`);
         }
         ctx.fillStyle = grad;
         ctx.beginPath();
@@ -2821,8 +2974,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const innerR = rPx * halfRatio;
         if (innerR >= 5 && falloff !== 'constant') {
           ctx.strokeStyle = activeStroke
-            ? 'rgba(251, 207, 232, 0.55)'
-            : 'rgba(249, 168, 212, 0.34)';
+            ? `rgba(${bir}, ${big}, ${bib}, 0.55)`
+            : `rgba(${bir}, ${big}, ${bib}, 0.34)`;
           ctx.lineWidth = 1;
           ctx.setLineDash([3, 3]);
           ctx.beginPath();
@@ -2833,15 +2986,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
         // Crisp outer brush footprint reticle
         ctx.strokeStyle = activeStroke
-          ? 'rgba(244, 114, 182, 0.96)'
-          : 'rgba(244, 114, 182, 0.78)';
+          ? `rgba(${br}, ${bg}, ${bb}, 0.96)`
+          : `rgba(${br}, ${bg}, ${bb}, 0.78)`;
         ctx.lineWidth = activeStroke ? 1.6 : 1.25;
         ctx.beginPath();
         ctx.arc(bx, by, rPx, 0, Math.PI * 2);
         ctx.stroke();
 
         // Center focal dot
-        ctx.fillStyle = 'rgba(253, 242, 248, 0.95)';
+        ctx.fillStyle = o2d.brushCore;
         ctx.beginPath();
         ctx.arc(bx, by, 2.2, 0, Math.PI * 2);
         ctx.fill();
@@ -2856,12 +3009,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const textW = ctx.measureText(badgeText).width;
         const tagX = clamp(bx + rPx * 0.72 + 8, 8, Math.max(8, width - textW - 18));
         const tagY = clamp(by - rPx * 0.72 - 4, 18, Math.max(18, height - 10));
-        ctx.fillStyle = 'rgba(2, 6, 23, 0.76)';
+        ctx.fillStyle = o2d.brushTagBg;
         ctx.fillRect(tagX - 4, tagY - 10, textW + 8, 14);
-        ctx.strokeStyle = 'rgba(244, 114, 182, 0.45)';
+        ctx.strokeStyle = `rgba(${br}, ${bg}, ${bb}, 0.45)`;
         ctx.lineWidth = 0.8;
         ctx.strokeRect(tagX - 4, tagY - 10, textW + 8, 14);
-        ctx.fillStyle = 'rgba(251, 207, 232, 0.95)';
+        ctx.fillStyle = o2d.brushTagText;
         ctx.fillText(badgeText, tagX, tagY);
 
         ctx.restore();
@@ -2871,7 +3024,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const px = toPxX(probeWorld[0]);
         const py = toPxY(probeWorld[1]);
         ctx.save();
-        ctx.strokeStyle = 'rgba(244, 114, 182, 0.95)';
+        ctx.strokeStyle = o2d.probeStroke;
         ctx.lineWidth = 1.25;
         ctx.beginPath();
         ctx.arc(px, py, 6, 0, Math.PI * 2);
@@ -2894,7 +3047,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           const head = i === 0 ? 10 : 8.5;
           const wing = i === 0 ? 6.5 : 5.4;
           const trim = Math.min(len * 0.8, getArrowheadShaftTrim(probeStyle, head));
-          const [r, g, b] = getRegimeParticleColors(sheet.universeIdx).trailRgb;
+          const [r, g, b] = getThemedRegimeParticle(sheet.universeIdx).trailRgb;
           const colStr = `rgba(${r}, ${g}, ${b}, 0.95)`;
           const lw = i === 0 ? 2.1 : 1.4;
           ctx.strokeStyle = colStr;
@@ -3127,6 +3280,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const syncShaderUniforms = () => {
+      if (activeThemeRef.current.id !== lastSyncedThemeId) {
+        lastSyncedThemeId = activeThemeRef.current.id;
+        syncThemeToUniforms(
+          activeThemeRef.current,
+          uniforms.uThemePal.value,
+          uniforms.uThemeIsDark,
+          isoUniforms
+        );
+      }
       const isCatastrophe = appModeRef.current === 'catastrophe';
       uniforms.uCameraPos.value.copy(viewCamera.position);
       uniforms.uCameraQuat.value.set(
@@ -3343,6 +3505,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             overlaps: overlapsRef.current,
             cameraPathPolylines,
             keyframeMarkers,
+            palette: activeThemeRef.current.wormhole.overlay3d,
           });
           overlayDirtyRef.current = false;
         }
@@ -3884,7 +4047,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setAnimProgress(0);
     setRenderNotice(null);
     clearAllSkiesRef.current(new Set(['A', 'B']));
-    const nextGraph = createInitialGraph(nextPreset, graphRef.current);
+    const nextGraph = applyThemeToMultiverseGraph(
+      createInitialGraph(nextPreset, graphRef.current),
+      activeThemeRef.current
+    );
     graphRef.current = nextGraph;
     setGraph(nextGraph);
     setActivePreset(nextPreset);
@@ -3938,7 +4104,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setAnimProgress(0);
     setRenderNotice(null);
     clearAllSkiesRef.current();
-    const fresh = createInitialGraph('classic-binary');
+    const fresh = applyThemeToMultiverseGraph(
+      createInitialGraph('classic-binary'),
+      activeThemeRef.current
+    );
     graphRef.current = fresh;
     setGraph(fresh);
     setActivePreset('classic-binary');
@@ -3952,6 +4121,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setRoom(0);
     overlayDirtyRef.current = true;
     centerDirectRef.current();
+  };
+
+  const handleSelectPalette = (paletteId: string) => {
+    const nextTheme = getPaletteTheme(paletteId);
+    setActivePaletteId(nextTheme.id);
+    setPaletteMenuOpen(false);
+    setGraph((prev) => applyThemeToMultiverseGraph(prev, nextTheme));
   };
 
   // Quick sidebar helpers for single-wormhole classic editing
@@ -4385,7 +4561,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   };
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-black text-slate-100">
+    <div className="relative h-full w-full overflow-hidden bg-[var(--theme-canvas)] text-slate-100">
       <div
         ref={containerRef}
         className={`absolute inset-0 z-0 touch-none select-none ${
@@ -4615,7 +4791,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               onClick={() => setWorkspaceOpen((prev) => !prev)}
               className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
                 workspaceOpen
-                  ? 'border-fuchsia-300 bg-fuchsia-900/90 text-white'
+                  ? 'border-fuchsia-300 bg-fuchsia-900/90 text-fuchsia-50'
                   : 'border-fuchsia-400/70 bg-gradient-to-r from-fuchsia-950 to-purple-950 text-fuchsia-100 hover:border-fuchsia-300 hover:from-fuchsia-900 hover:to-purple-900'
               }`}
             >
@@ -4781,8 +4957,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                         #{idx + 1}
                       </span>
                       <span
-                        className="h-2 w-2 shrink-0 rounded-sm border border-white/25"
-                        style={{ backgroundColor: uNode?.gridVerticalColor ?? '#e879f9' }}
+                        className="h-2 w-2 shrink-0 rounded-sm border border-[var(--theme-swatch-border)]"
+                        style={{ backgroundColor: uNode?.gridVerticalColor ?? activeTheme.swatches[0] }}
                       />
                       <span className="font-mono text-[9px] font-semibold text-slate-200 shrink-0">
                         {uNode?.id ?? `U${uIdx + 1}`}
@@ -5111,6 +5287,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               onMode={(mode) => updateUniverseField(u.id, { skyMode: mode })}
               onUpload={(file) => uploadUniverseSkyRef.current(u.id, file)}
               onClear={() => clearUniverseSkyRef.current(u.id)}
+              gridPresets={activeTheme.wormhole.gridPresets}
             />
           );
         })}
@@ -5435,6 +5612,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         onDeleteUniverseCleanup={(id) => clearUniverseSkyRef.current(id)}
         keyframes={keyframes}
         onImportGraph={handleImportGraph}
+        activeTheme={activeTheme}
       />
 
       {!isUiVisible && !isRenderingMovie && (
@@ -5509,15 +5687,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           <span
             key={u.id}
             className={`inline-flex items-center gap-1.5 ${
-              idx === safeRoomIndex ? 'font-semibold text-white' : 'text-slate-400'
+              idx === safeRoomIndex ? 'font-semibold text-[var(--theme-text-strong)]' : 'text-slate-400'
             }`}
           >
             <span
-              className="h-2 w-2 rounded-full border border-white/20 shadow-sm"
+              className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
               style={{ backgroundColor: u.gridVerticalColor }}
             />
             <span
-              className="h-2 w-2 rounded-full border border-white/20 shadow-sm"
+              className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
               style={{ backgroundColor: u.gridHorizontalColor }}
             />
             {u.id}
@@ -5577,7 +5755,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             catastropheInteractionMode !== 'probe' && (
               <div
                 aria-live="polite"
-                className="pointer-events-none hidden max-w-[calc(100vw-24rem)] items-center gap-2 rounded border border-slate-800/90 bg-[#080c14]/90 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 tabular-nums sm:flex"
+                className="pointer-events-none hidden max-w-[calc(100vw-24rem)] items-center gap-2 rounded border border-slate-800/90 bg-[var(--theme-panel)]/92 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 tabular-nums sm:flex"
               >
                 {catastropheReadout.source === 'particle' && catastropheReadout.regimeId && (
                   <span className="text-cyan-300">
@@ -5731,7 +5909,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       )}
 
       {isCatastropheMode && metricState.solverMode === 'sdf' && !catastropheIso && (
-        <CatastropheSheetLegend arrowheadStyles={arrowheadStyles} />
+        <CatastropheSheetLegend
+          arrowheadStyles={arrowheadStyles}
+          legendColors={activeTheme.catastrophe.legend}
+        />
       )}
       {isCatastropheMode && catastropheIso && (
         <div
@@ -5747,6 +5928,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             const labelLeft = tuckRight ? Math.max(16, vw - 228) : cornerX + leaderLen + 4;
             const clampedY = Math.max(18, Math.min(vh - 18, cornerY));
             const isVisible = isoLayerVisible[layerIndex] !== false;
+            const layerColor = activeTheme.catastrophe.isoRimHex[layerIndex] ?? layer.color;
             return (
               <React.Fragment key={layer.id}>
                 {/* Corner registration dot + horizontal leader line touching the actual sheet */}
@@ -5759,8 +5941,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     y1={clampedY}
                     x2={tuckRight ? labelLeft - 2 : cornerX + leaderLen}
                     y2={clampedY}
-                    stroke={layer.color}
-                    strokeOpacity={isVisible ? 0.75 : 0.28}
+                    stroke={layerColor}
+                    strokeOpacity={isVisible ? 0.78 : 0.28}
                     strokeWidth={isVisible ? 1.15 : 1}
                     strokeDasharray={isVisible ? undefined : '3 3'}
                   />
@@ -5768,8 +5950,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     cx={cornerX}
                     cy={clampedY}
                     r={2.5}
-                    fill={isVisible ? layer.color : 'none'}
-                    stroke={layer.color}
+                    fill={isVisible ? layerColor : 'none'}
+                    stroke={layerColor}
                     strokeOpacity={isVisible ? 1 : 0.45}
                     strokeWidth={isVisible ? 0 : 1.1}
                   />
@@ -5813,17 +5995,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   className={`pointer-events-auto absolute flex max-w-[222px] cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 text-left leading-tight transition ${
                     isVisible
                       ? tuckRight
-                        ? 'border-slate-700/85 bg-[#080c14]/90 backdrop-blur-[2px] hover:border-slate-500'
-                        : 'border-slate-800/80 bg-[#080c14]/78 hover:border-slate-600 hover:bg-[#080c14]/92'
-                      : 'border-slate-800/50 bg-[#080c14]/55 opacity-55 hover:border-slate-700 hover:opacity-85'
+                        ? 'border-slate-700/85 bg-[var(--theme-panel)]/92 backdrop-blur-[2px] hover:border-slate-500'
+                        : 'border-slate-800/80 bg-[var(--theme-panel)]/82 hover:border-slate-600 hover:bg-[var(--theme-panel)]/94'
+                      : 'border-slate-800/50 bg-[var(--theme-panel)]/55 opacity-55 hover:border-slate-700 hover:opacity-85'
                   }`}
                 >
                   <span
                     className="h-2 w-2 shrink-0 rounded-sm transition"
                     style={
                       isVisible
-                        ? { backgroundColor: layer.color }
-                        : { border: `1.5px solid ${layer.color}`, backgroundColor: 'transparent' }
+                        ? { backgroundColor: layerColor }
+                        : { border: `1.5px solid ${layerColor}`, backgroundColor: 'transparent' }
                     }
                   />
                   <div className="min-w-0 flex-1">
@@ -5856,7 +6038,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       )}
       {/* Sheet probe card is stacked inside the unified top-right telemetry container above */}
 
-      {/* Obscure CAD-Style Workspace Switcher (Bottom-Left Corner) */}
+      {/* Obscure CAD-Style Workspace & Palette Switcher (Bottom-Left Corner) */}
       {!isRenderingMovie && (
         <div className="absolute bottom-4 left-4 z-30 flex items-end gap-2">
         <div ref={modeMenuRef} className="relative">
@@ -5864,7 +6046,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             <div
               role="menu"
               aria-label="Workspace Mode"
-              className="absolute bottom-full left-0 mb-2 w-60 rounded border border-slate-700/90 bg-[#080c14]/96 p-1 text-slate-200 shadow-2xl"
+              className="absolute bottom-full left-0 mb-2 w-60 rounded border border-slate-700/90 bg-[var(--theme-panel)]/96 p-1 text-slate-200 shadow-2xl"
             >
               <div className="border-b border-slate-800/90 px-2 py-1 font-mono text-[9px] uppercase tracking-widest text-slate-500">
                 Workspace Mode
@@ -5917,7 +6099,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
           <button
             type="button"
-            onClick={() => setModeMenuOpen((prev) => !prev)}
+            onClick={() => {
+              setPaletteMenuOpen(false);
+              setModeMenuOpen((prev) => !prev);
+            }}
             aria-haspopup="menu"
             aria-expanded={modeMenuOpen}
             aria-label="Switch workspace mode"
@@ -5926,12 +6111,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                 ? 'Workspace: Catastrophe Lab (click to switch)'
                 : 'Workspace: Wormhole Explorer (click to switch)'
             }
-            className={`flex h-8 w-8 items-center justify-center rounded border bg-[#080c14]/80 font-mono transition ${
+            className={`flex h-8 w-8 items-center justify-center rounded border bg-[var(--theme-panel)]/88 font-mono transition ${
               modeMenuOpen
                 ? 'border-cyan-500/70 text-cyan-200 opacity-100'
                 : isCatastropheMode
-                  ? 'border-cyan-500/40 text-cyan-300/80 opacity-75 hover:border-cyan-400/80 hover:text-cyan-100 hover:opacity-100'
-                  : 'border-slate-700/70 text-slate-400 opacity-45 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
+                  ? 'border-cyan-500/40 text-cyan-300/80 opacity-80 hover:border-cyan-400/80 hover:text-cyan-100 hover:opacity-100'
+                  : 'border-slate-700/70 text-slate-400 opacity-60 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
             }`}
           >
             <svg
@@ -5946,6 +6131,119 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             </svg>
           </button>
         </div>
+
+        {/* Photographic Color Palette Switcher (Skins UI + Wormhole Explorer + Catastrophe Lab) */}
+        <div ref={paletteMenuRef} className="relative">
+          {paletteMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Color Palette"
+              className="absolute bottom-full left-0 mb-2 flex max-h-[min(28rem,calc(100vh-6rem))] w-72 flex-col overflow-hidden rounded-lg border border-slate-700/90 bg-[var(--theme-panel)]/97 text-slate-200 shadow-2xl backdrop-blur-md"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800/90 px-2.5 py-1.5">
+                <span className="font-mono text-[9px] font-semibold uppercase tracking-widest text-slate-400">
+                  Color Palette
+                </span>
+                <span className="flex items-center gap-1 font-mono text-[9px] text-slate-400">
+                  {activeTheme.isDark ? (
+                    <Moon className="h-2.5 w-2.5 text-cyan-400" />
+                  ) : (
+                    <Sun className="h-2.5 w-2.5 text-amber-400" />
+                  )}
+                  <span>{activeTheme.isDark ? 'Dark' : 'Light'}</span>
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 overflow-y-auto p-1">
+                {PHOTOGRAPHIC_PALETTES.map((pal) => {
+                  const isSelected = pal.id === activeTheme.id;
+                  return (
+                    <button
+                      key={pal.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isSelected}
+                      onClick={() => handleSelectPalette(pal.id)}
+                      className={`flex w-full flex-col gap-1 rounded px-2 py-1.5 text-left transition ${
+                        isSelected
+                          ? 'border border-cyan-500/60 bg-cyan-950/55 text-slate-100'
+                          : 'border border-transparent text-slate-300 hover:bg-slate-900/80 hover:text-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-medium">
+                          {isSelected ? (
+                            <Check className="h-3 w-3 shrink-0 text-cyan-400" />
+                          ) : (
+                            <span className="h-3 w-3 shrink-0" />
+                          )}
+                          <span>{pal.name}</span>
+                        </span>
+                        <span className="flex items-center gap-1 font-mono text-[8.5px] uppercase tracking-wider text-slate-400">
+                          {pal.isDark ? (
+                            <Moon className="h-2.5 w-2.5 opacity-75" />
+                          ) : (
+                            <Sun className="h-2.5 w-2.5 text-amber-400" />
+                          )}
+                          <span>{pal.isDark ? 'Dark' : 'Light'}</span>
+                        </span>
+                      </div>
+                      <div className="flex flex-col overflow-hidden rounded-sm border border-[var(--theme-swatch-border)]">
+                        <div className="flex h-2 w-full">
+                          {pal.hues.map((hex, i) => (
+                            <span
+                              key={`fg-${i}`}
+                              className="h-full flex-1"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </div>
+                        <div className="flex h-1 w-full opacity-90">
+                          {pal.backgroundHues.map((hex, i) => (
+                            <span
+                              key={`bg-${i}`}
+                              className="h-full flex-1"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setModeMenuOpen(false);
+              setPaletteMenuOpen((prev) => !prev);
+            }}
+            aria-haspopup="menu"
+            aria-expanded={paletteMenuOpen}
+            aria-label={`Color palette: ${activeTheme.name}`}
+            title={`Color Palette: ${activeTheme.name} (${activeTheme.isDark ? 'Dark' : 'Light'})`}
+            className={`flex h-8 items-center gap-1.5 rounded border bg-[var(--theme-panel)]/88 px-2 font-mono text-[10px] backdrop-blur-sm transition ${
+              paletteMenuOpen
+                ? 'border-cyan-500/75 text-cyan-200 opacity-100'
+                : 'border-slate-700/75 text-slate-300 opacity-80 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
+            }`}
+          >
+            <Palette className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+            <span className="hidden max-w-[5.5rem] truncate sm:inline">{activeTheme.name}</span>
+            <span className="flex h-2.5 w-8 overflow-hidden rounded-sm border border-[var(--theme-swatch-border)]">
+              {[0, 2, 5, 7].map((slot) => (
+                <span
+                  key={slot}
+                  className="h-full flex-1"
+                  style={{ backgroundColor: activeTheme.swatches[slot] }}
+                />
+              ))}
+            </span>
+          </button>
+        </div>
+
         {isCatastropheMode && (
           <div className="flex items-center gap-1.5">
             <button
@@ -5958,7 +6256,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                 setCatastropheIso(catastropheIsoRef.current);
                 dirtyRef.current = true;
               }}
-              className={`flex h-8 w-8 items-center justify-center rounded border bg-[#080c14]/85 backdrop-blur-sm transition-all ${
+              className={`flex h-8 w-8 items-center justify-center rounded border bg-[var(--theme-panel)]/88 backdrop-blur-sm transition-all ${
                 catastropheIso
                   ? 'border-cyan-400/80 text-cyan-100 opacity-100'
                   : 'border-slate-700/70 text-slate-400 opacity-70 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
@@ -5980,7 +6278,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             {catastropheIso && (
               <div
                 aria-label="Isometric layer visibility controls"
-                className="flex h-8 items-center gap-1.5 rounded border border-slate-700/80 bg-[#080c14]/88 px-2 font-mono text-[10px] text-slate-300 backdrop-blur-sm"
+                className="flex h-8 items-center gap-1.5 rounded border border-slate-700/80 bg-[var(--theme-panel)]/90 px-2 font-mono text-[10px] text-slate-300 backdrop-blur-sm"
               >
                 <span className="tabular-nums text-cyan-200/90">
                   {isoLayerVisible.filter(Boolean).length}/{ISO_LAYERS.length}
@@ -6048,6 +6346,7 @@ interface UniverseSourceProps {
   onMode: (mode: UniverseSkyMode) => void;
   onUpload: (file: File) => void;
   onClear: () => void;
+  gridPresets?: readonly { v: string; h: string; name: string }[];
 }
 
 const PALETTES = [
@@ -6079,6 +6378,7 @@ const UniverseSource: React.FC<UniverseSourceProps> = ({
   onMode,
   onUpload,
   onClear,
+  gridPresets,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -6089,12 +6389,12 @@ const UniverseSource: React.FC<UniverseSourceProps> = ({
         <span className="text-[11px] font-bold text-slate-100">{title}</span>
         <div className="flex items-center gap-1">
           <span
-            className="h-2 w-2 rounded-full border border-white/20 shadow-sm"
+            className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
             style={{ backgroundColor: gridConfig.verticalColor }}
             title={`Longitude: ${gridConfig.verticalColor}`}
           />
           <span
-            className="h-2 w-2 rounded-full border border-white/20 shadow-sm"
+            className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
             style={{ backgroundColor: gridConfig.horizontalColor }}
             title={`Latitude: ${gridConfig.horizontalColor}`}
           />
@@ -6185,7 +6485,7 @@ const UniverseSource: React.FC<UniverseSourceProps> = ({
           <div className="grid grid-cols-2 gap-1.5">
             <label className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/90 px-2 py-1 cursor-pointer hover:border-slate-700 transition">
               <div className="flex items-center gap-1.5 min-w-0">
-                <div className="relative h-4 w-4 shrink-0 rounded border border-white/30 overflow-hidden shadow-sm">
+                <div className="relative h-4 w-4 shrink-0 rounded border border-[var(--theme-swatch-border)] overflow-hidden shadow-sm">
                   <div className="h-full w-full" style={{ backgroundColor: gridConfig.verticalColor }} />
                   <input
                     type="color"
@@ -6205,7 +6505,7 @@ const UniverseSource: React.FC<UniverseSourceProps> = ({
 
             <label className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/90 px-2 py-1 cursor-pointer hover:border-slate-700 transition">
               <div className="flex items-center gap-1.5 min-w-0">
-                <div className="relative h-4 w-4 shrink-0 rounded border border-white/30 overflow-hidden shadow-sm">
+                <div className="relative h-4 w-4 shrink-0 rounded border border-[var(--theme-swatch-border)] overflow-hidden shadow-sm">
                   <div className="h-full w-full" style={{ backgroundColor: gridConfig.horizontalColor }} />
                   <input
                     type="color"
@@ -6226,7 +6526,7 @@ const UniverseSource: React.FC<UniverseSourceProps> = ({
 
           <div className="flex items-center gap-1 flex-wrap pt-0.5">
             <span className="text-[9px] text-slate-500 mr-0.5">Palettes:</span>
-            {PALETTES.map((pal, idx) => (
+            {(gridPresets ?? PALETTES).map((pal, idx) => (
               <button
                 key={idx}
                 type="button"

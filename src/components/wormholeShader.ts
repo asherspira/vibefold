@@ -425,6 +425,8 @@ uniform highp sampler2D uUniverseData;      // width = 5, height = max(1, uUnive
 uniform highp sampler2D uMouthData;         // width = 4, height = max(1, uMouthCount), RGBA32F
 uniform highp sampler2D uGridLineOverrides; // width = 112, height = max(1, uUniverseCount), RGBA8
 uniform highp sampler2DArray uSkyArray;     // RGBA16F equirectangular sky layers (bottom-up v=0..1)
+uniform vec3 uThemePal[36];                 // Active palette RGB01 table (sky, sheets, regimes, arrows, folds, metric, diag)
+uniform float uThemeIsDark;                 // 1.0 = dark theme, 0.0 = light theme
 
 const float PI = 3.14159265359;
 const float PI2 = 6.28318530718;
@@ -691,22 +693,21 @@ vec3 hslToRgb(float h, float s, float l) {
 // Distinct flat muted/pastel tint per discrete (universe, crossings) phase region
 vec3 diagnosticRegionColor(int uIdx, int crossings, bool hitCap) {
   if (hitCap) {
-    return vec3(0.06, 0.065, 0.08);
+    return uThemePal[27];
   }
-  // Golden-ratio-inspired hue separation between universes and crossing orders
-  float hue = fract(0.58 + float(uIdx) * 0.381966 + float(crossings) * 0.217391);
-  // Modulate luminance slightly across crossing orders so adjacent bounce shells contrast crisply
-  float band = mod(float(crossings), 3.0);
-  float sat = 0.36 + 0.06 * mod(float(uIdx + crossings), 2.0);
-  float lum = 0.27 + 0.075 * band;
-  return hslToRgb(hue, sat, lum);
+  int slot = (uIdx + crossings * 2) % 6;
+  if (slot < 0) slot += 6;
+  vec3 base = uThemePal[28 + slot];
+  float band = mod(float(crossings), 3.0) / 2.0;
+  vec3 modTarget = uThemeIsDark > 0.5 ? min(base * 1.38 + vec3(0.03), vec3(1.0)) : base * 0.84;
+  return mix(base, modTarget, band * 0.45);
 }
 
 float gridLine(float coord, float cells, float derivCoord) {
   float x = coord * cells;
   float distToLine = min(fract(x), 1.0 - fract(x));
   // Cap filter width strictly below 0.5 (0.32 * 1.35 = 0.432) so extreme derivative
-  // jumps across discontinuities can never light up the black centers of grid cells.
+  // jumps across discontinuities can never light up the empty centers of grid cells.
   float fw = clamp(derivCoord * cells, 0.0, 0.32);
   float width = max(fw * 1.35, 0.018);
   return 1.0 - smoothstep(width * 0.15, width, distToLine);
@@ -748,7 +749,10 @@ vec3 proceduralGrid(
     }
   }
 
-  return clamp(lonCol * vertical + latCol * horizontal, 0.0, 1.0);
+  vec3 col = uThemePal[0];
+  col = mix(col, lonCol, vertical);
+  col = mix(col, latCol, horizontal * (1.0 - vertical * 0.35));
+  return clamp(col, 0.0, 1.0);
 }
 
 // ACES Filmic tone mapping (Narkowicz 2015) + IEC sRGB OETF for linear HDRIs
@@ -804,28 +808,23 @@ float sdSegment2d(vec2 p, vec2 a, vec2 b) {
 // Distinct analytical phase-regime palette for Catastrophe Lab multi-sheeted regions.
 vec3 catastropheRegimeColor(int universeIdx, int crossings, float signedRatio2d, bool hitBounceCap) {
   if (hitBounceCap) {
-    return vec3(0.025, 0.028, 0.036);
+    return uThemePal[3];
   }
   if (universeIdx == 0 && crossings == 0) {
-    // Baseline obsidian canvas with subtle violet-slate shading on folded (det J < 0) sheets
-    vec3 flatSheet = vec3(0.032, 0.044, 0.068);
+    vec3 flatSheet = uThemePal[1];
     // Upside-down copy of the same sheet (det J < 0), kept distinct from phase-regime fills.
-    vec3 foldedSheet = vec3(0.24, 0.08, 0.30);
+    vec3 foldedSheet = uThemePal[2];
     return signedRatio2d < 0.0 ? foldedSheet : flatSheet;
   }
   int idx = universeIdx - (universeIdx / 6) * 6;
-  vec3 base;
-  if (idx == 0) base = vec3(0.08, 0.16, 0.24);
-  else if (idx == 1) base = vec3(0.05, 0.20, 0.24);
-  else if (idx == 2) base = vec3(0.24, 0.14, 0.06);
-  else if (idx == 3) base = vec3(0.06, 0.21, 0.14);
-  else if (idx == 4) base = vec3(0.23, 0.08, 0.14);
-  else base = vec3(0.16, 0.12, 0.26);
+  if (idx < 0) idx += 6;
+  vec3 base = uThemePal[4 + idx];
 
   float depthShift = clamp(float(max(crossings - 1, 0)) * 0.12, 0.0, 0.36);
-  vec3 tinted = mix(base, base * 1.45 + vec3(0.04), depthShift);
+  vec3 shiftTarget = uThemeIsDark > 0.5 ? (base * 1.45 + vec3(0.04)) : (base * 0.82);
+  vec3 tinted = mix(base, shiftTarget, depthShift);
   if (signedRatio2d < 0.0) {
-    tinted = mix(tinted, tinted * 1.25 + vec3(0.05, 0.02, 0.05), 0.45);
+    tinted = mix(tinted, uThemePal[2], 0.38);
   }
   return tinted;
 }
@@ -855,9 +854,9 @@ vec3 evalCartesianGrid(
   float axisY = 1.0 - smoothstep(0.65, 1.75, abs(finalXY.y) / axisDeriv.y);
 
   vec3 col = baseCol;
-  col = mix(col, vec3(0.24, 0.48, 0.64), lineX * 0.65);
-  col = mix(col, vec3(0.36, 0.42, 0.68), lineY * 0.58);
-  col = mix(col, vec3(0.58, 0.80, 0.94), max(axisX, axisY) * 0.82);
+  col = mix(col, uThemePal[10], lineX * 0.62);
+  col = mix(col, uThemePal[11], lineY * 0.55);
+  col = mix(col, uThemePal[12], max(axisX, axisY) * 0.82);
   return col;
 }
 
@@ -1086,7 +1085,7 @@ void main() {
       vec2 dStartY = dFdy(startPos.xy);
       float pixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
 
-      vec3 metricBase = vec3(0.030, 0.043, 0.066);
+      vec3 metricBase = uThemePal[1];
       vec3 col = metricBase;
 
       // 1. Reuse flat Cartesian coordinate grid (g_ij = I_2 -> unwarped Euclidean lattice)
@@ -1123,9 +1122,9 @@ void main() {
         float pinDot = 1.0 - smoothstep(pixelWorld * 1.8, pixelWorld * 3.2, r);
         pinAlpha = max(pinRing * 0.9, pinDot);
 
-        col = mix(col, vec3(0.32, 0.78, 0.94), spokeAlpha);
-        col = mix(col, vec3(0.18, 0.88, 0.76), ringAlpha);
-        col = mix(col, vec3(0.98, 0.92, 0.65), pinAlpha);
+        col = mix(col, uThemePal[24], spokeAlpha);
+        col = mix(col, uThemePal[25], ringAlpha);
+        col = mix(col, uThemePal[26], pinAlpha);
       }
 
       /*ISO_METRIC_WRITES*/
@@ -1448,7 +1447,7 @@ void main() {
   if (uDiagnosticMode == 0) {
     vec3 color = sampleUniverse(ray, currentUniverse);
     if (hitBounceCap) {
-      color *= 0.12;
+      color = mix(color, uThemePal[27], 0.86);
     }
     fragColor = vec4(color, 1.0);
     return;
@@ -1518,10 +1517,10 @@ void main() {
 
   vec3 diagCol = regionCol;
   if (!hitBounceCap && topoJump > 1e-4) {
-    diagCol *= 0.65;
+    diagCol = mix(diagCol, uThemePal[27], 0.35);
   }
-  diagCol = mix(diagCol, vec3(1.0, 0.72, 0.18), foldGlow * 0.85);
-  diagCol = mix(diagCol, vec3(1.0, 0.99, 0.92), foldCore);
+  diagCol = mix(diagCol, uThemePal[34], foldGlow * 0.85);
+  diagCol = mix(diagCol, uThemePal[35], foldCore);
 
   fragColor = vec4(diagCol, 1.0);
 }
@@ -1552,13 +1551,12 @@ void clearIsoLayers() {
 const FLAT_CATASTROPHE_SHADE = `
     vec3 col = uCatastropheLayers.w > 0.5
       ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, hitBounceCap)
-      : vec3(0.032, 0.044, 0.068);
+      : uThemePal[1];
 
     // Subtle flow-magnitude undertone when Displacement Vectors layer is active.
-    // Cyan on the flat sheet, violet where the grid has turned over.
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) {
-      vec3 undertone = upsideDown ? vec3(0.09, 0.02, 0.11) : vec3(0.015, 0.065, 0.095);
-      col = mix(col, col + undertone, arrowInfo.y * 0.45);
+      vec3 undertoneTarget = upsideDown ? uThemePal[17] : uThemePal[13];
+      col = mix(col, undertoneTarget, arrowInfo.y * (uThemeIsDark > 0.5 ? 0.12 : 0.09));
     }
 
     // 2. Flat Cartesian Output Grid evaluated directly on finalPos.xy
@@ -1568,15 +1566,14 @@ const FLAT_CATASTROPHE_SHADE = `
 
     // Crisp phase-transition boundary hairline between crossed sheets
     if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
-      col = mix(col, vec3(0.62, 0.92, 0.98), 0.72);
+      col = mix(col, uThemePal[23], 0.72);
     }
 
     // 3. Procedural 2D Base Displacement Vector Field Overlay (from lines at infinity)
-    // Flat sheet arrows stay cyan, other-world rays shift sky-ice, upside-down sheets are violet.
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d && arrowInfo.x > 0.001) {
-      vec3 flatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
-      vec3 otherWorldArrow = mix(vec3(0.32, 0.74, 0.98), vec3(0.88, 0.95, 1.0), arrowInfo.y);
-      vec3 turnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
+      vec3 flatArrow = mix(uThemePal[13], uThemePal[14], arrowInfo.y);
+      vec3 otherWorldArrow = mix(uThemePal[15], uThemePal[16], arrowInfo.y);
+      vec3 turnedArrow = mix(uThemePal[17], uThemePal[18], arrowInfo.y);
       vec3 arrowCol = upsideDown
         ? turnedArrow
         : (currentUniverse > 0 ? otherWorldArrow : flatArrow);
@@ -1585,17 +1582,17 @@ const FLAT_CATASTROPHE_SHADE = `
 
     // 4. Bifurcation Fold Curves (det J = 0)
     if (uCatastropheLayers.z > 0.5) {
-      col = mix(col, vec3(0.98, 0.58, 0.12), foldGlow2d * 0.82);
-      col = mix(col, vec3(1.0, 0.97, 0.88), foldCore2d);
+      col = mix(col, uThemePal[19], foldGlow2d * 0.82);
+      col = mix(col, uThemePal[20], foldCore2d);
     }
 
-    col = mix(col, vec3(0.96, 0.34, 0.55), doorRim * 0.92);
-    col = mix(col, vec3(1.0, 0.90, 0.93), doorCore);
+    col = mix(col, uThemePal[21], doorRim * 0.92);
+    col = mix(col, uThemePal[22], doorCore);
     fragColor = vec4(col, 1.0);
 `;
 
 const ISO_LAYER_WRITES = `
-    vec3 sheetFlat = vec3(0.032, 0.044, 0.068);
+    vec3 sheetFlat = uThemePal[1];
     if (uCatastropheLayers.x > 0.5) {
       sheetFlat = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, sheetFlat);
     }
@@ -1603,7 +1600,7 @@ const ISO_LAYER_WRITES = `
 
     bool baselineSheet = currentUniverse == 0 && crossings == 0 && !hitBounceCap;
     isoFold = vec4(
-      vec3(0.24, 0.08, 0.30),
+      uThemePal[2],
       (uCatastropheLayers.w > 0.5 && baselineSheet && upsideDown) ? 1.0 : 0.0
     );
 
@@ -1612,18 +1609,18 @@ const ISO_LAYER_WRITES = `
       ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, false)
       : vec3(0.0);
     if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
-      roomCol = mix(max(roomCol, vec3(0.02)), vec3(0.62, 0.92, 0.98), 0.85);
+      roomCol = mix(max(roomCol, vec3(0.02)), uThemePal[23], 0.85);
       otherRoom = true;
     }
     isoRoom = vec4(roomCol, otherRoom ? 1.0 : 0.0);
 
     float doorA = max(doorRim * 0.95, doorCore);
-    isoDoor = vec4(mix(vec3(0.96, 0.34, 0.55), vec3(1.0, 0.90, 0.93), clamp(doorCore, 0.0, 1.0)), doorA);
+    isoDoor = vec4(mix(uThemePal[21], uThemePal[22], clamp(doorCore, 0.0, 1.0)), doorA);
 
-    isoCrease = vec4(vec3(1.0, 0.86, 0.42), max(foldGlow2d * 0.9, foldCore2d));
+    isoCrease = vec4(uThemePal[19], max(foldGlow2d * 0.9, foldCore2d));
 
-    vec3 isoFlatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
-    vec3 isoTurnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
+    vec3 isoFlatArrow = mix(uThemePal[13], uThemePal[14], arrowInfo.y);
+    vec3 isoTurnedArrow = mix(uThemePal[17], uThemePal[18], arrowInfo.y);
     float vecA = (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) ? arrowInfo.x : 0.0;
     isoVecFlat = vec4(isoFlatArrow, upsideDown ? 0.0 : vecA);
     isoVecTurn = vec4(isoTurnedArrow, upsideDown ? vecA : 0.0);
@@ -1631,16 +1628,16 @@ const ISO_LAYER_WRITES = `
 `;
 
 const ISO_METRIC_WRITES = `
-vec3 mSheet = vec3(0.030, 0.043, 0.066);
+vec3 mSheet = uThemePal[1];
 if (uCatastropheLayers.x > 0.5) {
   mSheet = evalCartesianGrid(startPos.xy, dStartX, dStartY, uControlGridDensity, mSheet);
 }
 isoFlat = vec4(mSheet, 1.0);
 isoFold = vec4(0.0);
 isoRoom = vec4(0.0);
-isoDoor = vec4(vec3(0.98, 0.92, 0.65), pinAlpha);
-isoCrease = vec4(vec3(0.18, 0.88, 0.76), ringAlpha);
-isoVecFlat = vec4(vec3(0.32, 0.78, 0.94), spokeAlpha);
+isoDoor = vec4(uThemePal[26], pinAlpha);
+isoCrease = vec4(uThemePal[25], ringAlpha);
+isoVecFlat = vec4(uThemePal[24], spokeAlpha);
 isoVecTurn = vec4(0.0);
 `;
 

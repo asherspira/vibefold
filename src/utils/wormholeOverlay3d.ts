@@ -6,6 +6,7 @@ import type {
   WormholeMouthPlacement,
 } from './wormholeMultiverse';
 import { TETRA_LOBE_AXES, type WormholeShapeId } from './wormholeSdf';
+import type { WormholeThemeColors } from './paletteTheme';
 
 function mergeLineGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
   let totalVerts = 0;
@@ -543,6 +544,8 @@ export interface OverlaySyncParams {
   cameraPathPolylines?: ReadonlyArray<ReadonlyArray<readonly [number, number, number]>>;
   /** Optional camera keyframe positions inside the active universe. */
   keyframeMarkers?: readonly OverlayKeyframeMarker[];
+  /** Optional theme palette colors for 3D wireframes, orientation axes, and camera paths. */
+  palette?: WormholeThemeColors['overlay3d'];
 }
 
 /**
@@ -579,13 +582,14 @@ export function syncWormholeOverlayGroup(
     const isSameWormholeOtherEnd =
       params.selectedWormholeId === wh.id && params.selectedEnd && params.selectedEnd !== end;
 
+    const pal = params.palette;
     const color = isOverlapping
-      ? 0xfb7185 // Rose warning
+      ? (pal?.overlap ?? 0xfb7185) // Rose warning
       : isSelected
-        ? 0xf0abfc // Bright fuchsia selected
+        ? (pal?.selected ?? 0xf0abfc) // Bright fuchsia selected
         : isSameWormholeOtherEnd
-          ? 0xc084fc // Soft violet partner mouth in same universe
-          : 0x38bdf8; // Calm cyan
+          ? (pal?.partner ?? 0xc084fc) // Soft violet partner mouth in same universe
+          : (pal?.normal ?? 0x38bdf8); // Calm cyan
 
     const opacity = isOverlapping ? 0.92 : isSelected ? 0.85 : isSameWormholeOtherEnd ? 0.65 : 0.42;
 
@@ -619,7 +623,11 @@ export function syncWormholeOverlayGroup(
     // Local orientation arrow scaled to uniform radius so it's readable without distortion
     const axisGeo = createOrientationAxisGeometry();
     const axisMat = new THREE.LineBasicMaterial({
-      color: isOverlapping ? 0xfda4af : isSelected ? 0xfef08a : 0x94a3b8,
+      color: isOverlapping
+        ? (pal?.axisOverlap ?? 0xfda4af)
+        : isSelected
+          ? (pal?.axisSelected ?? 0xfef08a)
+          : (pal?.axisNormal ?? 0x94a3b8),
       transparent: true,
       opacity: isSelected || isOverlapping ? 0.9 : 0.45,
       depthTest: false,
@@ -656,7 +664,7 @@ export function syncWormholeOverlayGroup(
       const lineGeo = new THREE.BufferGeometry();
       lineGeo.setAttribute('position', new THREE.BufferAttribute(flat, 3));
       const lineMat = new THREE.LineBasicMaterial({
-        color: 0xfacc15,
+        color: params.palette?.cameraPath ?? 0xfacc15,
         transparent: true,
         opacity: 0.85,
         depthTest: false,
@@ -674,7 +682,11 @@ export function syncWormholeOverlayGroup(
       const oct = new THREE.OctahedronGeometry(0.16, 0);
       const edges = new THREE.EdgesGeometry(oct, 5);
       oct.dispose();
-      const color = marker.isStart ? 0x34d399 : marker.isEnd ? 0xf472b6 : 0xfacc15;
+      const color = marker.isStart
+        ? (params.palette?.keyframeStart ?? 0x34d399)
+        : marker.isEnd
+          ? (params.palette?.keyframeEnd ?? 0xf472b6)
+          : (params.palette?.keyframeMid ?? 0xfacc15);
       const mat = new THREE.LineBasicMaterial({
         color,
         transparent: true,
