@@ -115,8 +115,10 @@ import {
   type MathTelemetrySample,
 } from '../utils/catastropheMetric';
 import {
+  DEFAULT_ISO_LAYER_VISIBILITY,
   ISO_GAP_CSS_PX,
   ISO_LAYERS,
+  isoLayerVisibilityMask,
   isometricLayerAnchor,
   isometricScale,
   isometricSourcePixel,
@@ -486,6 +488,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [catastropheProbe, setCatastropheProbe] = useState<CatastropheProbeSample | null>(null);
   const [catastropheIso, setCatastropheIso] = useState(false);
   const catastropheIsoRef = useRef(false);
+  const [isoLayerVisible, setIsoLayerVisible] = useState<boolean[]>(() => [
+    ...DEFAULT_ISO_LAYER_VISIBILITY,
+  ]);
+  const isoLayerVisibleRef = useRef<boolean[]>(isoLayerVisible);
   const [metricState, setMetricState] = useState<CatastropheMetricState>(() =>
     createDefaultMetricState()
   );
@@ -611,6 +617,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
   appModeRef.current = appMode;
   catastropheIsoRef.current = catastropheIso;
+  isoLayerVisibleRef.current = isoLayerVisible;
   metricStateRef.current = metricState;
   mathHudOpenRef.current = mathHudOpen;
   mathCursorStickyRef.current = mathCursorSticky;
@@ -849,6 +856,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uResolution: { value: new THREE.Vector2(1, 1) },
       uGap: { value: ISO_GAP_CSS_PX },
       uScale: { value: 0.5 },
+      uLayerMask: { value: isoLayerVisibilityMask(DEFAULT_ISO_LAYER_VISIBILITY) },
       uLayer0: { value: isoTarget.textures[1] },
       uLayer1: { value: isoTarget.textures[2] },
       uLayer2: { value: isoTarget.textures[3] },
@@ -968,7 +976,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       let lx = clientX - rect.left;
       let ly = clientY - rect.top;
       if (catastropheIsoRef.current && appModeRef.current === 'catastrophe') {
-        const hit = isometricSourcePixel(lx, ly, w, h);
+        const hit = isometricSourcePixel(lx, ly, w, h, isoLayerVisibleRef.current);
         if (!hit) return null;
         lx = hit.x;
         ly = hit.yTop;
@@ -3082,6 +3090,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         isoUniforms.uResolution.value.set(width, height);
         isoUniforms.uGap.value = gap;
         isoUniforms.uScale.value = isometricScale(width, height, gap);
+        isoUniforms.uLayerMask.value = isoLayerVisibilityMask(isoLayerVisibleRef.current);
         renderer.setRenderTarget(isoTarget);
         renderer.clear();
         renderer.render(quadScene, quadCamera);
@@ -5490,10 +5499,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             const { width: vw, height: vh } = catastropheViewportSize;
             const { cornerX, cornerY } = isometricLayerAnchor(layerIndex, vw, vh);
             const roomOnRight = vw - cornerX;
-            const tuckRight = roomOnRight < 205;
+            const tuckRight = roomOnRight < 224;
             const leaderLen = tuckRight ? 10 : 18;
-            const labelLeft = tuckRight ? Math.max(16, vw - 208) : cornerX + leaderLen + 4;
+            const labelLeft = tuckRight ? Math.max(16, vw - 228) : cornerX + leaderLen + 4;
             const clampedY = Math.max(18, Math.min(vh - 18, cornerY));
+            const isVisible = isoLayerVisible[layerIndex] !== false;
             return (
               <React.Fragment key={layer.id}>
                 {/* Corner registration dot + horizontal leader line touching the actual sheet */}
@@ -5507,44 +5517,95 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     x2={tuckRight ? labelLeft - 2 : cornerX + leaderLen}
                     y2={clampedY}
                     stroke={layer.color}
-                    strokeOpacity={0.75}
-                    strokeWidth={1.15}
+                    strokeOpacity={isVisible ? 0.75 : 0.28}
+                    strokeWidth={isVisible ? 1.15 : 1}
+                    strokeDasharray={isVisible ? undefined : '3 3'}
                   />
                   <circle
                     cx={cornerX}
                     cy={clampedY}
                     r={2.5}
-                    fill={layer.color}
+                    fill={isVisible ? layer.color : 'none'}
+                    stroke={layer.color}
+                    strokeOpacity={isVisible ? 1 : 0.45}
+                    strokeWidth={isVisible ? 0 : 1.1}
                   />
                 </svg>
 
-                {/* Inline callout anchored directly beside this plane */}
-                <div
+                {/* Interactive inline toggle anchored directly beside this plane */}
+                <button
+                  type="button"
+                  aria-pressed={isVisible}
+                  aria-label={`${isVisible ? 'Hide' : 'Show'} ${layer.label} layer`}
+                  title={`${isVisible ? 'Click to hide' : 'Click to show'} "${layer.label}" · Double-click to solo`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    setIsoLayerVisible((prev) => {
+                      const next = [...prev];
+                      next[layerIndex] = prev[layerIndex] === false;
+                      isoLayerVisibleRef.current = next;
+                      dirtyRef.current = true;
+                      return next;
+                    });
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setIsoLayerVisible((prev) => {
+                      const isOnlyThisVisible = prev.every(
+                        (v, idx) => (idx === layerIndex ? v : !v)
+                      );
+                      const next = isOnlyThisVisible
+                        ? ISO_LAYERS.map(() => true)
+                        : ISO_LAYERS.map((_, idx) => idx === layerIndex);
+                      isoLayerVisibleRef.current = next;
+                      dirtyRef.current = true;
+                      return next;
+                    });
+                  }}
                   style={{
                     left: `${labelLeft}px`,
                     top: `${clampedY}px`,
                     transform: 'translateY(-50%)',
                   }}
-                  className={`absolute flex max-w-[204px] items-center gap-1.5 rounded border px-1.5 py-0.5 leading-tight ${
-                    tuckRight
-                      ? 'border-slate-700/80 bg-[#080c14]/88 backdrop-blur-[2px]'
-                      : 'border-slate-800/70 bg-[#080c14]/72'
+                  className={`pointer-events-auto absolute flex max-w-[222px] cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 text-left leading-tight transition ${
+                    isVisible
+                      ? tuckRight
+                        ? 'border-slate-700/85 bg-[#080c14]/90 backdrop-blur-[2px] hover:border-slate-500'
+                        : 'border-slate-800/80 bg-[#080c14]/78 hover:border-slate-600 hover:bg-[#080c14]/92'
+                      : 'border-slate-800/50 bg-[#080c14]/55 opacity-55 hover:border-slate-700 hover:opacity-85'
                   }`}
                 >
                   <span
-                    className="h-2 w-2 shrink-0 rounded-sm"
-                    style={{ backgroundColor: layer.color }}
+                    className="h-2 w-2 shrink-0 rounded-sm transition"
+                    style={
+                      isVisible
+                        ? { backgroundColor: layer.color }
+                        : { border: `1.5px solid ${layer.color}`, backgroundColor: 'transparent' }
+                    }
                   />
-                  <div className="min-w-0">
-                    <div className="flex items-baseline gap-1 font-mono text-[9.5px] font-semibold text-slate-100">
-                      <span className="text-slate-500">{layerIndex + 1}</span>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={`flex items-baseline gap-1 font-mono text-[9.5px] font-semibold ${
+                        isVisible ? 'text-slate-100' : 'text-slate-500 line-through'
+                      }`}
+                    >
+                      <span className="text-slate-500 no-underline">{layerIndex + 1}</span>
                       <span className="truncate">{layer.label}</span>
                     </div>
-                    <div className="truncate font-mono text-[8.5px] text-slate-400">
+                    <div
+                      className={`truncate font-mono text-[8.5px] ${
+                        isVisible ? 'text-slate-400' : 'text-slate-600'
+                      }`}
+                    >
                       {layer.description}
                     </div>
                   </div>
-                </div>
+                  {isVisible ? (
+                    <Eye className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
+                  ) : (
+                    <EyeOff className="h-3 w-3 shrink-0 text-slate-600" aria-hidden="true" />
+                  )}
+                </button>
               </React.Fragment>
             );
           })}
@@ -5643,35 +5704,74 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           </button>
         </div>
         {isCatastropheMode && (
-          <button
-            type="button"
-            aria-label="Isometric layers"
-            aria-pressed={catastropheIso}
-            title="Lift each sheet onto its own plane, about one centimeter apart"
-            onClick={() => {
-              catastropheIsoRef.current = !catastropheIsoRef.current;
-              setCatastropheIso(catastropheIsoRef.current);
-              dirtyRef.current = true;
-            }}
-            className={`flex h-8 w-8 items-center justify-center rounded border bg-[#080c14]/85 backdrop-blur-sm transition-all ${
-              catastropheIso
-                ? 'border-cyan-400/80 text-cyan-100 opacity-100'
-                : 'border-slate-700/70 text-slate-400 opacity-70 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
-            }`}
-          >
-            <svg
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.2"
-              className="h-4 w-4"
-              aria-hidden="true"
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Isometric layers"
+              aria-pressed={catastropheIso}
+              title="Lift each sheet onto its own plane, about one centimeter apart"
+              onClick={() => {
+                catastropheIsoRef.current = !catastropheIsoRef.current;
+                setCatastropheIso(catastropheIsoRef.current);
+                dirtyRef.current = true;
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded border bg-[#080c14]/85 backdrop-blur-sm transition-all ${
+                catastropheIso
+                  ? 'border-cyan-400/80 text-cyan-100 opacity-100'
+                  : 'border-slate-700/70 text-slate-400 opacity-70 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
+              }`}
             >
-              <path d="M3 11.5 L8 14 L13 11.5 L8 9 Z" />
-              <path d="M3 8 L8 10.5 L13 8 L8 5.5 Z" />
-              <path d="M3 4.5 L8 7 L13 4.5 L8 2 Z" />
-            </svg>
-          </button>
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                className="h-4 w-4"
+                aria-hidden="true"
+              >
+                <path d="M3 11.5 L8 14 L13 11.5 L8 9 Z" />
+                <path d="M3 8 L8 10.5 L13 8 L8 5.5 Z" />
+                <path d="M3 4.5 L8 7 L13 4.5 L8 2 Z" />
+              </svg>
+            </button>
+            {catastropheIso && (
+              <div
+                aria-label="Isometric layer visibility controls"
+                className="flex h-8 items-center gap-1.5 rounded border border-slate-700/80 bg-[#080c14]/88 px-2 font-mono text-[10px] text-slate-300 backdrop-blur-sm"
+              >
+                <span className="tabular-nums text-cyan-200/90">
+                  {isoLayerVisible.filter(Boolean).length}/{ISO_LAYERS.length}
+                </span>
+                <span className="text-slate-700">|</span>
+                <button
+                  type="button"
+                  disabled={isoLayerVisible.every(Boolean)}
+                  onClick={() => {
+                    const next = ISO_LAYERS.map(() => true);
+                    isoLayerVisibleRef.current = next;
+                    setIsoLayerVisible(next);
+                    dirtyRef.current = true;
+                  }}
+                  className="text-slate-300 transition hover:text-cyan-200 disabled:cursor-default disabled:text-slate-600"
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  disabled={isoLayerVisible.every((v) => !v)}
+                  onClick={() => {
+                    const next = ISO_LAYERS.map(() => false);
+                    isoLayerVisibleRef.current = next;
+                    setIsoLayerVisible(next);
+                    dirtyRef.current = true;
+                  }}
+                  className="text-slate-400 transition hover:text-slate-100 disabled:cursor-default disabled:text-slate-600"
+                >
+                  None
+                </button>
+              </div>
+            )}
+          </div>
         )}
         </div>
       )}

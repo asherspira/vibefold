@@ -11,6 +11,43 @@
 // is an orientation-preserving SO(3) transition (det = +1) that keeps world +Y
 // upright across the threshold instead of flipping the far sky upside down.
 
+import { buildGlslLibrary } from 'sdf-core';
+
+const SDF_CORE_GLSL = buildGlslLibrary({
+  primitives: [
+    'sphere',
+    'box',
+    'roundedBox',
+    'torus',
+    'capsule',
+    'cylinder',
+    'cappedCone',
+    'octahedron',
+    'hemisphere',
+    'cutSphere',
+    'cutHollowSphere',
+    'tube',
+    'cappedTorus',
+    'roundCone',
+    'roundedCylinder',
+    'boxFrame',
+    'hexPrism',
+    'triPrism',
+    'pyramid',
+    'link',
+    'solidAngle',
+    'bicone',
+    'deathStar',
+    'rhombicPrism',
+    'starPrism',
+    'facetedGem',
+    'spurGear',
+    'supertoroid',
+  ],
+  operations: true,
+  falloff: false,
+});
+
 export const WORMHOLE_VERTEX_SHADER = /* glsl */ `
 void main() {
   // Fullscreen triangle vertices are already in clip space. Bypass the camera
@@ -141,65 +178,24 @@ MouthParams fetchMouth(int mIdx) {
   return m;
 }
 
+// Core primitives and CSG operations sourced directly from asherspira/sdf-core (Y-UP-RH).
 // Proportions match wormholeSdf.ts. Each field is XY-plane symmetric: f(x, y, -z) = f(x, y, z).
-float sdBox(vec3 p, vec3 b) {
-  vec3 q = abs(p) - b;
-  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+${SDF_CORE_GLSL}
+
+// Proper rotation (+90 deg about +X) matching sdf-core's yUpToZUp: maps Y-axis primitives to Z-facing throats.
+vec3 yUpToZUp(vec3 p) {
+  return vec3(p.x, -p.z, p.y);
 }
 
-float sdCappedCylinder(vec3 p, float h, float r) {
-  vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, h);
-  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
-}
-
-float sdTorus(vec3 p, float major, float minor) {
-  return length(vec2(length(p.xy) - major, p.z)) - minor;
-}
-
-float sdOctahedron(vec3 p, float s) {
-  p = abs(p);
-  float m = p.x + p.y + p.z - s;
-  vec3 q;
-  if (3.0 * p.x < m) q = p.xyz;
-  else if (3.0 * p.y < m) q = p.yzx;
-  else if (3.0 * p.z < m) q = p.zxy;
-  else return m * 0.57735026919;
-  float k = clamp(0.5 * (q.z - q.y + s), 0.0, s);
-  return length(vec3(q.x, q.y - s + k, q.z - k));
-}
-
-float distToSegment(vec2 p, vec2 a, vec2 b) {
-  vec2 ab = b - a;
-  float denom = dot(ab, ab);
-  float t = denom > 0.0 ? clamp(dot(p - a, ab) / denom, 0.0, 1.0) : 0.0;
-  return length(p - a - ab * t);
-}
-
-float sdBicone(vec3 p, float h, float r) {
-  float rho = length(p.xz);
-  vec2 q = vec2(rho, p.y);
-  float d = min(
-    distToSegment(q, vec2(0.0, h), vec2(r, 0.0)),
-    distToSegment(q, vec2(0.0, -h), vec2(r, 0.0))
-  );
-  float limit = r * (1.0 - abs(p.y) / h);
-  return (abs(p.y) <= h && rho <= limit) ? -d : d;
-}
-
+// Single teardrop lobe delegated directly to sdf-core's sdRoundCone along unit axis.
 float sdTetraLobe(vec3 p, vec3 axis, float y1, float y2, float r1, float r2) {
   float proj = dot(p, axis);
   float rho = length(p - axis * proj);
-  float h = y2 - y1;
-  float qy = proj - y1;
-  float b = (r1 - r2) / h;
-  float a = sqrt(max(1.0 - b * b, 0.0));
-  float k = -rho * b + qy * a;
-  if (k < 0.0) return length(vec2(rho, qy)) - r1;
-  if (k > a * h) return length(vec2(rho, qy - h)) - r2;
-  return rho * a + qy * b - r1;
+  float midY = 0.5 * (y1 + y2);
+  return sdRoundCone(vec3(rho, proj - midY, 0.0), r1, r2, y2 - y1);
 }
 
-// 3D equipotential surface of four separate teardrop lobes with exact tetrahedral symmetry
+// 6. 3D equipotential surface of four separate teardrop lobes with exact tetrahedral symmetry
 // aligned to preserve f(x, y, -z) = f(x, y, z) portal gluing.
 float sdTetraEquipotential(vec3 p, float radius) {
   const float S23 = 0.81649658093; // sqrt(2/3)
@@ -224,212 +220,7 @@ float sdTetraEquipotential(vec3 p, float radius) {
   return m - log(sum) / beta;
 }
 
-float sd2(vec2 d) {
-  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
-}
-
-float sd3(vec3 d) {
-  return length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0);
-}
-
-// 7. Tube / hollow cylinder / washer (exact, bore along Z)
-float sdTubeZ(vec3 p, float R, float t, float h) {
-  return sd2(vec2(abs(length(p.xy) - R) - t * 0.5, abs(p.z) - h));
-}
-
-// 8. Capped torus / open ring (exact, hole along Z)
-float sdCappedTorusZ(vec3 p, vec2 sc, float ra, float rb) {
-  float ax = abs(p.x);
-  float k = (sc.y * ax > sc.x * p.y) ? (ax * sc.x + p.y * sc.y) : length(vec2(ax, p.y));
-  return sqrt(max(0.0, dot(p, p) + ra * ra - 2.0 * ra * k)) - rb;
-}
-
-// 9. Chain link (exact, hole along Z)
-float sdChainLinkZ(vec3 p, float le, float r1, float r2) {
-  vec3 q = vec3(p.x, max(abs(p.y) - le, 0.0), p.z);
-  return length(vec2(length(q.xy) - r1, q.z)) - r2;
-}
-
-// 10 & 11. Cut sphere / hemisphere (exact, keeps y >= h)
-float sdCutSphere(vec3 p, float r, float h) {
-  float rho = length(p.xz);
-  float w = sqrt(max(r * r - h * h, 0.0));
-  float s = max((h - r) * rho * rho + w * w * (h + r - 2.0 * p.y), h * rho - w * p.y);
-  if (s < 0.0) return length(vec2(rho, p.y)) - r;
-  return (rho < w) ? (h - p.y) : length(vec2(rho - w, p.y - h));
-}
-
-// 12. Cut hollow sphere / bowl (exact, keeps y <= h, upward-opening bowl)
-float sdCutHollowSphere(vec3 p, float r, float h, float t) {
-  float rho = length(p.xz);
-  float w = sqrt(max(r * r - h * h, 0.0));
-  float d = (h * rho < w * p.y)
-    ? length(vec2(rho - w, p.y - h))
-    : abs(length(vec2(rho, p.y)) - r);
-  return d - t;
-}
-
-// 13. Death Star / boolean bowl (exact, X-axis crater preserving z -> -z symmetry)
-float sdDeathStarX(vec3 p, float ra, float rb, float d) {
-  float a = (ra * ra - rb * rb + d * d) / (2.0 * d);
-  float b = sqrt(max(ra * ra - a * a, 0.0));
-  vec2 q = vec2(p.x, length(p.yz));
-  if (q.x * b - q.y * a > d * max(b - q.y, 0.0)) {
-    return length(q - vec2(a, b));
-  }
-  return max(length(q) - ra, -(length(q - vec2(d, 0.0)) - rb));
-}
-
-// 14. Solid angle / cone sector (exact, aperture along +Y)
-float sdSolidAngle(vec3 p, vec2 c, float ra) {
-  float rho = length(p.xz);
-  vec2 q = vec2(rho, p.y);
-  float l = length(q) - ra;
-  float proj = clamp(dot(q, c), 0.0, ra);
-  float m = length(q - c * proj);
-  float s = c.y * rho - c.x * p.y;
-  float sgn = s > 0.0 ? 1.0 : (s < 0.0 ? -1.0 : 0.0);
-  return max(l, m * sgn);
-}
-
-// 15. Capsule / pill (exact, along Y)
-float sdCapsuleY(vec3 p, float h, float r) {
-  p.y -= clamp(p.y, -h, h);
-  return length(p) - r;
-}
-
-// 17. Capped cone / frustum (exact, IQ sdCappedCone along Y)
-float sdCappedConeY(vec3 p, float h, float r1, float r2) {
-  vec2 q = vec2(length(p.xz), p.y);
-  vec2 k1 = vec2(r2, h);
-  vec2 k2 = vec2(r2 - r1, 2.0 * h);
-  vec2 ca = vec2(q.x - min(q.x, (q.y < 0.0) ? r1 : r2), abs(q.y) - h);
-  vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
-  float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
-  return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
-}
-
-// 18. Rounded cylinder (exact, along Y)
-float sdRoundedCylinderY(vec3 p, float ra, float rb, float h) {
-  return sd2(vec2(length(p.xz) - ra + rb, abs(p.y) - h + rb)) - rb;
-}
-
-// 19. Round box (exact)
-float sdRoundBox(vec3 p, vec3 b, float rad) {
-  return sdBox(p, b - vec3(rad)) - rad;
-}
-
-// 20. Box frame (exact, IQ sdBoxFrame)
-float sdBoxFrame(vec3 p, vec3 b, float e) {
-  vec3 a = abs(p) - b;
-  vec3 q = abs(a + e) - e;
-  return min(min(sd3(vec3(a.x, q.y, q.z)), sd3(vec3(q.x, a.y, q.z))), sd3(vec3(q.x, q.y, a.z)));
-}
-
-// 21. Hexagonal prism (exact, IQ sdHexPrism extruded along Z)
-float sdHexPrismZ(vec3 p, float hx, float hz) {
-  const vec3 k = vec3(-0.86602540378, 0.5, 0.57735026919);
-  vec3 a = abs(p);
-  a.xy -= 2.0 * min(dot(k.xy, a.xy), 0.0) * k.xy;
-  float clampedX = clamp(a.x, -k.z * hx, k.z * hx);
-  float sgn = (a.y >= hx) ? 1.0 : -1.0;
-  float d1 = length(vec2(a.x - clampedX, a.y - hx)) * sgn;
-  return sd2(vec2(d1, a.z - hz));
-}
-
-// 22. Equilateral triangular prism (exact, extruded along Z)
-float sdTriPrismZ(vec3 p, float r, float hz) {
-  const float k = 1.73205080757;
-  vec2 q = vec2(abs(p.x) - r, p.y + r / k);
-  if (q.x + k * q.y > 0.0) {
-    q = vec2(q.x - k * q.y, -k * q.x - q.y) * 0.5;
-  }
-  q.x -= clamp(q.x, -2.0 * r, 0.0);
-  float d2 = length(q) * (q.y > 0.0 ? -1.0 : 1.0);
-  return sd2(vec2(d2, abs(p.z) - hz));
-}
-
-// 23. Rhombic prism (exact, IQ sdRhombus diamond in XY extruded along Z)
-float sdRhombicPrismZ(vec3 p, float la, float lb, float hz, float ra) {
-  vec3 a = abs(p);
-  float ndotVal = la * (la - 2.0 * a.x) - lb * (lb - 2.0 * a.y);
-  float f = clamp(ndotVal / (la * la + lb * lb), -1.0, 1.0);
-  float sgn = (a.x * lb + a.y * la - la * lb >= 0.0) ? 1.0 : -1.0;
-  float d1 = length(vec2(a.x - 0.5 * la * (1.0 - f), a.y - 0.5 * lb * (1.0 + f))) * sgn - ra;
-  return sd2(vec2(d1, a.z - hz));
-}
-
-// 24. Star prism (exact, IQ sdStar extruded along Z)
-float sdStarPrismZ(vec3 p, float r, float n, float m, float hz) {
-  float an = PI / n;
-  float en = PI / m;
-  vec2 acs = vec2(cos(an), sin(an));
-  vec2 ecs = vec2(cos(en), sin(en));
-  float len = length(p.xy);
-  float ang = (len > 1e-6) ? atan(p.x, p.y) : 0.0;
-  float bn = mod(ang, 2.0 * an) - an;
-  vec2 q = len * vec2(cos(bn), abs(sin(bn))) - r * acs;
-  q += ecs * clamp(-dot(q, ecs), 0.0, r * acs.y / ecs.y);
-  float d2 = length(q) * (q.x >= 0.0 ? 1.0 : -1.0);
-  return sd2(vec2(d2, abs(p.z) - hz));
-}
-
-// 25. Square pyramid (exact, IQ sdPyramid scaled by baseScale and centered in Y)
-float sdSquarePyramid(vec3 p, float baseScale, float hNorm) {
-  vec3 q0 = p / baseScale;
-  q0.y += 0.42 * hNorm;
-  float m2 = hNorm * hNorm + 0.25;
-  vec2 xz = abs(q0.xz);
-  xz = (xz.y > xz.x) ? xz.yx : xz.xy;
-  xz -= 0.5;
-  vec3 q = vec3(xz.y, hNorm * q0.y - 0.5 * xz.x, hNorm * xz.x + 0.5 * q0.y);
-  float s = max(-q.x, 0.0);
-  float t = clamp((q.y - 0.5 * xz.y) / (m2 + 0.25), 0.0, 1.0);
-  float a = m2 * (q.x + s) * (q.x + s) + q.y * q.y;
-  float b = m2 * (q.x + 0.5 * t) * (q.x + 0.5 * t) + (q.y - m2 * t) * (q.y - m2 * t);
-  float d2 = (min(q.y, -q.x * m2 - q.y * 0.5) > 0.0) ? 0.0 : min(a, b);
-  float sgn = (max(q.z, -q0.y) >= 0.0) ? 1.0 : -1.0;
-  return baseScale * sqrt((d2 + q.z * q.z) / m2) * sgn;
-}
-
-// 26. Supertoroid (strictly 1-Lipschitz implicit bound for 0 < n1, n2 <= 1, hole along Z)
-float sdSupertoroidZ(vec3 p, float R, float rt, float n1, float n2) {
-  float p1 = 2.0 / n1;
-  float p2 = 2.0 / n2;
-  float ax = max(abs(p.x), 1e-6);
-  float ay = max(abs(p.y), 1e-6);
-  float rhoE = pow(pow(ax, p1) + pow(ay, p1), n1 * 0.5);
-  float u = max(abs(rhoE - R) / rt, 1e-6);
-  float v = max(abs(p.z) / rt, 1e-6);
-  float g = pow(pow(u, p2) + pow(v, p2), n2 * 0.5);
-  return (g - 1.0) * rt;
-}
-
-// 27. Faceted gem / brilliant-cut diamond (strictly 1-Lipschitz bound, N=8 segments)
-float sdFacetedGem(vec3 p, float r) {
-  const float N = 8.0;
-  float sector = PI2 / N;
-  float halfSector = PI / N;
-  float y = p.y + 0.25 * r;
-  float rho = length(p.xz);
-  float theta = (rho > 1e-6) ? atan(abs(p.z), p.x) : 0.0;
-  float thetaP = mod(theta + halfSector, sector) - halfSector;
-  float u = rho * cos(thetaP);
-
-  float g = 1.05 * r;
-  float t = 0.58 * r;
-  float c = 0.38 * r;
-  float pDepth = 0.92 * r;
-  float lc = length(vec2(c, g - t));
-  float lp = length(vec2(pDepth, g));
-
-  float dTable = y - c;
-  float dCrown = (c * u + (g - t) * y - c * g) / lc;
-  float dPavilion = (pDepth * u - g * y - pDepth * g) / lp;
-  return max(dTable, max(dCrown, dPavilion));
-}
-
-// 28. Step pyramid / 5-tier ziggurat (exact outside, strictly 1-Lipschitz)
+// 28. Step pyramid / 5-tier ziggurat composed from sdf-core sdBox + opUnion.
 float sdStepPyramid(vec3 p, float r) {
   float hStep = 0.16 * r;
   float baseY = -0.8 * r;
@@ -438,141 +229,112 @@ float sdStepPyramid(vec3 p, float r) {
     float fi = float(i);
     float w = (1.15 - fi * 0.2) * r;
     float cy = baseY + (2.0 * fi + 1.0) * hStep;
-    d = min(d, sdBox(vec3(p.x, p.y - cy, p.z), vec3(w, hStep, w)));
+    d = opUnion(d, sdBox(vec3(p.x, p.y - cy, p.z), vec3(w, hStep, w)));
   }
   return d;
 }
 
-// Helper: exact capped cylinder segment lying in the XY plane (z=0), preserving z -> -z symmetry.
+// Helper: exact capped cylinder segment lying in the XY plane (z=0), delegated to sdf-core sdCylinder.
 float sdCappedCylSegmentXY(vec3 p, vec2 a, vec2 b, float rad) {
   vec2 ba = b - a;
   float len = length(ba);
-  if (len < 1e-6) return length(p - vec3(a, 0.0)) - rad;
+  if (len < 1e-6) return sdSphere(p - vec3(a, 0.0), rad);
   vec2 u = ba / len;
   float halfLen = len * 0.5;
   vec2 m = p.xy - (a + b) * 0.5;
   float axial = dot(m, u);
   float perpXY = m.x * (-u.y) + m.y * u.x;
-  float radial = length(vec2(perpXY, p.z));
-  return sd2(vec2(radial - rad, abs(axial) - halfLen));
+  return sdCylinder(vec3(perpXY, axial, p.z), rad, halfLen);
 }
 
-// 29. Hollow pipe elbow (90-degree L-joint in XY plane)
+// 29. Hollow pipe elbow (90-degree L-joint in XY plane, composed via sdf-core)
 float sdPipeElbowXY(vec3 p, float r) {
   float L = 1.2 * r;
   float rOut = 0.42 * r;
   float rIn = 0.27 * r;
   float ext = 0.2 * r;
   vec3 o = vec3(p.x + 0.25 * r, p.y + 0.25 * r, p.z);
-  float outer = min(
-    min(sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(0.0, 0.0), rOut),
-        sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)),
-    length(o) - rOut
+  float outer = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(0.0, 0.0), rOut),
+      sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)
+    ),
+    sdSphere(o, rOut)
   );
-  float inner = min(
-    min(sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(0.0, 0.0), rIn),
-        sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)),
-    length(o) - rIn
+  float inner = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(0.0, 0.0), rIn),
+      sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)
+    ),
+    sdSphere(o, rIn)
   );
-  return max(outer, -inner);
+  return opSubtraction(outer, inner);
 }
 
-// 30. Hollow pipe T-joint (in XY plane)
+// 30. Hollow pipe T-joint (in XY plane, composed via sdf-core)
 float sdPipeTeeXY(vec3 p, float r) {
   float L = 1.2 * r;
   float rOut = 0.40 * r;
   float rIn = 0.25 * r;
   float ext = 0.2 * r;
   vec3 o = vec3(p.x, p.y + 0.22 * r, p.z);
-  float outer = min(
+  float outer = opUnion(
     sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(L, 0.0), rOut),
     sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)
   );
-  float inner = min(
+  float inner = opUnion(
     sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(L + ext, 0.0), rIn),
     sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)
   );
-  return max(outer, -inner);
+  return opSubtraction(outer, inner);
 }
 
-// 31. Hollow pipe Y-joint (in XY plane)
+// 31. Hollow pipe Y-joint (in XY plane, composed via sdf-core)
 float sdPipeYXY(vec3 p, float r) {
   float L = 1.18 * r;
   float rOut = 0.38 * r;
   float rIn = 0.23 * r;
   float ext = 0.2 * r;
   const float c45 = 0.70710678119;
-  float outer = min(
-    min(sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, 0.0), rOut),
-        sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(L * c45, L * c45), rOut)),
-    min(sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-L * c45, L * c45), rOut),
-        length(p) - rOut)
+  float outer = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, 0.0), rOut),
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(L * c45, L * c45), rOut)
+    ),
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-L * c45, L * c45), rOut),
+      sdSphere(p, rOut)
+    )
   );
   float Lext = (L + ext) * c45;
-  float inner = min(
-    min(sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, 0.0), rIn),
-        sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(Lext, Lext), rIn)),
-    min(sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-Lext, Lext), rIn),
-        length(p) - rIn)
+  float inner = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, 0.0), rIn),
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(Lext, Lext), rIn)
+    ),
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-Lext, Lext), rIn),
+      sdSphere(p, rIn)
+    )
   );
-  return max(outer, -inner);
+  return opSubtraction(outer, inner);
 }
 
-// 32. Hollow pipe cross (4-way junction in XY plane)
+// 32. Hollow pipe cross (4-way junction in XY plane, composed via sdf-core)
 float sdPipeCrossXY(vec3 p, float r) {
   float L = 1.2 * r;
   float rOut = 0.38 * r;
   float rIn = 0.23 * r;
   float ext = 0.2 * r;
-  float outer = min(
+  float outer = opUnion(
     sdCappedCylSegmentXY(p, vec2(-L, 0.0), vec2(L, 0.0), rOut),
     sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, L), rOut)
   );
-  float inner = min(
+  float inner = opUnion(
     sdCappedCylSegmentXY(p, vec2(-L - ext, 0.0), vec2(L + ext, 0.0), rIn),
     sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, L + ext), rIn)
   );
-  return max(outer, -inner);
-}
-
-// Exact 2D isosceles trapezoid SDF (IQ sdTrapezoid)
-float sdTrapezoid2D(vec2 p, float r1, float r2, float he) {
-  float ax = abs(p.x);
-  vec2 ca = vec2(ax - min(ax, (p.y < 0.0) ? r1 : r2), abs(p.y) - he);
-  vec2 k1 = vec2(r2, he);
-  vec2 k2 = vec2(r2 - r1, 2.0 * he);
-  vec2 q = vec2(ax, p.y);
-  vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
-  float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
-  return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
-}
-
-// 33. Spur gear (polar-folded root cylinder + trapezoidal teeth + central bore, extruded along Z)
-float sdGearZ(vec3 p, float r) {
-  const float N = 10.0;
-  float sector = PI2 / N;
-  float halfSector = PI / N;
-  float rho = length(p.xy);
-  float angle = (rho > 1e-6) ? atan(p.y, p.x) : 0.0;
-  float an = mod(angle + halfSector, sector) - halfSector;
-  float u = rho * cos(an);
-  float v = abs(rho * sin(an));
-
-  float rRoot = 0.74 * r;
-  float rTip = 1.06 * r;
-  float rBore = 0.30 * r;
-  float hz = 0.28 * r;
-
-  float uBase = rRoot - 0.06 * r;
-  float uMid = (uBase + rTip) * 0.5;
-  float toothHalfH = (rTip - uBase) * 0.5;
-  float w1 = 0.14 * r;
-  float w2 = 0.072 * r;
-
-  float dRoot = rho - rRoot;
-  float dTooth = sdTrapezoid2D(vec2(v, u - uMid), w1, w2, toothHalfH);
-  float d2 = max(min(dRoot, dTooth), rBore - rho);
-  return sd2(vec2(d2, abs(p.z) - hz));
+  return opSubtraction(outer, inner);
 }
 
 float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
@@ -582,39 +344,42 @@ float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
   vec3 q = p / s;
   float sMin = min(s.x, min(s.y, s.z));
   switch (shape) {
-    case 2: return sMin * sdCappedCylinder(q, 1.45 * r, 0.85 * r);
-    case 3: return sMin * sdTorus(q, r, 0.36 * r);
+    case 2: return sMin * sdCylinder(q, 0.85 * r, 1.45 * r);
+    case 3: return sMin * sdTorus(yUpToZUp(q), r, 0.36 * r);
     case 4: return sMin * sdOctahedron(q, 1.55 * r);
-    case 5: return sMin * sdBicone(q, 1.5 * r, r);
+    case 5: return sMin * sdBicone(q, r, 1.5 * r);
     case 6: return sMin * sdTetraEquipotential(q, r);
-    case 7: return sMin * sdTubeZ(q, 0.95 * r, 0.36 * r, 0.42 * r);
-    case 8: return sMin * sdCappedTorusZ(q, vec2(sin(2.15), cos(2.15)), r, 0.32 * r);
-    case 9: return sMin * sdChainLinkZ(q, 0.48 * r, 0.72 * r, 0.28 * r);
-    case 10: return sMin * sdCutSphere(vec3(q.x, q.y + 0.35 * r, q.z), 1.15 * r, 0.0);
+    case 7: return sMin * sdTube(yUpToZUp(q), 0.77 * r, 1.13 * r, 0.42 * r);
+    case 8: return sMin * sdCappedTorus(yUpToZUp(q), r, 0.32 * r, 2.15);
+    case 9: return sMin * sdLink(q, 0.48 * r, 0.72 * r, 0.28 * r);
+    case 10: return sMin * sdHemisphere(vec3(q.x, q.y - 0.225 * r, q.z), 1.15 * r);
     case 11: return sMin * sdCutSphere(vec3(q.x, q.y + 0.62 * r, q.z), 1.15 * r, 0.28 * r);
     case 12: return sMin * sdCutHollowSphere(vec3(q.x, q.y - 0.15 * r, q.z), 1.1 * r, 0.16 * r, 0.14 * r);
-    case 13: return sMin * sdDeathStarX(q, 1.1 * r, 0.85 * r, 0.95 * r);
-    case 14: return sMin * sdSolidAngle(vec3(q.x, q.y + 0.58 * r, q.z), vec2(sin(0.65), cos(0.65)), 1.35 * r);
-    case 15: return sMin * sdCapsuleY(q, 0.85 * r, 0.55 * r);
-    case 16: return sMin * sdTetraLobe(q, vec3(0.0, 1.0, 0.0), -0.75 * r, 0.75 * r, 0.72 * r, 0.28 * r);
-    case 17: return sMin * sdCappedConeY(q, 1.05 * r, 0.95 * r, 0.42 * r);
-    case 18: return sMin * sdRoundedCylinderY(q, 0.9 * r, 0.25 * r, 1.15 * r);
-    case 19: return sMin * sdRoundBox(q, vec3(1.15, 0.85, 0.95) * r, 0.28 * r);
+    case 13: return sMin * sdDeathStar(vec3(-q.y, q.x, q.z), 1.1 * r, 0.85 * r, 0.95 * r);
+    case 14: return sMin * sdSolidAngle(vec3(q.x, q.y + 0.58 * r, q.z), 1.35 * r, 0.65);
+    case 15: return sMin * sdCapsule(q, 0.85 * r, 0.55 * r);
+    case 16: return sMin * sdRoundCone(q, 0.72 * r, 0.28 * r, 1.5 * r);
+    case 17: return sMin * sdCappedCone(q, 1.05 * r, 0.95 * r, 0.42 * r);
+    case 18: return sMin * sdRoundedCylinder(q, 0.9 * r, 0.25 * r, 1.15 * r);
+    case 19: return sMin * sdRoundedBox(q, vec3(1.15, 0.85, 0.95) * r, 0.28 * r);
     case 20: return sMin * sdBoxFrame(q, vec3(1.05, 1.05, 1.05) * r, 0.18 * r);
-    case 21: return sMin * sdHexPrismZ(q, 0.98 * r, 0.72 * r);
-    case 22: return sMin * sdTriPrismZ(q, 1.15 * r, 0.72 * r);
-    case 23: return sMin * sdRhombicPrismZ(q, 1.2 * r, 0.75 * r, 0.62 * r, 0.08 * r);
-    case 24: return sMin * sdStarPrismZ(q, 1.18 * r, 5.0, 3.15, 0.62 * r);
-    case 25: return sMin * sdSquarePyramid(q, 1.8 * r, 0.95);
-    case 26: return sMin * sdSupertoroidZ(q, 0.98 * r, 0.36 * r, 0.55, 0.55);
-    case 27: return sMin * sdFacetedGem(q, r);
+    case 21: return sMin * sdHexPrism(yUpToZUp(q), 0.98 * r, 0.72 * r);
+    case 22: return sMin * sdTriPrism(yUpToZUp(q), 1.15 * r, 0.72 * r);
+    case 23: return sMin * sdRhombicPrism(yUpToZUp(q), 1.2 * r, 0.75 * r, 0.62 * r, 0.08 * r);
+    case 24: return sMin * sdStarPrism(yUpToZUp(q), 1.18 * r, 5.0, 3.15, 0.62 * r);
+    case 25: {
+      float h = 1.8 * 0.95 * r;
+      return sMin * sdPyramid(vec3(q.x, q.y - 0.08 * h, q.z), 0.9 * r, h);
+    }
+    case 26: return sMin * sdSupertoroid(yUpToZUp(q), 0.98 * r, 0.36 * r, 0.55, 0.55);
+    case 27: return sMin * sdFacetedGem(vec3(q.x, q.y + 0.52 * r, q.z), 1.05 * r, 0.58 * r, 0.38 * r, 0.92 * r, 8.0);
     case 28: return sMin * sdStepPyramid(q, r);
     case 29: return sMin * sdPipeElbowXY(q, r);
     case 30: return sMin * sdPipeTeeXY(q, r);
     case 31: return sMin * sdPipeYXY(q, r);
     case 32: return sMin * sdPipeCrossXY(q, r);
-    case 33: return sMin * sdGearZ(q, r);
-    default: return sMin * (length(q) - r);
+    case 33: return sMin * sdSpurGear(vec3(-q.y, -q.z, q.x), 0.74 * r, 1.06 * r, 0.30 * r, 10.0, 0.18, 0.07, 0.28 * r);
+    default: return sMin * sdSphere(q, r);
   }
 }
 

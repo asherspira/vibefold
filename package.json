@@ -4,11 +4,16 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "postinstall": "node scripts/ensure-sdf-core.mjs",
+    "predev": "node scripts/ensure-sdf-core.mjs",
     "dev": "vite --port=3000 --host=0.0.0.0",
+    "prebuild": "node scripts/ensure-sdf-core.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
+    "prelint": "node scripts/ensure-sdf-core.mjs",
     "lint": "tsc --noEmit",
+    "pretest": "node scripts/ensure-sdf-core.mjs",
     "test": "node --experimental-strip-types --test src/utils/wormholeSdf.test.ts src/utils/wormholeAnimation.test.ts src/utils/wormholeMultiverse.test.ts src/utils/wormholePerfMonitor.test.ts src/utils/catastropheParticles.test.ts src/utils/catastropheDomain.test.ts src/utils/catastropheSolver.test.ts src/utils/catastropheIso.test.ts src/utils/catastropheMetric.test.ts"
   },
   "dependencies": {
@@ -23,6 +28,7 @@
     "mp4-muxer": "^5.2.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "sdf-core": "github:asherspira/sdf-core",
     "three": "^0.186.1",
     "vite": "^8.3.0",
     "webm-muxer": "^5.1.4"

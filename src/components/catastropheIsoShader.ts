@@ -9,6 +9,7 @@ layout(location = 0) out vec4 fragColor;
 uniform vec2 uResolution;
 uniform float uGap;
 uniform float uScale;
+uniform int uLayerMask;
 uniform sampler2D uLayer0;
 uniform sampler2D uLayer1;
 uniform sampler2D uLayer2;
@@ -64,13 +65,13 @@ void main() {
   vec2 uvBg = fragPos / max(uResolution, vec2(1.0));
   vec3 col = mix(vec3(0.018, 0.026, 0.044), vec3(0.032, 0.044, 0.072), uvBg.y);
 
-  compositeSheet(col, fragPos, 0.0, uLayer0, vec3(0.22, 0.74, 0.97), 0.0, true);
-  compositeSheet(col, fragPos, 1.0, uLayer1, vec3(0.68, 0.36, 0.96), 0.08, false);
-  compositeSheet(col, fragPos, 2.0, uLayer2, vec3(0.08, 0.56, 0.68), 0.07, false);
-  compositeSheet(col, fragPos, 3.0, uLayer3, vec3(0.96, 0.34, 0.55), 0.06, false);
-  compositeSheet(col, fragPos, 4.0, uLayer4, vec3(0.98, 0.75, 0.14), 0.06, false);
-  compositeSheet(col, fragPos, 5.0, uLayer5, vec3(0.13, 0.83, 0.93), 0.06, false);
-  compositeSheet(col, fragPos, 6.0, uLayer6, vec3(0.78, 0.38, 0.98), 0.06, false);
+  if ((uLayerMask & (1 << 0)) != 0) compositeSheet(col, fragPos, 0.0, uLayer0, vec3(0.22, 0.74, 0.97), 0.0, true);
+  if ((uLayerMask & (1 << 1)) != 0) compositeSheet(col, fragPos, 1.0, uLayer1, vec3(0.68, 0.36, 0.96), 0.08, false);
+  if ((uLayerMask & (1 << 2)) != 0) compositeSheet(col, fragPos, 2.0, uLayer2, vec3(0.08, 0.56, 0.68), 0.07, false);
+  if ((uLayerMask & (1 << 3)) != 0) compositeSheet(col, fragPos, 3.0, uLayer3, vec3(0.96, 0.34, 0.55), 0.06, false);
+  if ((uLayerMask & (1 << 4)) != 0) compositeSheet(col, fragPos, 4.0, uLayer4, vec3(0.98, 0.75, 0.14), 0.06, false);
+  if ((uLayerMask & (1 << 5)) != 0) compositeSheet(col, fragPos, 5.0, uLayer5, vec3(0.13, 0.83, 0.93), 0.06, false);
+  if ((uLayerMask & (1 << 6)) != 0) compositeSheet(col, fragPos, 6.0, uLayer6, vec3(0.78, 0.38, 0.98), 0.06, false);
 
   fragColor = vec4(col, 1.0);
 }

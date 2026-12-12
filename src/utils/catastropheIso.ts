@@ -64,6 +64,22 @@ const SIN30 = 0.5;
 const LAYER_COUNT = ISO_LAYERS.length;
 const CENTER_LAYER = (LAYER_COUNT - 1) * 0.5;
 
+export const DEFAULT_ISO_LAYER_VISIBILITY: readonly boolean[] = ISO_LAYERS.map(() => true);
+
+/**
+ * Packs a per-layer visibility array (length 7) into a 7-bit integer bitmask
+ * consumed by `CATASTROPHE_ISO_FRAGMENT_SHADER`'s `uLayerMask` uniform.
+ */
+export function isoLayerVisibilityMask(visibleLayers: readonly boolean[]): number {
+  let mask = 0;
+  for (let i = 0; i < LAYER_COUNT; i++) {
+    if (visibleLayers[i] !== false) {
+      mask |= 1 << i;
+    }
+  }
+  return mask;
+}
+
 export interface IsometricLayerAnchor {
   /** Exact top-down CSS pixel coordinates of the sheet's right-hand isometric vertex. */
   cornerX: number;
@@ -123,7 +139,8 @@ export function isometricSourcePixel(
   lx: number,
   ly: number,
   width: number,
-  height: number
+  height: number,
+  visibleLayers?: readonly boolean[]
 ): IsometricHit | null {
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
@@ -136,6 +153,7 @@ export function isometricSourcePixel(
   const a = u / (s * COS30);
 
   for (let i = LAYER_COUNT - 1; i >= 0; i--) {
+    if (visibleLayers && visibleLayers[i] === false) continue;
     const zOff = (i - CENTER_LAYER) * gap;
     const b = (v - zOff) / (s * SIN30);
     const dx = 0.5 * (a + b);

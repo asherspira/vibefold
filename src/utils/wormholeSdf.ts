@@ -4,6 +4,45 @@
 // surface point to a matching surface point while keeping world +Y upright.
 // Proportions are multiples of the radius slider and must match sdMouth in
 // wormholeShader.ts.
+//
+// All 28 base primitives and CSG operations are sourced directly from
+// `asherspira/sdf-core` (dual-target TS + GLSL ES 3.00 in Y-UP-RH); the
+// remaining 6 composite shapes (tetrahedral lobes, step pyramid, pipe joints)
+// are composed from `sdf-core` primitives and CSG operations.
+
+import {
+  opSubtraction,
+  opUnion,
+  sdBicone,
+  sdBox,
+  sdBoxFrame,
+  sdCappedCone,
+  sdCappedTorus,
+  sdCapsule,
+  sdCutHollowSphere,
+  sdCutSphere,
+  sdCylinder,
+  sdDeathStar,
+  sdFacetedGem,
+  sdHemisphere,
+  sdHexPrism,
+  sdLink,
+  sdOctahedron,
+  sdPyramid,
+  sdRhombicPrism,
+  sdRoundCone,
+  sdRoundedBox,
+  sdRoundedCylinder,
+  sdSolidAngle,
+  sdSphere,
+  sdSpurGear,
+  sdStarPrism,
+  sdSupertoroid,
+  sdTorus,
+  sdTriPrism,
+  sdTube,
+  yUpToZUp,
+} from 'sdf-core';
 
 export type WormholeShapeCategory =
   | 'Core'
@@ -445,90 +484,6 @@ export function parseWormholeShape(value: unknown): WormholeShapeId | null {
   return null;
 }
 
-function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-function glslMod(x: number, y: number): number {
-  return x - y * Math.floor(x / y);
-}
-
-function sd2(dx: number, dy: number): number {
-  return Math.min(Math.max(dx, dy), 0) + Math.hypot(Math.max(dx, 0), Math.max(dy, 0));
-}
-
-function sd3(dx: number, dy: number, dz: number): number {
-  return (
-    Math.hypot(Math.max(dx, 0), Math.max(dy, 0), Math.max(dz, 0)) +
-    Math.min(Math.max(dx, Math.max(dy, dz)), 0)
-  );
-}
-
-function sdBox(px: number, py: number, pz: number, bx: number, by: number, bz: number): number {
-  return sd3(Math.abs(px) - bx, Math.abs(py) - by, Math.abs(pz) - bz);
-}
-
-function sdCappedCylinder(px: number, py: number, pz: number, height: number, radius: number): number {
-  return sd2(Math.hypot(px, pz) - radius, Math.abs(py) - height);
-}
-
-// Hole along Z, so the default camera (looking down Z) sees the ring.
-function sdTorus(px: number, py: number, pz: number, major: number, minor: number): number {
-  return Math.hypot(Math.hypot(px, py) - major, pz) - minor;
-}
-
-function sdOctahedron(px: number, py: number, pz: number, size: number): number {
-  const ax = Math.abs(px);
-  const ay = Math.abs(py);
-  const az = Math.abs(pz);
-  const m = ax + ay + az - size;
-  let qx = ax;
-  let qy = ay;
-  let qz = az;
-  if (3 * ax < m) {
-    qx = ax;
-    qy = ay;
-    qz = az;
-  } else if (3 * ay < m) {
-    qx = ay;
-    qy = az;
-    qz = ax;
-  } else if (3 * az < m) {
-    qx = az;
-    qy = ax;
-    qz = ay;
-  } else {
-    return m * 0.57735026919;
-  }
-  const k = clamp(0.5 * (qz - qy + size), 0, size);
-  return Math.hypot(qx, qy - size + k, qz - k);
-}
-
-function distToSegment(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number
-): number {
-  const abx = bx - ax;
-  const aby = by - ay;
-  const denom = abx * abx + aby * aby;
-  const t = denom > 0 ? clamp(((px - ax) * abx + (py - ay) * aby) / denom, 0, 1) : 0;
-  return Math.hypot(px - ax - abx * t, py - ay - aby * t);
-}
-
-// Solid of revolution of the two slanted sides. Apexes at y = ±height, equator radius `radius`.
-function sdBicone(px: number, py: number, pz: number, height: number, radius: number): number {
-  const rho = Math.hypot(px, pz);
-  const upper = distToSegment(rho, py, 0, height, radius, 0);
-  const lower = distToSegment(rho, py, 0, -height, radius, 0);
-  const limit = radius * (1 - Math.abs(py) / height);
-  const inside = Math.abs(py) <= height && rho <= limit;
-  return inside ? -Math.min(upper, lower) : Math.min(upper, lower);
-}
-
 // Regular tetrahedron unit axes aligned so both the XY plane (z -> -z) and YZ plane (x -> -x)
 // are exact mirror symmetry planes, preserving R_z portal gluing while keeping all 6 pairwise
 // dot products equal to -1/3 (exact 109.4712° tetrahedral symmetry).
@@ -542,8 +497,7 @@ export const TETRA_LOBE_AXES: readonly (readonly [number, number, number])[] = [
   [0, -TETRA_S13, -TETRA_S23],
 ];
 
-// Exact SDF of a single teardrop lobe (round cone from narrow inner tip y1/r1 to bulbous outer head y2/r2)
-// oriented along unit axis (vx, vy, vz).
+// Single teardrop lobe delegated directly to sdf-core's `sdRoundCone` along unit axis (vx, vy, vz).
 function sdTetraLobe(
   px: number,
   py: number,
@@ -561,18 +515,11 @@ function sdTetraLobe(
   const ry = py - proj * vy;
   const rz = pz - proj * vz;
   const rho = Math.hypot(rx, ry, rz);
-
-  const h = y2 - y1;
-  const qy = proj - y1;
-  const b = (r1 - r2) / h;
-  const a = Math.sqrt(Math.max(1 - b * b, 0));
-  const k = -rho * b + qy * a;
-  if (k < 0) return Math.hypot(rho, qy) - r1;
-  if (k > a * h) return Math.hypot(rho, qy - h) - r2;
-  return rho * a + qy * b - r1;
+  const midY = 0.5 * (y1 + y2);
+  return sdRoundCone([rho, proj - midY, 0], r1, r2, y2 - y1);
 }
 
-// 3D equipotential surface sum_k exp(-beta * d_k(p)) = 1 of four separate teardrop lobes
+// 6. 3D equipotential surface sum_k exp(-beta * d_k(p)) = 1 of four separate teardrop lobes
 // arranged with exact tetrahedral symmetry around the origin. Log-sum-exp guarantees
 // strict 1-Lipschitz distance (|grad f| <= 1 everywhere) and C^infinity smooth gravity
 // across the Voronoi symmetry planes between lobes.
@@ -597,318 +544,7 @@ function sdTetraEquipotential(px: number, py: number, pz: number, radius: number
   return m - Math.log(sum) / beta;
 }
 
-// 7. Tube / hollow cylinder / washer (exact, bore along Z)
-function sdTubeZ(px: number, py: number, pz: number, R: number, t: number, h: number): number {
-  return sd2(Math.abs(Math.hypot(px, py) - R) - t * 0.5, Math.abs(pz) - h);
-}
-
-// 8. Capped torus / open ring (exact, hole along Z)
-function sdCappedTorusZ(
-  px: number,
-  py: number,
-  pz: number,
-  scX: number,
-  scY: number,
-  ra: number,
-  rb: number
-): number {
-  const ax = Math.abs(px);
-  const k = scY * ax > scX * py ? ax * scX + py * scY : Math.hypot(ax, py);
-  return Math.sqrt(Math.max(0, px * px + py * py + pz * pz + ra * ra - 2 * ra * k)) - rb;
-}
-
-// 9. Chain link (exact, hole along Z)
-function sdChainLinkZ(px: number, py: number, pz: number, le: number, r1: number, r2: number): number {
-  const qy = Math.max(Math.abs(py) - le, 0);
-  return Math.hypot(Math.hypot(px, qy) - r1, pz) - r2;
-}
-
-// 10 & 11. Cut sphere / hemisphere (exact, keeps y >= h)
-function sdCutSphere(px: number, py: number, pz: number, r: number, h: number): number {
-  const rho = Math.hypot(px, pz);
-  const w = Math.sqrt(Math.max(r * r - h * h, 0));
-  const s = Math.max((h - r) * rho * rho + w * w * (h + r - 2 * py), h * rho - w * py);
-  if (s < 0) return Math.hypot(rho, py) - r;
-  return rho < w ? h - py : Math.hypot(rho - w, py - h);
-}
-
-// 12. Cut hollow sphere / bowl (exact, keeps y <= h, upward-opening bowl)
-function sdCutHollowSphere(
-  px: number,
-  py: number,
-  pz: number,
-  r: number,
-  h: number,
-  t: number
-): number {
-  const rho = Math.hypot(px, pz);
-  const w = Math.sqrt(Math.max(r * r - h * h, 0));
-  const d =
-    h * rho < w * py ? Math.hypot(rho - w, py - h) : Math.abs(Math.hypot(rho, py) - r);
-  return d - t;
-}
-
-// 13. Death Star / boolean bowl (exact, X-axis crater preserving z -> -z symmetry)
-function sdDeathStarX(px: number, py: number, pz: number, ra: number, rb: number, d: number): number {
-  const a = (ra * ra - rb * rb + d * d) / (2 * d);
-  const b = Math.sqrt(Math.max(ra * ra - a * a, 0));
-  const qx = px;
-  const qy = Math.hypot(py, pz);
-  if (qx * b - qy * a > d * Math.max(b - qy, 0)) {
-    return Math.hypot(qx - a, qy - b);
-  }
-  return Math.max(Math.hypot(qx, qy) - ra, -(Math.hypot(qx - d, qy) - rb));
-}
-
-// 14. Solid angle / cone sector (exact, aperture along +Y)
-function sdSolidAngle(
-  px: number,
-  py: number,
-  pz: number,
-  cx: number,
-  cy: number,
-  ra: number
-): number {
-  const rho = Math.hypot(px, pz);
-  const l = Math.hypot(rho, py) - ra;
-  const proj = clamp(rho * cx + py * cy, 0, ra);
-  const m = Math.hypot(rho - cx * proj, py - cy * proj);
-  const s = cy * rho - cx * py;
-  const sgn = s > 0 ? 1 : s < 0 ? -1 : 0;
-  return Math.max(l, m * sgn);
-}
-
-// 15. Capsule / pill (exact, along Y)
-function sdCapsuleY(px: number, py: number, pz: number, h: number, r: number): number {
-  const cy = py - clamp(py, -h, h);
-  return Math.hypot(px, cy, pz) - r;
-}
-
-// 17. Capped cone / frustum (exact, IQ sdCappedCone along Y)
-function sdCappedConeY(
-  px: number,
-  py: number,
-  pz: number,
-  h: number,
-  r1: number,
-  r2: number
-): number {
-  const qx = Math.hypot(px, pz);
-  const qy = py;
-  const k1x = r2;
-  const k1y = h;
-  const k2x = r2 - r1;
-  const k2y = 2 * h;
-  const cax = qx - Math.min(qx, qy < 0 ? r1 : r2);
-  const cay = Math.abs(qy) - h;
-  const t = clamp(((k1x - qx) * k2x + (k1y - qy) * k2y) / (k2x * k2x + k2y * k2y), 0, 1);
-  const cbx = qx - k1x + k2x * t;
-  const cby = qy - k1y + k2y * t;
-  const s = cbx < 0 && cay < 0 ? -1 : 1;
-  return s * Math.sqrt(Math.min(cax * cax + cay * cay, cbx * cbx + cby * cby));
-}
-
-// 18. Rounded cylinder (exact, along Y)
-function sdRoundedCylinderY(
-  px: number,
-  py: number,
-  pz: number,
-  ra: number,
-  rb: number,
-  h: number
-): number {
-  return sd2(Math.hypot(px, pz) - ra + rb, Math.abs(py) - h + rb) - rb;
-}
-
-// 19. Round box (exact)
-function sdRoundBox(
-  px: number,
-  py: number,
-  pz: number,
-  bx: number,
-  by: number,
-  bz: number,
-  rad: number
-): number {
-  return sdBox(px, py, pz, bx - rad, by - rad, bz - rad) - rad;
-}
-
-// 20. Box frame (exact, IQ sdBoxFrame)
-function sdBoxFrame(
-  px: number,
-  py: number,
-  pz: number,
-  bx: number,
-  by: number,
-  bz: number,
-  e: number
-): number {
-  const ax = Math.abs(px) - bx;
-  const ay = Math.abs(py) - by;
-  const az = Math.abs(pz) - bz;
-  const qx = Math.abs(ax + e) - e;
-  const qy = Math.abs(ay + e) - e;
-  const qz = Math.abs(az + e) - e;
-  return Math.min(sd3(ax, qy, qz), sd3(qx, ay, qz), sd3(qx, qy, az));
-}
-
-// 21. Hexagonal prism (exact, IQ sdHexPrism extruded along Z)
-function sdHexPrismZ(px: number, py: number, pz: number, hx: number, hz: number): number {
-  const kx = -0.8660254037844386;
-  const ky = 0.5;
-  const kz = 0.5773502691896257;
-  let ax = Math.abs(px);
-  let ay = Math.abs(py);
-  const az = Math.abs(pz);
-  const dotK = 2 * Math.min(kx * ax + ky * ay, 0);
-  ax -= dotK * kx;
-  ay -= dotK * ky;
-  const clampedX = clamp(ax, -kz * hx, kz * hx);
-  const sgn = ay >= hx ? 1 : -1;
-  const d1 = Math.hypot(ax - clampedX, ay - hx) * sgn;
-  const d2 = az - hz;
-  return sd2(d1, d2);
-}
-
-// 22. Equilateral triangular prism (exact, extruded along Z)
-function sdTriPrismZ(px: number, py: number, pz: number, r: number, hz: number): number {
-  const k = 1.7320508075688772;
-  let ax = Math.abs(px) - r;
-  let ay = py + r / k;
-  if (ax + k * ay > 0) {
-    const nx = (ax - k * ay) * 0.5;
-    const ny = (-k * ax - ay) * 0.5;
-    ax = nx;
-    ay = ny;
-  }
-  ax -= clamp(ax, -2 * r, 0);
-  const d2 = Math.hypot(ax, ay) * (ay > 0 ? -1 : 1);
-  return sd2(d2, Math.abs(pz) - hz);
-}
-
-// 23. Rhombic prism (exact, IQ sdRhombus diamond in XY extruded along Z)
-function sdRhombicPrismZ(
-  px: number,
-  py: number,
-  pz: number,
-  la: number,
-  lb: number,
-  hz: number,
-  ra: number
-): number {
-  const ax = Math.abs(px);
-  const ay = Math.abs(py);
-  const az = Math.abs(pz);
-  const ndotVal = la * (la - 2 * ax) - lb * (lb - 2 * ay);
-  const f = clamp(ndotVal / (la * la + lb * lb), -1, 1);
-  const sgn = ax * lb + ay * la - la * lb >= 0 ? 1 : -1;
-  const d1 = Math.hypot(ax - 0.5 * la * (1 - f), ay - 0.5 * lb * (1 + f)) * sgn - ra;
-  return sd2(d1, az - hz);
-}
-
-// 24. Star prism (exact, IQ sdStar extruded along Z)
-function sdStarPrismZ(
-  px: number,
-  py: number,
-  pz: number,
-  r: number,
-  n: number,
-  m: number,
-  hz: number
-): number {
-  const an = Math.PI / n;
-  const en = Math.PI / m;
-  const acsX = Math.cos(an);
-  const acsY = Math.sin(an);
-  const ecsX = Math.cos(en);
-  const ecsY = Math.sin(en);
-  const bn = glslMod(Math.atan2(px, py), 2 * an) - an;
-  const len = Math.hypot(px, py);
-  let qx = len * Math.cos(bn) - r * acsX;
-  let qy = Math.abs(len * Math.sin(bn)) - r * acsY;
-  const k = clamp(-(qx * ecsX + qy * ecsY), 0, (r * acsY) / ecsY);
-  qx += ecsX * k;
-  qy += ecsY * k;
-  const d2 = Math.hypot(qx, qy) * (qx >= 0 ? 1 : -1);
-  return sd2(d2, Math.abs(pz) - hz);
-}
-
-// 25. Square pyramid (exact, IQ sdPyramid scaled by `baseScale` and centered in Y)
-function sdSquarePyramid(px: number, py: number, pz: number, baseScale: number, hNorm: number): number {
-  const inv = 1 / baseScale;
-  const x0 = px * inv;
-  const y0 = py * inv + 0.42 * hNorm;
-  const z0 = pz * inv;
-
-  const m2 = hNorm * hNorm + 0.25;
-  let ax = Math.abs(x0);
-  let az = Math.abs(z0);
-  if (az > ax) {
-    const tmp = ax;
-    ax = az;
-    az = tmp;
-  }
-  ax -= 0.5;
-  az -= 0.5;
-
-  const qx = az;
-  const qy = hNorm * y0 - 0.5 * ax;
-  const qz = hNorm * ax + 0.5 * y0;
-  const s = Math.max(-qx, 0);
-  const t = clamp((qy - 0.5 * az) / (m2 + 0.25), 0, 1);
-  const a = m2 * (qx + s) * (qx + s) + qy * qy;
-  const b = m2 * (qx + 0.5 * t) * (qx + 0.5 * t) + (qy - m2 * t) * (qy - m2 * t);
-  const d2 = Math.min(qy, -qx * m2 - qy * 0.5) > 0 ? 0 : Math.min(a, b);
-  const sgn = Math.max(qz, -y0) >= 0 ? 1 : -1;
-  return baseScale * Math.sqrt((d2 + qz * qz) / m2) * sgn;
-}
-
-// 26. Supertoroid (strictly 1-Lipschitz implicit bound for 0 < n1, n2 <= 1, hole along Z)
-function sdSupertoroidZ(
-  px: number,
-  py: number,
-  pz: number,
-  R: number,
-  rt: number,
-  n1: number,
-  n2: number
-): number {
-  const p1 = 2 / n1;
-  const p2 = 2 / n2;
-  const ax = Math.max(Math.abs(px), 1e-6);
-  const ay = Math.max(Math.abs(py), 1e-6);
-  const rhoE = Math.pow(Math.pow(ax, p1) + Math.pow(ay, p1), n1 * 0.5);
-  const u = Math.max(Math.abs(rhoE - R) / rt, 1e-6);
-  const v = Math.max(Math.abs(pz) / rt, 1e-6);
-  const g = Math.pow(Math.pow(u, p2) + Math.pow(v, p2), n2 * 0.5);
-  return (g - 1) * rt;
-}
-
-// 27. Faceted gem / brilliant-cut diamond (strictly 1-Lipschitz bound, N=8 segments)
-function sdFacetedGem(px: number, py: number, pz: number, r: number): number {
-  const N = 8;
-  const sector = (2 * Math.PI) / N;
-  const halfSector = Math.PI / N;
-  const y = py + 0.25 * r;
-  const rho = Math.hypot(px, pz);
-  const theta = Math.atan2(Math.abs(pz), px);
-  const thetaP = glslMod(theta + halfSector, sector) - halfSector;
-  const u = rho * Math.cos(thetaP);
-
-  const g = 1.05 * r;
-  const t = 0.58 * r;
-  const c = 0.38 * r;
-  const pDepth = 0.92 * r;
-  const lc = Math.hypot(c, g - t);
-  const lp = Math.hypot(pDepth, g);
-
-  const dTable = y - c;
-  const dCrown = (c * u + (g - t) * y - c * g) / lc;
-  const dPavilion = (pDepth * u - g * y - pDepth * g) / lp;
-  return Math.max(dTable, dCrown, dPavilion);
-}
-
-// 28. Step pyramid / 5-tier ziggurat (exact outside, strictly 1-Lipschitz)
+// 28. Step pyramid / 5-tier ziggurat composed from sdf-core `sdBox` + `opUnion`.
 function sdStepPyramid(px: number, py: number, pz: number, r: number): number {
   const hStep = 0.16 * r;
   const baseY = -0.8 * r;
@@ -916,13 +552,12 @@ function sdStepPyramid(px: number, py: number, pz: number, r: number): number {
   for (let i = 0; i < 5; i++) {
     const w = (1.15 - i * 0.2) * r;
     const cy = baseY + (2 * i + 1) * hStep;
-    const tier = sdBox(px, py - cy, pz, w, hStep, w);
-    if (tier < d) d = tier;
+    d = opUnion(d, sdBox([px, py - cy, pz], [w, hStep, w]));
   }
   return d;
 }
 
-// Helper: exact capped cylinder segment lying in the XY plane (z=0), preserving z -> -z symmetry.
+// Helper: exact capped cylinder segment lying in the XY plane (z=0), delegated to sdf-core `sdCylinder`.
 function sdCappedCylSegmentXY(
   px: number,
   py: number,
@@ -936,7 +571,7 @@ function sdCappedCylSegmentXY(
   const bax = bx - ax;
   const bay = by - ay;
   const len = Math.hypot(bax, bay);
-  if (len < 1e-6) return Math.hypot(px - ax, py - ay, pz) - rad;
+  if (len < 1e-6) return sdSphere([px - ax, py - ay, pz], rad);
   const ux = bax / len;
   const uy = bay / len;
   const halfLen = len * 0.5;
@@ -944,11 +579,10 @@ function sdCappedCylSegmentXY(
   const my = py - (ay + by) * 0.5;
   const axial = mx * ux + my * uy;
   const perpXY = mx * -uy + my * ux;
-  const radial = Math.hypot(perpXY, pz);
-  return sd2(radial - rad, Math.abs(axial) - halfLen);
+  return sdCylinder([perpXY, axial, pz], rad, halfLen);
 }
 
-// 29. Hollow pipe elbow (90-degree L-joint in XY plane)
+// 29. Hollow pipe elbow (90-degree L-joint in XY plane, composed via sdf-core)
 function sdPipeElbowXY(px: number, py: number, pz: number, r: number): number {
   const L = 1.2 * r;
   const rOut = 0.42 * r;
@@ -956,119 +590,86 @@ function sdPipeElbowXY(px: number, py: number, pz: number, r: number): number {
   const ext = 0.2 * r;
   const ox = px + 0.25 * r;
   const oy = py + 0.25 * r;
-  const outer = Math.min(
-    sdCappedCylSegmentXY(ox, oy, pz, -L, 0, 0, 0, rOut),
-    sdCappedCylSegmentXY(ox, oy, pz, 0, 0, 0, L, rOut),
-    Math.hypot(ox, oy, pz) - rOut
+  const outer = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(ox, oy, pz, -L, 0, 0, 0, rOut),
+      sdCappedCylSegmentXY(ox, oy, pz, 0, 0, 0, L, rOut)
+    ),
+    sdSphere([ox, oy, pz], rOut)
   );
-  const inner = Math.min(
-    sdCappedCylSegmentXY(ox, oy, pz, -L - ext, 0, 0, 0, rIn),
-    sdCappedCylSegmentXY(ox, oy, pz, 0, 0, 0, L + ext, rIn),
-    Math.hypot(ox, oy, pz) - rIn
+  const inner = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(ox, oy, pz, -L - ext, 0, 0, 0, rIn),
+      sdCappedCylSegmentXY(ox, oy, pz, 0, 0, 0, L + ext, rIn)
+    ),
+    sdSphere([ox, oy, pz], rIn)
   );
-  return Math.max(outer, -inner);
+  return opSubtraction(outer, inner);
 }
 
-// 30. Hollow pipe T-joint (in XY plane)
+// 30. Hollow pipe T-joint (in XY plane, composed via sdf-core)
 function sdPipeTeeXY(px: number, py: number, pz: number, r: number): number {
   const L = 1.2 * r;
   const rOut = 0.40 * r;
   const rIn = 0.25 * r;
   const ext = 0.2 * r;
   const oy = py + 0.22 * r;
-  const outer = Math.min(
+  const outer = opUnion(
     sdCappedCylSegmentXY(px, oy, pz, -L, 0, L, 0, rOut),
     sdCappedCylSegmentXY(px, oy, pz, 0, 0, 0, L, rOut)
   );
-  const inner = Math.min(
+  const inner = opUnion(
     sdCappedCylSegmentXY(px, oy, pz, -L - ext, 0, L + ext, 0, rIn),
     sdCappedCylSegmentXY(px, oy, pz, 0, 0, 0, L + ext, rIn)
   );
-  return Math.max(outer, -inner);
+  return opSubtraction(outer, inner);
 }
 
-// 31. Hollow pipe Y-joint (in XY plane)
+// 31. Hollow pipe Y-joint (in XY plane, composed via sdf-core)
 function sdPipeYXY(px: number, py: number, pz: number, r: number): number {
   const L = 1.18 * r;
   const rOut = 0.38 * r;
   const rIn = 0.23 * r;
   const ext = 0.2 * r;
   const c45 = 0.7071067811865476;
-  const outer = Math.min(
-    sdCappedCylSegmentXY(px, py, pz, 0, -L, 0, 0, rOut),
-    sdCappedCylSegmentXY(px, py, pz, 0, 0, L * c45, L * c45, rOut),
-    sdCappedCylSegmentXY(px, py, pz, 0, 0, -L * c45, L * c45, rOut),
-    Math.hypot(px, py, pz) - rOut
+  const outer = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(px, py, pz, 0, -L, 0, 0, rOut),
+      sdCappedCylSegmentXY(px, py, pz, 0, 0, L * c45, L * c45, rOut)
+    ),
+    opUnion(
+      sdCappedCylSegmentXY(px, py, pz, 0, 0, -L * c45, L * c45, rOut),
+      sdSphere([px, py, pz], rOut)
+    )
   );
-  const inner = Math.min(
-    sdCappedCylSegmentXY(px, py, pz, 0, -L - ext, 0, 0, rIn),
-    sdCappedCylSegmentXY(px, py, pz, 0, 0, (L + ext) * c45, (L + ext) * c45, rIn),
-    sdCappedCylSegmentXY(px, py, pz, 0, 0, -(L + ext) * c45, (L + ext) * c45, rIn),
-    Math.hypot(px, py, pz) - rIn
+  const inner = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(px, py, pz, 0, -L - ext, 0, 0, rIn),
+      sdCappedCylSegmentXY(px, py, pz, 0, 0, (L + ext) * c45, (L + ext) * c45, rIn)
+    ),
+    opUnion(
+      sdCappedCylSegmentXY(px, py, pz, 0, 0, -(L + ext) * c45, (L + ext) * c45, rIn),
+      sdSphere([px, py, pz], rIn)
+    )
   );
-  return Math.max(outer, -inner);
+  return opSubtraction(outer, inner);
 }
 
-// 32. Hollow pipe cross (4-way junction in XY plane)
+// 32. Hollow pipe cross (4-way junction in XY plane, composed via sdf-core)
 function sdPipeCrossXY(px: number, py: number, pz: number, r: number): number {
   const L = 1.2 * r;
   const rOut = 0.38 * r;
   const rIn = 0.23 * r;
   const ext = 0.2 * r;
-  const outer = Math.min(
+  const outer = opUnion(
     sdCappedCylSegmentXY(px, py, pz, -L, 0, L, 0, rOut),
     sdCappedCylSegmentXY(px, py, pz, 0, -L, 0, L, rOut)
   );
-  const inner = Math.min(
+  const inner = opUnion(
     sdCappedCylSegmentXY(px, py, pz, -L - ext, 0, L + ext, 0, rIn),
     sdCappedCylSegmentXY(px, py, pz, 0, -L - ext, 0, L + ext, rIn)
   );
-  return Math.max(outer, -inner);
-}
-
-// Exact 2D isosceles trapezoid SDF (IQ sdTrapezoid) centered at origin with half-height he,
-// bottom half-width r1 (at y = -he), top half-width r2 (at y = +he).
-function sdTrapezoid2D(px: number, py: number, r1: number, r2: number, he: number): number {
-  const ax = Math.abs(px);
-  const cax = ax - Math.min(ax, py < 0 ? r1 : r2);
-  const cay = Math.abs(py) - he;
-  const k1x = r2;
-  const k1y = he;
-  const k2x = r2 - r1;
-  const k2y = 2 * he;
-  const t = clamp(((k1x - ax) * k2x + (k1y - py) * k2y) / (k2x * k2x + k2y * k2y), 0, 1);
-  const cbx = ax - k1x + k2x * t;
-  const cby = py - k1y + k2y * t;
-  const s = cbx < 0 && cay < 0 ? -1 : 1;
-  return s * Math.sqrt(Math.min(cax * cax + cay * cay, cbx * cbx + cby * cby));
-}
-
-// 33. Spur gear (polar-folded root cylinder + trapezoidal teeth + central bore, extruded along Z)
-function sdGearZ(px: number, py: number, pz: number, r: number): number {
-  const N = 10;
-  const sector = (2 * Math.PI) / N;
-  const halfSector = Math.PI / N;
-  const rho = Math.hypot(px, py);
-  const angle = Math.atan2(py, px);
-  const an = glslMod(angle + halfSector, sector) - halfSector;
-  const u = rho * Math.cos(an);
-  const v = Math.abs(rho * Math.sin(an));
-
-  const rRoot = 0.74 * r;
-  const rTip = 1.06 * r;
-  const rBore = 0.30 * r;
-  const hz = 0.28 * r;
-
-  const uBase = rRoot - 0.06 * r;
-  const uMid = (uBase + rTip) * 0.5;
-  const toothHalfH = (rTip - uBase) * 0.5;
-  const w1 = 0.14 * r;
-  const w2 = 0.072 * r;
-
-  const dRoot = rho - rRoot;
-  const dTooth = sdTrapezoid2D(v, u - uMid, w1, w2, toothHalfH);
-  const d2 = Math.max(Math.min(dRoot, dTooth), rBore - rho);
-  return sd2(d2, Math.abs(pz) - hz);
+  return opSubtraction(outer, inner);
 }
 
 export type ShapeScale = readonly [number, number, number];
@@ -1087,64 +688,80 @@ export function wormholeSdf(
   const sx = Math.max(scale[0], 0.05);
   const sy = Math.max(scale[1], 0.05);
   const sz = Math.max(scale[2], 0.05);
-  if (shape === 1) return sdBox(x, y, z, 1.2 * r * sx, 0.72 * r * sy, 0.9 * r * sz);
+  if (shape === 1) return sdBox([x, y, z], [1.2 * r * sx, 0.72 * r * sy, 0.9 * r * sz]);
   const qx = x / sx;
   const qy = y / sy;
   const qz = z / sz;
+  const q: readonly [number, number, number] = [qx, qy, qz];
   const sMin = Math.min(sx, sy, sz);
   switch (shape) {
     case 2:
-      return sMin * sdCappedCylinder(qx, qy, qz, 1.45 * r, 0.85 * r);
+      return sMin * sdCylinder(q, 0.85 * r, 1.45 * r);
     case 3:
-      return sMin * sdTorus(qx, qy, qz, r, 0.36 * r);
+      // Rotate Y-axis torus from sdf-core to Z-axis hole via proper rotation yUpToZUp(q) = [qx, -qz, qy]
+      return sMin * sdTorus(yUpToZUp(q), r, 0.36 * r);
     case 4:
-      return sMin * sdOctahedron(qx, qy, qz, 1.55 * r);
+      return sMin * sdOctahedron(q, 1.55 * r);
     case 5:
-      return sMin * sdBicone(qx, qy, qz, 1.5 * r, r);
+      return sMin * sdBicone(q, r, 1.5 * r);
     case 6:
       return sMin * sdTetraEquipotential(qx, qy, qz, r);
     case 7:
-      return sMin * sdTubeZ(qx, qy, qz, 0.95 * r, 0.36 * r, 0.42 * r);
+      // sdf-core sdTube uses (innerRadius, outerRadius, halfHeight) along Y -> map bore to Z
+      return sMin * sdTube(yUpToZUp(q), 0.77 * r, 1.13 * r, 0.42 * r);
     case 8:
-      return sMin * sdCappedTorusZ(qx, qy, qz, Math.sin(2.15), Math.cos(2.15), r, 0.32 * r);
+      // sdf-core sdCappedTorus lies in XZ symmetric about +Z -> map hole to Z, arc symmetric about +Y
+      return sMin * sdCappedTorus(yUpToZUp(q), r, 0.32 * r, 2.15);
     case 9:
-      return sMin * sdChainLinkZ(qx, qy, qz, 0.48 * r, 0.72 * r, 0.28 * r);
+      return sMin * sdLink(q, 0.48 * r, 0.72 * r, 0.28 * r);
     case 10:
-      return sMin * sdCutSphere(qx, qy + 0.35 * r, qz, 1.15 * r, 0);
+      // sdf-core sdHemisphere centers internally by +0.5*radius (+0.575r); -0.225r keeps exact +0.35r placement
+      return sMin * sdHemisphere([qx, qy - 0.225 * r, qz], 1.15 * r);
     case 11:
-      return sMin * sdCutSphere(qx, qy + 0.62 * r, qz, 1.15 * r, 0.28 * r);
+      return sMin * sdCutSphere([qx, qy + 0.62 * r, qz], 1.15 * r, 0.28 * r);
     case 12:
-      return sMin * sdCutHollowSphere(qx, qy - 0.15 * r, qz, 1.1 * r, 0.16 * r, 0.14 * r);
+      return sMin * sdCutHollowSphere([qx, qy - 0.15 * r, qz], 1.1 * r, 0.16 * r, 0.14 * r);
     case 13:
-      return sMin * sdDeathStarX(qx, qy, qz, 1.1 * r, 0.85 * r, 0.95 * r);
+      // sdf-core sdDeathStar places crater along +Y -> +90 deg Z rotation [-qy, qx, qz] aligns crater along +X
+      return sMin * sdDeathStar([-qy, qx, qz], 1.1 * r, 0.85 * r, 0.95 * r);
     case 14:
-      return sMin * sdSolidAngle(qx, qy + 0.58 * r, qz, Math.sin(0.65), Math.cos(0.65), 1.35 * r);
+      return sMin * sdSolidAngle([qx, qy + 0.58 * r, qz], 1.35 * r, 0.65);
     case 15:
-      return sMin * sdCapsuleY(qx, qy, qz, 0.85 * r, 0.55 * r);
+      return sMin * sdCapsule(q, 0.85 * r, 0.55 * r);
     case 16:
-      return sMin * sdTetraLobe(qx, qy, qz, 0, 1, 0, -0.75 * r, 0.75 * r, 0.72 * r, 0.28 * r);
+      return sMin * sdRoundCone(q, 0.72 * r, 0.28 * r, 1.5 * r);
     case 17:
-      return sMin * sdCappedConeY(qx, qy, qz, 1.05 * r, 0.95 * r, 0.42 * r);
+      return sMin * sdCappedCone(q, 1.05 * r, 0.95 * r, 0.42 * r);
     case 18:
-      return sMin * sdRoundedCylinderY(qx, qy, qz, 0.9 * r, 0.25 * r, 1.15 * r);
+      return sMin * sdRoundedCylinder(q, 0.9 * r, 0.25 * r, 1.15 * r);
     case 19:
-      return sMin * sdRoundBox(qx, qy, qz, 1.15 * r, 0.85 * r, 0.95 * r, 0.28 * r);
+      return sMin * sdRoundedBox(q, [1.15 * r, 0.85 * r, 0.95 * r], 0.28 * r);
     case 20:
-      return sMin * sdBoxFrame(qx, qy, qz, 1.05 * r, 1.05 * r, 1.05 * r, 0.18 * r);
+      return sMin * sdBoxFrame(q, [1.05 * r, 1.05 * r, 1.05 * r], 0.18 * r);
     case 21:
-      return sMin * sdHexPrismZ(qx, qy, qz, 0.98 * r, 0.72 * r);
+      // sdf-core sdHexPrism extrudes along Y -> map extrusion axis to Z
+      return sMin * sdHexPrism(yUpToZUp(q), 0.98 * r, 0.72 * r);
     case 22:
-      return sMin * sdTriPrismZ(qx, qy, qz, 1.15 * r, 0.72 * r);
+      // sdf-core sdTriPrism extrudes along Y with apex +Z -> map extrusion to Z with apex +Y
+      return sMin * sdTriPrism(yUpToZUp(q), 1.15 * r, 0.72 * r);
     case 23:
-      return sMin * sdRhombicPrismZ(qx, qy, qz, 1.2 * r, 0.75 * r, 0.62 * r, 0.08 * r);
+      // sdf-core sdRhombicPrism extrudes along Y -> map extrusion axis to Z
+      return sMin * sdRhombicPrism(yUpToZUp(q), 1.2 * r, 0.75 * r, 0.62 * r, 0.08 * r);
     case 24:
-      return sMin * sdStarPrismZ(qx, qy, qz, 1.18 * r, 5, 3.15, 0.62 * r);
-    case 25:
-      return sMin * sdSquarePyramid(qx, qy, qz, 1.8 * r, 0.95);
+      // sdf-core sdStarPrism extrudes along Y with first tip +Z -> map extrusion to Z with first tip +Y
+      return sMin * sdStarPrism(yUpToZUp(q), 1.18 * r, 5, 3.15, 0.62 * r);
+    case 25: {
+      // sdf-core sdPyramid centers base at -0.5*height (with exact under-base & interior fixes);
+      // shifting by -0.08*height preserves our -0.42*height vertical alignment.
+      const h = 1.8 * 0.95 * r;
+      return sMin * sdPyramid([qx, qy - 0.08 * h, qz], 0.9 * r, h);
+    }
     case 26:
-      return sMin * sdSupertoroidZ(qx, qy, qz, 0.98 * r, 0.36 * r, 0.55, 0.55);
+      // sdf-core sdSupertoroid has hole along Y -> map hole to Z
+      return sMin * sdSupertoroid(yUpToZUp(q), 0.98 * r, 0.36 * r, 0.55, 0.55);
     case 27:
-      return sMin * sdFacetedGem(qx, qy, qz, r);
+      // sdf-core sdFacetedGem centers bounding box at y=0 (girdle at +0.27r); +0.52r aligns girdle to -0.25r
+      return sMin * sdFacetedGem([qx, qy + 0.52 * r, qz], 1.05 * r, 0.58 * r, 0.38 * r, 0.92 * r, 8);
     case 28:
       return sMin * sdStepPyramid(qx, qy, qz, r);
     case 29:
@@ -1156,9 +773,10 @@ export function wormholeSdf(
     case 32:
       return sMin * sdPipeCrossXY(qx, qy, qz, r);
     case 33:
-      return sMin * sdGearZ(qx, qy, qz, r);
+      // sdf-core sdSpurGear extrudes along Y with tooth 0 along +Z -> proper rotation [-qy, -qz, qx] extrudes along Z with tooth 0 along +X
+      return sMin * sdSpurGear([-qy, -qz, qx], 0.74 * r, 1.06 * r, 0.30 * r, 10, 0.18, 0.07, 0.28 * r);
     default:
-      return sMin * (Math.hypot(qx, qy, qz) - r);
+      return sMin * sdSphere(q, r);
   }
 }
 
