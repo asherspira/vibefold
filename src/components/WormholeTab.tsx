@@ -23,8 +23,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  WORMHOLE_FRAGMENT_SHADER,
-  WORMHOLE_FRAGMENT_SHADER_ISO,
+  buildWormholeFragmentShader,
+  normalizeActiveShapeIds,
   WORMHOLE_VERTEX_SHADER,
 } from './wormholeShader';
 import { CATASTROPHE_ISO_FRAGMENT_SHADER } from './catastropheIsoShader';
@@ -613,7 +613,69 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const isRenderingMovieRef = useRef(false);
   const perfMonitorRef = useRef<AdaptiveRenderScaleMonitor>(new AdaptiveRenderScaleMonitor());
   const dirtyRef = useRef(true);
+  const isoCompositeDirtyRef = useRef(false);
   const overlayDirtyRef = useRef(true);
+  const targetGridVersionRef = useRef(0);
+  const lastPaintedCellCountRef = useRef(paintedCellCount);
+  const lastExcludedPaintedCellCountRef = useRef(excludedPaintedCellCount);
+
+  const catastropheGraphChanged =
+    !isSolvingRef.current &&
+    !solverSettlingRef.current &&
+    catastropheGraph !== catastropheGraphRef.current;
+
+  const shaderStateChanged =
+    appMode !== appModeRef.current ||
+    catastropheIso !== catastropheIsoRef.current ||
+    metricState !== metricStateRef.current ||
+    catastropheGraphChanged ||
+    orthoScale !== orthoScaleRef.current ||
+    controlCenter !== controlCenterRef.current ||
+    controlGridDensity !== controlGridDensityRef.current ||
+    catastropheLayers !== catastropheLayersRef.current ||
+    arrowheadStyles !== arrowheadStylesRef.current ||
+    graph !== graphRef.current ||
+    overlaps !== overlapsRef.current ||
+    maxSteps !== stepsRef.current ||
+    maxCrossings !== maxCrossingsRef.current ||
+    diagnosticMode !== diagnosticModeRef.current ||
+    quality !== qualityRef.current ||
+    room !== roomRef.current;
+
+  const isoLayerVisibilityChanged = isoLayerVisible !== isoLayerVisibleRef.current;
+
+  const overlay3dChanged =
+    appMode !== appModeRef.current ||
+    graph !== graphRef.current ||
+    room !== roomRef.current ||
+    workspaceSelection !== workspaceSelectionRef.current ||
+    showOverlay3d !== showOverlay3dRef.current ||
+    timeline !== timelineRef.current;
+
+  const overlay2dChanged =
+    appMode !== appModeRef.current ||
+    metricState !== metricStateRef.current ||
+    catastropheGraphChanged ||
+    orthoScale !== orthoScaleRef.current ||
+    controlCenter !== controlCenterRef.current ||
+    axisDomains !== axisDomainsRef.current ||
+    catastropheLayers !== catastropheLayersRef.current ||
+    arrowheadStyles !== arrowheadStylesRef.current ||
+    catastropheInteractionMode !== catastropheInteractionModeRef.current ||
+    selectedGeneratorId !== selectedGeneratorIdRef.current ||
+    mathHudOpen !== mathHudOpenRef.current ||
+    mathCursorSticky !== mathCursorStickyRef.current ||
+    paintedCellCount !== lastPaintedCellCountRef.current ||
+    excludedPaintedCellCount !== lastExcludedPaintedCellCountRef.current;
+
+  const mathTelemetryStateChanged =
+    mathHudOpen !== mathHudOpenRef.current ||
+    mathCursorSticky !== mathCursorStickyRef.current;
+
+  const shouldRedrawForOverlay3d =
+    overlay3dChanged &&
+    appMode === 'explorer' &&
+    (showOverlay3d || showOverlay3dRef.current);
 
   appModeRef.current = appMode;
   catastropheIsoRef.current = catastropheIso;
@@ -621,8 +683,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   metricStateRef.current = metricState;
   mathHudOpenRef.current = mathHudOpen;
   mathCursorStickyRef.current = mathCursorSticky;
-  telemetryDirtyRef.current = true;
-  if (!isSolvingRef.current && !solverSettlingRef.current) {
+  if (catastropheGraphChanged) {
     catastropheGraphRef.current = catastropheGraph;
   }
   orthoScaleRef.current = orthoScale;
@@ -641,7 +702,6 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   brushFalloffRef.current = brushFalloff;
   solverPaceRef.current = solverPace;
   isSolvingRef.current = isSolving;
-  particleOverlayDirtyRef.current = true;
   graphRef.current = graph;
   overlapsRef.current = overlaps;
   workspaceSelectionRef.current = workspaceSelection;
@@ -654,8 +714,26 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   timelineRef.current = timeline;
   durationSecRef.current = durationSec;
   loopAnimRef.current = loopAnim;
-  dirtyRef.current = true;
-  overlayDirtyRef.current = true;
+  lastPaintedCellCountRef.current = paintedCellCount;
+  lastExcludedPaintedCellCountRef.current = excludedPaintedCellCount;
+
+  if (shaderStateChanged || shouldRedrawForOverlay3d) {
+    dirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  }
+  if (isoLayerVisibilityChanged) {
+    isoCompositeDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  }
+  if (mathTelemetryStateChanged) {
+    telemetryDirtyRef.current = true;
+  }
+  if (overlay3dChanged) {
+    overlayDirtyRef.current = true;
+  }
+  if (overlay2dChanged) {
+    particleOverlayDirtyRef.current = true;
+  }
 
   // Close the bottom-left workspace switcher when clicking outside or pressing Escape
   useEffect(() => {
@@ -712,6 +790,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     renderer.domElement.className = 'block h-full w-full touch-none select-none';
     renderer.domElement.style.touchAction = 'none';
 
+    let skyVersion = 0;
+    let lastPackedMode: 'explorer' | 'catastrophe' | null = null;
+    let lastPackedGraph: MultiverseGraph | null = null;
+    let lastPackedSkyVersion = -1;
+    let isoTargetPopulated = false;
+    const specializedMaterials = new Map<string, THREE.ShaderMaterial>();
+    const MAX_CACHED_SHADERS = 24;
+
+    const disposeSpecializedMaterials = () => {
+      for (const mat of specializedMaterials.values()) {
+        mat.dispose();
+      }
+      specializedMaterials.clear();
+    };
+
     const onContextLost = (event: Event) => {
       event.preventDefault();
       perfMonitorRef.current.markIdleOrPaused();
@@ -720,6 +813,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const onContextRestored = () => {
       setShaderError(null);
       perfMonitorRef.current.markIdleOrPaused();
+      disposeSpecializedMaterials();
+      lastPackedGraph = null;
+      isoTargetPopulated = false;
       dirtyRef.current = true;
       overlayDirtyRef.current = true;
     };
@@ -755,6 +851,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     let packedGraph = packMultiverseToFloatBuffers(buildRenderGraph());
+    lastPackedMode = appModeRef.current;
+    lastPackedGraph =
+      appModeRef.current === 'catastrophe' ? catastropheGraphRef.current : graphRef.current;
+    lastPackedSkyVersion = appModeRef.current === 'catastrophe' ? 0 : skyVersion;
     let universeDataTex = createFloatTableTexture(
       packedGraph.universeData,
       packedGraph.universeWidth,
@@ -804,24 +904,45 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uSkyArray: { value: skyArrayManager.getTexture() },
     };
 
-    const material = new THREE.ShaderMaterial({
-      uniforms,
-      vertexShader: WORMHOLE_VERTEX_SHADER,
-      fragmentShader: WORMHOLE_FRAGMENT_SHADER,
-      glslVersion: THREE.GLSL3,
-      depthTest: false,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const isoMarchMaterial = new THREE.ShaderMaterial({
-      uniforms,
-      vertexShader: WORMHOLE_VERTEX_SHADER,
-      fragmentShader: WORMHOLE_FRAGMENT_SHADER_ISO,
-      glslVersion: THREE.GLSL3,
-      depthTest: false,
-      depthWrite: false,
-      toneMapped: false,
-    });
+    const extractActiveShapeIds = (g: MultiverseGraph): number[] =>
+      normalizeActiveShapeIds(g.wormholes.map((w) => w.shape));
+
+    let activeShapeIds = extractActiveShapeIds(
+      appModeRef.current === 'catastrophe' ? catastropheGraphRef.current : graphRef.current
+    );
+
+    const getSpecializedMaterial = (
+      shapeIds: readonly number[],
+      isometricLayers: boolean
+    ): THREE.ShaderMaterial => {
+      const key = `${isometricLayers ? 'iso' : 'flat'}:${shapeIds.join(',')}`;
+      const existing = specializedMaterials.get(key);
+      if (existing) {
+        // Refresh LRU order
+        specializedMaterials.delete(key);
+        specializedMaterials.set(key, existing);
+        return existing;
+      }
+      if (specializedMaterials.size >= MAX_CACHED_SHADERS) {
+        const oldestKey = specializedMaterials.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldest = specializedMaterials.get(oldestKey);
+          specializedMaterials.delete(oldestKey);
+          oldest?.dispose();
+        }
+      }
+      const created = new THREE.ShaderMaterial({
+        uniforms,
+        vertexShader: WORMHOLE_VERTEX_SHADER,
+        fragmentShader: buildWormholeFragmentShader(shapeIds, isometricLayers),
+        glslVersion: THREE.GLSL3,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      specializedMaterials.set(key, created);
+      return created;
+    };
 
     const quadScene = new THREE.Scene();
     const quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -836,7 +957,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         3
       )
     );
-    const quad = new THREE.Mesh(fullscreenTriGeo, material);
+    const quad = new THREE.Mesh(fullscreenTriGeo, getSpecializedMaterial(activeShapeIds, false));
     quad.frustumCulled = false;
     quadScene.add(quad);
 
@@ -1454,6 +1575,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           if (touched > 0) {
             brushStrokeState.lastWorldX = wx;
             brushStrokeState.lastWorldY = wy;
+            targetGridVersionRef.current += 1;
             setPaintedCellCount(countPaintedCells(targetGridRef.current));
             setExcludedPaintedCellCount(countExcludedPaintedCells(targetGridRef.current));
           }
@@ -2032,6 +2154,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       ctx.restore();
     };
 
+    // Offscreen cache for static Catastrophe Lab 2D canvas layers (calc bounds,
+    // force field vector grid, painted target field) so particle stepping, hover,
+    // slingshot aiming, and cursor hexagon moves only blit a single image.
+    const staticOverlayCanvas = document.createElement('canvas');
+    let staticCacheWidth = 0;
+    let staticCacheHeight = 0;
+    let staticCacheDpr = 0;
+    let staticCacheScale = -1;
+    let staticCacheCx = NaN;
+    let staticCacheCy = NaN;
+    let staticCacheDom: ControlAxisDomains | null = null;
+    let staticCacheCalcBounds = false;
+    let staticCacheForceVectors = false;
+    let staticCacheGraph: MultiverseGraph | null = null;
+    let staticCacheForceStyle = -1;
+    let staticCacheTargetStyle = -1;
+    let staticCacheTargetVersion = -1;
+
     const renderParticleOverlay = () => {
       const pCanvas = particleCanvasRef.current;
       if (!pCanvas) return;
@@ -2070,313 +2210,363 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const toPxY = (wy: number) => halfH - ((wy - cy) / scale) * halfH;
       const pxPerUnit = halfH / scale;
       const dom = axisDomainsRef.current;
-
-      // 1. Fixed World-Space Anchored Chart Frame at Sim [-4.0, +4.0] × [-4.0, +4.0]
-      const boxLeft = toPxX(WORLD_ANCHOR_MIN);
-      const boxRight = toPxX(WORLD_ANCHOR_MAX);
-      const boxTop = toPxY(WORLD_ANCHOR_MAX);
-      const boxBottom = toPxY(WORLD_ANCHOR_MIN);
-      const boxW = boxRight - boxLeft;
-      const boxH = boxBottom - boxTop;
-
-      if (
-        catastropheLayersRef.current.calcBoundary &&
-        boxRight > -40 &&
-        boxLeft < width + 40 &&
-        boxBottom > -40 &&
-        boxTop < height + 40
-      ) {
-        ctx.save();
-
-        // Subtle red exclusion wash outside the [-4, +4] calculation bounding box
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.05)';
-        ctx.beginPath();
-        ctx.rect(0, 0, width, height);
-        ctx.rect(boxLeft, boxTop, boxW, boxH);
-        ctx.fill('evenodd');
-
-        // Subtle origin crosshairs anchored to Sim (0, 0)
-        const midX = toPxX(0);
-        const midY = toPxY(0);
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 5]);
-        ctx.beginPath();
-        ctx.moveTo(boxLeft, midY);
-        ctx.lineTo(boxRight, midY);
-        ctx.moveTo(midX, boxTop);
-        ctx.lineTo(midX, boxBottom);
-        ctx.stroke();
-
-        // Faint dashed red calculation exclusion perimeter around [-4, +4]
-        ctx.strokeStyle = 'rgba(248, 113, 113, 0.56)';
-        ctx.lineWidth = 1.25;
-        ctx.setLineDash([6, 5]);
-        ctx.strokeRect(boxLeft, boxTop, boxW, boxH);
-        ctx.setLineDash([]);
-
-        // Crisp muted-red corner registration brackets
-        const cornerLen = 9;
-        ctx.strokeStyle = 'rgba(248, 113, 113, 0.78)';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(boxLeft, boxTop + cornerLen);
-        ctx.lineTo(boxLeft, boxTop);
-        ctx.lineTo(boxLeft + cornerLen, boxTop);
-        ctx.moveTo(boxRight - cornerLen, boxTop);
-        ctx.lineTo(boxRight, boxTop);
-        ctx.lineTo(boxRight, boxTop + cornerLen);
-        ctx.moveTo(boxLeft, boxBottom - cornerLen);
-        ctx.lineTo(boxLeft, boxBottom);
-        ctx.lineTo(boxLeft + cornerLen, boxBottom);
-        ctx.moveTo(boxRight - cornerLen, boxBottom);
-        ctx.lineTo(boxRight, boxBottom);
-        ctx.lineTo(boxRight, boxBottom - cornerLen);
-        ctx.stroke();
-
-        // Major world-space ticks & real-world labels on bottom (X) and left (Y) frame edges
-        const majorTicks = [-4, -2, 0, 2, 4];
-        ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.lineWidth = 1;
-
-        for (let tIdx = 0; tIdx < majorTicks.length; tIdx++) {
-          const tick = majorTicks[tIdx];
-          const isMid = tick === 0;
-          const tickLen = isMid ? 6 : 4.5;
-
-          // X-axis tick along bottom frame edge
-          const tx = toPxX(tick);
-          if (tx >= -40 && tx <= width + 40 && boxBottom >= -24 && boxBottom <= height + 24) {
-            ctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
-            ctx.beginPath();
-            ctx.moveTo(tx, boxBottom);
-            ctx.lineTo(tx, boxBottom + tickLen);
-            ctx.stroke();
-
-            const xLabel = formatAxisValue(
-              simToReal(tick, DEFAULT_CALIBRATION_SPAN, dom.x),
-              dom.x
-            );
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'top';
-            ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
-            const labelW = ctx.measureText(xLabel).width;
-            ctx.fillRect(tx - labelW * 0.5 - 3, boxBottom + tickLen + 1, labelW + 6, 12);
-            ctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
-            ctx.fillText(xLabel, tx, boxBottom + tickLen + 2);
-          }
-
-          // Y-axis tick along left frame edge
-          const ty = toPxY(tick);
-          if (ty >= -24 && ty <= height + 24 && boxLeft >= -60 && boxLeft <= width + 60) {
-            ctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
-            ctx.beginPath();
-            ctx.moveTo(boxLeft - tickLen, ty);
-            ctx.lineTo(boxLeft, ty);
-            ctx.stroke();
-
-            const yLabel = formatAxisValue(
-              simToReal(tick, DEFAULT_CALIBRATION_SPAN, dom.y),
-              dom.y
-            );
-            ctx.textAlign = 'right';
-            ctx.textBaseline = 'middle';
-            ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
-            const labelW = ctx.measureText(yLabel).width;
-            ctx.fillRect(boxLeft - tickLen - labelW - 7, ty - 6, labelW + 6, 12);
-            ctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
-            ctx.fillText(yLabel, boxLeft - tickLen - 4, ty);
-          }
-        }
-
-        // Subtle anchor & calculation exclusion labels along the top frame edge
-        if (boxTop >= 0 && boxTop <= height + 30) {
-          ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.textBaseline = 'bottom';
-          if (boxLeft >= -40 && boxLeft <= width + 40) {
-            ctx.textAlign = 'left';
-            ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
-            ctx.fillText(
-              `CALC BOUNDS [${WORLD_ANCHOR_MIN.toFixed(0)}, +${WORLD_ANCHOR_MAX.toFixed(0)}]`,
-              boxLeft + 2,
-              boxTop - 4
-            );
-          }
-          if (boxRight >= 40 && boxRight <= width + 60 && boxW >= 210) {
-            ctx.textAlign = 'right';
-            ctx.fillStyle = 'rgba(252, 165, 165, 0.72)';
-            ctx.fillText('OUTSIDE EXCLUDED FROM SOLVER', boxRight - 2, boxTop - 4);
-          }
-        }
-
-        ctx.restore();
-      }
-
       const ahStyles = arrowheadStylesRef.current;
+      const showCalcBoundary = catastropheLayersRef.current.calcBoundary;
+      const showForceVectors = catastropheLayersRef.current.forceVectors;
+      const activeForceGraph = catastropheGraphRef.current;
+      const targetGridVersion = targetGridVersionRef.current;
 
-      // 1.5. Local Force Field Vector Grid (actual summed forces at each control-plane position)
-      if (catastropheLayersRef.current.forceVectors) {
-        const activeForceGraph = catastropheGraphRef.current;
-        if (activeForceGraph !== cachedForceGraph) {
-          cachedForceGraph = activeForceGraph;
-          cachedForceMouths = compileMouthsForUniverse(activeForceGraph, 0);
+      const staticCacheDirty =
+        staticCacheWidth !== targetW ||
+        staticCacheHeight !== targetH ||
+        staticCacheDpr !== dpr ||
+        staticCacheScale !== scale ||
+        staticCacheCx !== cx ||
+        staticCacheCy !== cy ||
+        staticCacheDom !== dom ||
+        staticCacheCalcBounds !== showCalcBoundary ||
+        staticCacheForceVectors !== showForceVectors ||
+        (showForceVectors &&
+          (staticCacheGraph !== activeForceGraph ||
+            staticCacheForceStyle !== ahStyles.forceField)) ||
+        staticCacheTargetStyle !== ahStyles.paintedTarget ||
+        staticCacheTargetVersion !== targetGridVersion;
+
+      if (staticCacheDirty) {
+        if (staticOverlayCanvas.width !== targetW || staticOverlayCanvas.height !== targetH) {
+          staticOverlayCanvas.width = targetW;
+          staticOverlayCanvas.height = targetH;
         }
+        const sctx = staticOverlayCanvas.getContext('2d');
+        if (sctx) {
+          sctx.save();
+          sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          sctx.clearRect(0, 0, width, height);
 
-        if (cachedForceMouths.length > 0) {
-          const forceCell = Math.max(scale / 5.2, 0.22);
-          const halfWorldW = (width / Math.max(height, 1)) * scale;
-          const minWx = cx - halfWorldW - forceCell;
-          const maxWx = cx + halfWorldW + forceCell;
-          const minWy = cy - scale - forceCell;
-          const maxWy = cy + scale + forceCell;
-          const ixStart = Math.floor(minWx / forceCell);
-          const ixEnd = Math.ceil(maxWx / forceCell);
-          const iyStart = Math.floor(minWy / forceCell);
-          const iyEnd = Math.ceil(maxWy / forceCell);
-          const forceCellPx = forceCell * pxPerUnit;
-          const maxForcePx = Math.max(10, Math.min(34, forceCellPx * 0.62));
-          const forceStyle = ahStyles.forceField;
+          // 1. Fixed World-Space Anchored Chart Frame at Sim [-4.0, +4.0] × [-4.0, +4.0]
+          const boxLeft = toPxX(WORLD_ANCHOR_MIN);
+          const boxRight = toPxX(WORLD_ANCHOR_MAX);
+          const boxTop = toPxY(WORLD_ANCHOR_MAX);
+          const boxBottom = toPxY(WORLD_ANCHOR_MIN);
+          const boxW = boxRight - boxLeft;
+          const boxH = boxBottom - boxTop;
 
-          ctx.save();
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
+          if (
+            showCalcBoundary &&
+            boxRight > -40 &&
+            boxLeft < width + 40 &&
+            boxBottom > -40 &&
+            boxTop < height + 40
+          ) {
+            sctx.save();
 
-          for (let ix = ixStart; ix <= ixEnd; ix++) {
-            const wx = (ix + 0.5) * forceCell;
-            const px = toPxX(wx);
-            if (px < -24 || px > width + 24) continue;
+            // Subtle red exclusion wash outside the [-4, +4] calculation bounding box
+            sctx.fillStyle = 'rgba(239, 68, 68, 0.05)';
+            sctx.beginPath();
+            sctx.rect(0, 0, width, height);
+            sctx.rect(boxLeft, boxTop, boxW, boxH);
+            sctx.fill('evenodd');
 
-            for (let iy = iyStart; iy <= iyEnd; iy++) {
-              const wy = (iy + 0.5) * forceCell;
-              const py = toPxY(wy);
-              if (py < -24 || py > height + 24) continue;
+            // Subtle origin crosshairs anchored to Sim (0, 0)
+            const midX = toPxX(0);
+            const midY = toPxY(0);
+            sctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+            sctx.lineWidth = 1;
+            sctx.setLineDash([3, 5]);
+            sctx.beginPath();
+            sctx.moveTo(boxLeft, midY);
+            sctx.lineTo(boxRight, midY);
+            sctx.moveTo(midX, boxTop);
+            sctx.lineTo(midX, boxBottom);
+            sctx.stroke();
 
-              const sample = evalCompiledMouths2D(cachedForceMouths, wx, wy);
-              const mag = Math.hypot(sample.ax, sample.ay);
-              if (mag < 0.08) continue;
+            // Faint dashed red calculation exclusion perimeter around [-4, +4]
+            sctx.strokeStyle = 'rgba(248, 113, 113, 0.56)';
+            sctx.lineWidth = 1.25;
+            sctx.setLineDash([6, 5]);
+            sctx.strokeRect(boxLeft, boxTop, boxW, boxH);
+            sctx.setLineDash([]);
 
-              const norm = Math.min(1, mag / (mag + 3.2));
-              const lenPx = 7 + norm * (maxForcePx - 7);
-              const ux = sample.ax / mag;
-              const uy = -sample.ay / mag;
-              const halfLen = lenPx * 0.5;
-              const x0 = px - ux * halfLen;
-              const y0 = py - uy * halfLen;
-              const x1 = px + ux * halfLen;
-              const y1 = py + uy * halfLen;
+            // Crisp muted-red corner registration brackets
+            const cornerLen = 9;
+            sctx.strokeStyle = 'rgba(248, 113, 113, 0.78)';
+            sctx.lineWidth = 1.4;
+            sctx.beginPath();
+            sctx.moveTo(boxLeft, boxTop + cornerLen);
+            sctx.lineTo(boxLeft, boxTop);
+            sctx.lineTo(boxLeft + cornerLen, boxTop);
+            sctx.moveTo(boxRight - cornerLen, boxTop);
+            sctx.lineTo(boxRight, boxTop);
+            sctx.lineTo(boxRight, boxTop + cornerLen);
+            sctx.moveTo(boxLeft, boxBottom - cornerLen);
+            sctx.lineTo(boxLeft, boxBottom);
+            sctx.lineTo(boxLeft + cornerLen, boxBottom);
+            sctx.moveTo(boxRight - cornerLen, boxBottom);
+            sctx.lineTo(boxRight, boxBottom);
+            sctx.lineTo(boxRight, boxBottom - cornerLen);
+            sctx.stroke();
 
-              const headLen = Math.min(8.5, Math.max(5.0, lenPx * 0.36));
-              const headHalfW = headLen * 0.68;
-              const trim = Math.min(lenPx * 0.85, getArrowheadShaftTrim(forceStyle, headLen));
-              const sx1 = x1 - ux * trim;
-              const sy1 = y1 - uy * trim;
+            // Major world-space ticks & real-world labels on bottom (X) and left (Y) frame edges
+            const majorTicks = [-4, -2, 0, 2, 4];
+            sctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+            sctx.lineWidth = 1;
 
-              const alpha = 0.28 + norm * 0.64;
-              const strokeCol = `rgba(52, 211, 153, ${alpha.toFixed(3)})`;
-              const headCol = `rgba(167, 243, 208, ${Math.min(0.96, alpha + 0.14).toFixed(3)})`;
+            for (let tIdx = 0; tIdx < majorTicks.length; tIdx++) {
+              const tick = majorTicks[tIdx];
+              const isMid = tick === 0;
+              const tickLen = isMid ? 6 : 4.5;
 
-              ctx.strokeStyle = strokeCol;
-              ctx.lineWidth = 1.2 + norm * 0.55;
-              ctx.beginPath();
-              ctx.moveTo(x0, y0);
-              ctx.lineTo(sx1, sy1);
-              ctx.stroke();
+              // X-axis tick along bottom frame edge
+              const tx = toPxX(tick);
+              if (tx >= -40 && tx <= width + 40 && boxBottom >= -24 && boxBottom <= height + 24) {
+                sctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
+                sctx.beginPath();
+                sctx.moveTo(tx, boxBottom);
+                sctx.lineTo(tx, boxBottom + tickLen);
+                sctx.stroke();
 
-              drawCanvasArrowhead(
-                ctx,
-                x1,
-                y1,
-                ux,
-                uy,
-                headLen,
-                headHalfW,
-                forceStyle,
-                headCol,
-                1.2 + norm * 0.45
-              );
+                const xLabel = formatAxisValue(
+                  simToReal(tick, DEFAULT_CALIBRATION_SPAN, dom.x),
+                  dom.x
+                );
+                sctx.textAlign = 'center';
+                sctx.textBaseline = 'top';
+                sctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+                const labelW = sctx.measureText(xLabel).width;
+                sctx.fillRect(tx - labelW * 0.5 - 3, boxBottom + tickLen + 1, labelW + 6, 12);
+                sctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
+                sctx.fillText(xLabel, tx, boxBottom + tickLen + 2);
+              }
+
+              // Y-axis tick along left frame edge
+              const ty = toPxY(tick);
+              if (ty >= -24 && ty <= height + 24 && boxLeft >= -60 && boxLeft <= width + 60) {
+                sctx.strokeStyle = isMid ? 'rgba(56, 189, 248, 0.7)' : 'rgba(248, 113, 113, 0.52)';
+                sctx.beginPath();
+                sctx.moveTo(boxLeft - tickLen, ty);
+                sctx.lineTo(boxLeft, ty);
+                sctx.stroke();
+
+                const yLabel = formatAxisValue(
+                  simToReal(tick, DEFAULT_CALIBRATION_SPAN, dom.y),
+                  dom.y
+                );
+                sctx.textAlign = 'right';
+                sctx.textBaseline = 'middle';
+                sctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+                const labelW = sctx.measureText(yLabel).width;
+                sctx.fillRect(boxLeft - tickLen - labelW - 7, ty - 6, labelW + 6, 12);
+                sctx.fillStyle = isMid ? 'rgba(125, 211, 252, 0.95)' : 'rgba(203, 213, 225, 0.85)';
+                sctx.fillText(yLabel, boxLeft - tickLen - 4, ty);
+              }
+            }
+
+            // Subtle anchor & calculation exclusion labels along the top frame edge
+            if (boxTop >= 0 && boxTop <= height + 30) {
+              sctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+              sctx.textBaseline = 'bottom';
+              if (boxLeft >= -40 && boxLeft <= width + 40) {
+                sctx.textAlign = 'left';
+                sctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+                sctx.fillText(
+                  `CALC BOUNDS [${WORLD_ANCHOR_MIN.toFixed(0)}, +${WORLD_ANCHOR_MAX.toFixed(0)}]`,
+                  boxLeft + 2,
+                  boxTop - 4
+                );
+              }
+              if (boxRight >= 40 && boxRight <= width + 60 && boxW >= 210) {
+                sctx.textAlign = 'right';
+                sctx.fillStyle = 'rgba(252, 165, 165, 0.72)';
+                sctx.fillText('OUTSIDE EXCLUDED FROM SOLVER', boxRight - 2, boxTop - 4);
+              }
+            }
+
+            sctx.restore();
+          }
+
+          // 1.5. Local Force Field Vector Grid (actual summed forces at each control-plane position)
+          if (showForceVectors) {
+            if (activeForceGraph !== cachedForceGraph) {
+              cachedForceGraph = activeForceGraph;
+              cachedForceMouths = compileMouthsForUniverse(activeForceGraph, 0);
+            }
+
+            if (cachedForceMouths.length > 0) {
+              const forceCell = Math.max(scale / 5.2, 0.22);
+              const halfWorldW = (width / Math.max(height, 1)) * scale;
+              const minWx = cx - halfWorldW - forceCell;
+              const maxWx = cx + halfWorldW + forceCell;
+              const minWy = cy - scale - forceCell;
+              const maxWy = cy + scale + forceCell;
+              const ixStart = Math.floor(minWx / forceCell);
+              const ixEnd = Math.ceil(maxWx / forceCell);
+              const iyStart = Math.floor(minWy / forceCell);
+              const iyEnd = Math.ceil(maxWy / forceCell);
+              const forceCellPx = forceCell * pxPerUnit;
+              const maxForcePx = Math.max(10, Math.min(34, forceCellPx * 0.62));
+              const forceStyle = ahStyles.forceField;
+
+              sctx.save();
+              sctx.lineCap = 'round';
+              sctx.lineJoin = 'round';
+
+              for (let ix = ixStart; ix <= ixEnd; ix++) {
+                const wx = (ix + 0.5) * forceCell;
+                const px = toPxX(wx);
+                if (px < -24 || px > width + 24) continue;
+
+                for (let iy = iyStart; iy <= iyEnd; iy++) {
+                  const wy = (iy + 0.5) * forceCell;
+                  const py = toPxY(wy);
+                  if (py < -24 || py > height + 24) continue;
+
+                  const sample = evalCompiledMouths2D(cachedForceMouths, wx, wy);
+                  const mag = Math.hypot(sample.ax, sample.ay);
+                  if (mag < 0.08) continue;
+
+                  const norm = Math.min(1, mag / (mag + 3.2));
+                  const lenPx = 7 + norm * (maxForcePx - 7);
+                  const ux = sample.ax / mag;
+                  const uy = -sample.ay / mag;
+                  const halfLen = lenPx * 0.5;
+                  const x0 = px - ux * halfLen;
+                  const y0 = py - uy * halfLen;
+                  const x1 = px + ux * halfLen;
+                  const y1 = py + uy * halfLen;
+
+                  const headLen = Math.min(8.5, Math.max(5.0, lenPx * 0.36));
+                  const headHalfW = headLen * 0.68;
+                  const trim = Math.min(lenPx * 0.85, getArrowheadShaftTrim(forceStyle, headLen));
+                  const sx1 = x1 - ux * trim;
+                  const sy1 = y1 - uy * trim;
+
+                  const alpha = 0.28 + norm * 0.64;
+                  const strokeCol = `rgba(52, 211, 153, ${alpha.toFixed(3)})`;
+                  const headCol = `rgba(167, 243, 208, ${Math.min(0.96, alpha + 0.14).toFixed(3)})`;
+
+                  sctx.strokeStyle = strokeCol;
+                  sctx.lineWidth = 1.2 + norm * 0.55;
+                  sctx.beginPath();
+                  sctx.moveTo(x0, y0);
+                  sctx.lineTo(sx1, sy1);
+                  sctx.stroke();
+
+                  drawCanvasArrowhead(
+                    sctx,
+                    x1,
+                    y1,
+                    ux,
+                    uy,
+                    headLen,
+                    headHalfW,
+                    forceStyle,
+                    headCol,
+                    1.2 + norm * 0.45
+                  );
+                }
+              }
+              sctx.restore();
             }
           }
-          ctx.restore();
+
+          // 2. Painted Target Vector Field Overlay (full visible area; dimmer outside calculation bounds)
+          const targetGrid = targetGridRef.current;
+          const cellPx = targetGrid.cellSize * pxPerUnit;
+          const maxArrowPx = Math.max(8, Math.min(34, cellPx * 0.92));
+          const targetStyle = ahStyles.paintedTarget;
+
+          sctx.save();
+          sctx.lineCap = 'round';
+          sctx.lineJoin = 'round';
+          for (const cell of targetGrid.cells.values()) {
+            if (cell.weight < 0.02) continue;
+
+            const px = toPxX(cell.x);
+            const py = toPxY(cell.y);
+            if (px < -28 || px > width + 28 || py < -28 || py > height + 28) continue;
+
+            const tvx = cell.vx;
+            const tvy = cell.vy;
+            const mag = Math.hypot(tvx, tvy);
+            if (mag < 1e-4) continue;
+
+            const ux = tvx / mag;
+            const uy = -tvy / mag; // +Y world is -Y canvas
+            const lenPx = Math.min(maxArrowPx, 7 + mag * 4.4);
+            const halfLen = lenPx * 0.5;
+            const x0 = px - ux * halfLen;
+            const y0 = py - uy * halfLen;
+            const x1 = px + ux * halfLen;
+            const y1 = py + uy * halfLen;
+
+            const headLen = Math.min(7.5, Math.max(4.5, lenPx * 0.42));
+            const headHalfW = headLen * 0.66;
+            const trim = Math.min(lenPx * 0.85, getArrowheadShaftTrim(targetStyle, headLen));
+            const sx1 = x1 - ux * trim;
+            const sy1 = y1 - uy * trim;
+
+            const inBounds = cell.inBounds;
+            const alpha = inBounds
+              ? 0.32 + Math.min(1, cell.weight) * 0.62
+              : 0.16 + Math.min(1, cell.weight) * 0.28;
+            sctx.strokeStyle = inBounds
+              ? `rgba(244, 114, 182, ${alpha.toFixed(3)})`
+              : `rgba(248, 113, 113, ${alpha.toFixed(3)})`;
+            sctx.lineWidth = inBounds ? 1.45 : 1.15;
+            sctx.setLineDash(inBounds ? [3, 2] : [2, 3]);
+            sctx.beginPath();
+            sctx.moveTo(x0, y0);
+            sctx.lineTo(sx1, sy1);
+            sctx.stroke();
+            sctx.setLineDash([]);
+
+            // STIXGeneral arrowhead
+            const headColor = inBounds
+              ? `rgba(249, 168, 212, ${Math.min(1, alpha + 0.12).toFixed(3)})`
+              : `rgba(252, 165, 165, ${Math.min(0.6, alpha + 0.08).toFixed(3)})`;
+            drawCanvasArrowhead(
+              sctx,
+              x1,
+              y1,
+              ux,
+              uy,
+              headLen,
+              headHalfW,
+              targetStyle,
+              headColor,
+              inBounds ? 1.35 : 1.1
+            );
+
+            // Anchor cell dot
+            sctx.fillStyle = inBounds
+              ? `rgba(244, 114, 182, ${(alpha * 0.75).toFixed(3)})`
+              : `rgba(248, 113, 113, ${(alpha * 0.65).toFixed(3)})`;
+            sctx.beginPath();
+            sctx.arc(x0, y0, 1.35, 0, Math.PI * 2);
+            sctx.fill();
+          }
+          sctx.restore();
+          sctx.restore();
+
+          staticCacheWidth = targetW;
+          staticCacheHeight = targetH;
+          staticCacheDpr = dpr;
+          staticCacheScale = scale;
+          staticCacheCx = cx;
+          staticCacheCy = cy;
+          staticCacheDom = dom;
+          staticCacheCalcBounds = showCalcBoundary;
+          staticCacheForceVectors = showForceVectors;
+          staticCacheGraph = activeForceGraph;
+          staticCacheForceStyle = ahStyles.forceField;
+          staticCacheTargetStyle = ahStyles.paintedTarget;
+          staticCacheTargetVersion = targetGridVersion;
         }
       }
 
-      // 2. Painted Target Vector Field Overlay (full visible area; dimmer outside calculation bounds)
-      const targetGrid = targetGridRef.current;
-      const cellPx = targetGrid.cellSize * pxPerUnit;
-      const maxArrowPx = Math.max(8, Math.min(34, cellPx * 0.92));
-      const targetStyle = ahStyles.paintedTarget;
-
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      for (const cell of targetGrid.cells.values()) {
-        if (cell.weight < 0.02) continue;
-
-        const px = toPxX(cell.x);
-        const py = toPxY(cell.y);
-        if (px < -28 || px > width + 28 || py < -28 || py > height + 28) continue;
-
-        const tvx = cell.vx;
-        const tvy = cell.vy;
-        const mag = Math.hypot(tvx, tvy);
-        if (mag < 1e-4) continue;
-
-        const ux = tvx / mag;
-        const uy = -tvy / mag; // +Y world is -Y canvas
-        const lenPx = Math.min(maxArrowPx, 7 + mag * 4.4);
-        const halfLen = lenPx * 0.5;
-        const x0 = px - ux * halfLen;
-        const y0 = py - uy * halfLen;
-        const x1 = px + ux * halfLen;
-        const y1 = py + uy * halfLen;
-
-        const headLen = Math.min(7.5, Math.max(4.5, lenPx * 0.42));
-        const headHalfW = headLen * 0.66;
-        const trim = Math.min(lenPx * 0.85, getArrowheadShaftTrim(targetStyle, headLen));
-        const sx1 = x1 - ux * trim;
-        const sy1 = y1 - uy * trim;
-
-        const inBounds = cell.inBounds;
-        const alpha = inBounds
-          ? 0.32 + Math.min(1, cell.weight) * 0.62
-          : 0.16 + Math.min(1, cell.weight) * 0.28;
-        ctx.strokeStyle = inBounds
-          ? `rgba(244, 114, 182, ${alpha.toFixed(3)})`
-          : `rgba(248, 113, 113, ${alpha.toFixed(3)})`;
-        ctx.lineWidth = inBounds ? 1.45 : 1.15;
-        ctx.setLineDash(inBounds ? [3, 2] : [2, 3]);
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        ctx.lineTo(sx1, sy1);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // STIXGeneral arrowhead
-        const headColor = inBounds
-          ? `rgba(249, 168, 212, ${Math.min(1, alpha + 0.12).toFixed(3)})`
-          : `rgba(252, 165, 165, ${Math.min(0.6, alpha + 0.08).toFixed(3)})`;
-        drawCanvasArrowhead(
-          ctx,
-          x1,
-          y1,
-          ux,
-          uy,
-          headLen,
-          headHalfW,
-          targetStyle,
-          headColor,
-          inBounds ? 1.35 : 1.1
-        );
-
-        // Anchor cell dot
-        ctx.fillStyle = inBounds
-          ? `rgba(244, 114, 182, ${(alpha * 0.75).toFixed(3)})`
-          : `rgba(248, 113, 113, ${(alpha * 0.65).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(x0, y0, 1.35, 0, Math.PI * 2);
-        ctx.fill();
+      if (staticOverlayCanvas.width > 0 && staticOverlayCanvas.height > 0) {
+        ctx.drawImage(staticOverlayCanvas, 0, 0, width, height);
       }
-      ctx.restore();
 
       // 2.5. Interactive Fold Generator Handles & Name Tags
       const generators = catastropheGraphRef.current.wormholes;
@@ -2739,6 +2929,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const buf = uniforms.uResolution.value;
       if (isoTarget.width !== buf.x || isoTarget.height !== buf.y) {
         isoTarget.setSize(Math.max(1, Math.round(buf.x)), Math.max(1, Math.round(buf.y)));
+        isoTargetPopulated = false;
       }
       syncParticleCanvasSize();
       setCatastropheViewportSize((prev) =>
@@ -2979,54 +3170,67 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         0
       );
 
-      const nextPacked = packMultiverseToFloatBuffers(buildRenderGraph(), {
-        universeData: packedGraph.universeData,
-        mouthData: packedGraph.mouthData,
-        gridOverrideData: packedGraph.gridOverrideData,
-      });
+      const activeSourceGraph = isCatastrophe ? catastropheGraphRef.current : graphRef.current;
+      const activeSkyVersion = isCatastrophe ? 0 : skyVersion;
+
+      if (
+        activeSourceGraph !== lastPackedGraph ||
+        appModeRef.current !== lastPackedMode ||
+        activeSkyVersion !== lastPackedSkyVersion
+      ) {
+        const nextPacked = packMultiverseToFloatBuffers(buildRenderGraph(), {
+          universeData: packedGraph.universeData,
+          mouthData: packedGraph.mouthData,
+          gridOverrideData: packedGraph.gridOverrideData,
+        });
+
+        if (nextPacked.universeData !== packedGraph.universeData) {
+          universeDataTex.dispose();
+          universeDataTex = createFloatTableTexture(
+            nextPacked.universeData,
+            nextPacked.universeWidth,
+            nextPacked.universeHeight
+          );
+          uniforms.uUniverseData.value = universeDataTex;
+        } else {
+          universeDataTex.needsUpdate = true;
+        }
+
+        if (nextPacked.mouthData !== packedGraph.mouthData) {
+          mouthDataTex.dispose();
+          mouthDataTex = createFloatTableTexture(
+            nextPacked.mouthData,
+            nextPacked.mouthWidth,
+            nextPacked.mouthHeight
+          );
+          uniforms.uMouthData.value = mouthDataTex;
+        } else {
+          mouthDataTex.needsUpdate = true;
+        }
+
+        if (nextPacked.gridOverrideData !== packedGraph.gridOverrideData) {
+          gridOverrideTex.dispose();
+          gridOverrideTex = createByteTableTexture(
+            nextPacked.gridOverrideData,
+            nextPacked.gridOverrideWidth,
+            nextPacked.gridOverrideHeight
+          );
+          uniforms.uGridLineOverrides.value = gridOverrideTex;
+        } else {
+          gridOverrideTex.needsUpdate = true;
+        }
+
+        packedGraph = nextPacked;
+        activeShapeIds = extractActiveShapeIds(activeSourceGraph);
+        lastPackedGraph = activeSourceGraph;
+        lastPackedMode = appModeRef.current;
+        lastPackedSkyVersion = activeSkyVersion;
+      }
 
       const clampedStart = isCatastrophe
         ? 0
-        : clamp(roomRef.current, 0, Math.max(0, nextPacked.universeCount - 1));
+        : clamp(roomRef.current, 0, Math.max(0, packedGraph.universeCount - 1));
       uniforms.uStartUniverse.value = clampedStart;
-
-      if (nextPacked.universeData !== packedGraph.universeData) {
-        universeDataTex.dispose();
-        universeDataTex = createFloatTableTexture(
-          nextPacked.universeData,
-          nextPacked.universeWidth,
-          nextPacked.universeHeight
-        );
-        uniforms.uUniverseData.value = universeDataTex;
-      } else {
-        universeDataTex.needsUpdate = true;
-      }
-
-      if (nextPacked.mouthData !== packedGraph.mouthData) {
-        mouthDataTex.dispose();
-        mouthDataTex = createFloatTableTexture(
-          nextPacked.mouthData,
-          nextPacked.mouthWidth,
-          nextPacked.mouthHeight
-        );
-        uniforms.uMouthData.value = mouthDataTex;
-      } else {
-        mouthDataTex.needsUpdate = true;
-      }
-
-      if (nextPacked.gridOverrideData !== packedGraph.gridOverrideData) {
-        gridOverrideTex.dispose();
-        gridOverrideTex = createByteTableTexture(
-          nextPacked.gridOverrideData,
-          nextPacked.gridOverrideWidth,
-          nextPacked.gridOverrideHeight
-        );
-        uniforms.uGridLineOverrides.value = gridOverrideTex;
-      } else {
-        gridOverrideTex.needsUpdate = true;
-      }
-
-      packedGraph = nextPacked;
       uniforms.uUniverseCount.value = packedGraph.universeCount;
       uniforms.uMouthCount.value = packedGraph.mouthCount;
       uniforms.uSkyArray.value = skyArrayManager.getTexture();
@@ -3078,7 +3282,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         appModeRef.current === 'catastrophe' &&
         catastropheIsoRef.current &&
         !isRenderingMovieRef.current;
-      quad.material = useIso ? isoMarchMaterial : material;
+      quad.material = getSpecializedMaterial(activeShapeIds, useIso);
       if (useIso) {
         const buf = uniforms.uResolution.value;
         const width = Math.max(1, Math.round(buf.x));
@@ -3095,6 +3299,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         renderer.clear();
         renderer.render(quadScene, quadCamera);
         renderer.setRenderTarget(null);
+        isoTargetPopulated = true;
+        isoCompositeDirtyRef.current = false;
+      } else {
+        isoTargetPopulated = false;
+        isoCompositeDirtyRef.current = false;
       }
       renderer.clear();
       renderer.render(useIso ? isoScene : quadScene, quadCamera);
@@ -3352,6 +3561,28 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         }
 
         if (!needsShaderPass) {
+          if (
+            catastropheIsoRef.current &&
+            isoCompositeDirtyRef.current &&
+            isoTargetPopulated &&
+            !isRenderingMovieRef.current
+          ) {
+            isoCompositeDirtyRef.current = false;
+            isoUniforms.uLayerMask.value = isoLayerVisibilityMask(isoLayerVisibleRef.current);
+            renderer.clear();
+            renderer.render(isoScene, quadCamera);
+            if (mathHudOpenRef.current && telemetryDirtyRef.current) {
+              lastMathHudUpdate = time;
+              telemetryDirtyRef.current = false;
+              evaluateMathTelemetryAtCurrentHex();
+            }
+            return;
+          }
+          if (mathHudOpenRef.current && telemetryDirtyRef.current) {
+            lastMathHudUpdate = time;
+            telemetryDirtyRef.current = false;
+            evaluateMathTelemetryAtCurrentHex();
+          }
           perfMonitorRef.current.markIdleOrPaused();
           return;
         }
@@ -3365,6 +3596,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         transitIfInside();
         const needsStartupProbe = perfMonitorRef.current.needsStartupProbeFrame();
         if (!moved && !kbMoved && !dirtyRef.current && !needsStartupProbe) {
+          if (mathHudOpenRef.current && telemetryDirtyRef.current) {
+            lastMathHudUpdate = time;
+            telemetryDirtyRef.current = false;
+            evaluateMathTelemetryAtCurrentHex();
+          }
           perfMonitorRef.current.markIdleOrPaused();
           return;
         }
@@ -3488,6 +3724,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           );
           texture.dispose();
           skyArrayManager.setLayer(universeId, layerPixels);
+          skyVersion += 1;
           setSkyMeta(universeId, { fileLabel: file.name, isLoading: false, error: null });
           syncGraphLayersToState(universeId, { isHdr: true, skyMode: 'texture' });
         } catch (err) {
@@ -3511,6 +3748,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           skyArrayManager.getLayerHeight()
         );
         skyArrayManager.setLayer(universeId, layerPixels);
+        skyVersion += 1;
         setSkyMeta(universeId, { fileLabel: file.name, isLoading: false, error: null });
         syncGraphLayersToState(universeId, { isHdr: false, skyMode: 'texture' });
       };
@@ -3532,6 +3770,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const clearUniverseSky = (universeId: string) => {
       loadSeqById.set(universeId, (loadSeqById.get(universeId) ?? 0) + 1);
       skyArrayManager.removeLayer(universeId);
+      skyVersion += 1;
       const prevUrl = objectUrls.get(universeId);
       if (prevUrl) {
         URL.revokeObjectURL(prevUrl);
@@ -3558,6 +3797,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         if (keepIds?.has(u.id)) continue;
         skyArrayManager.removeLayer(u.id);
       }
+      skyVersion += 1;
       setSkyMetaById((prev) => {
         if (!keepIds || keepIds.size === 0) return {};
         const next: Record<string, UniverseSkyMeta> = {};
@@ -3607,8 +3847,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
       controls.dispose();
-      material.dispose();
-      isoMarchMaterial.dispose();
+      disposeSpecializedMaterials();
       isoMaterial.dispose();
       isoTarget.dispose();
       quad.geometry.dispose();
@@ -3621,6 +3860,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         URL.revokeObjectURL(url);
       }
       objectUrls.clear();
+      staticOverlayCanvas.width = 0;
+      staticOverlayCanvas.height = 0;
       renderer.dispose();
       renderer.domElement.remove();
     };
@@ -4042,6 +4283,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     particleBurstIndexRef.current = 0;
     setParticleCount(0);
     clearTargetVectorGrid(targetGridRef.current);
+    targetGridVersionRef.current += 1;
     setPaintedCellCount(0);
     setExcludedPaintedCellCount(0);
     setCatastropheReadout(null);
@@ -4062,6 +4304,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const handleClearPaintedField = () => {
     stopCatastropheSolver(false);
     clearTargetVectorGrid(targetGridRef.current);
+    targetGridVersionRef.current += 1;
     setPaintedCellCount(0);
     setExcludedPaintedCellCount(0);
     setSolverFitError(null);
@@ -5544,7 +5787,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                       const next = [...prev];
                       next[layerIndex] = prev[layerIndex] === false;
                       isoLayerVisibleRef.current = next;
-                      dirtyRef.current = true;
+                      isoCompositeDirtyRef.current = true;
                       return next;
                     });
                   }}
@@ -5558,7 +5801,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                         ? ISO_LAYERS.map(() => true)
                         : ISO_LAYERS.map((_, idx) => idx === layerIndex);
                       isoLayerVisibleRef.current = next;
-                      dirtyRef.current = true;
+                      isoCompositeDirtyRef.current = true;
                       return next;
                     });
                   }}
@@ -5750,7 +5993,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     const next = ISO_LAYERS.map(() => true);
                     isoLayerVisibleRef.current = next;
                     setIsoLayerVisible(next);
-                    dirtyRef.current = true;
+                    isoCompositeDirtyRef.current = true;
                   }}
                   className="text-slate-300 transition hover:text-cyan-200 disabled:cursor-default disabled:text-slate-600"
                 >
@@ -5763,7 +6006,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     const next = ISO_LAYERS.map(() => false);
                     isoLayerVisibleRef.current = next;
                     setIsoLayerVisible(next);
-                    dirtyRef.current = true;
+                    isoCompositeDirtyRef.current = true;
                   }}
                   className="text-slate-400 transition hover:text-slate-100 disabled:cursor-default disabled:text-slate-600"
                 >

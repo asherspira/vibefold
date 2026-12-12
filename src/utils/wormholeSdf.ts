@@ -780,6 +780,62 @@ export function wormholeSdf(
   }
 }
 
+export function wormholeNormalInto(
+  shape: number,
+  x: number,
+  y: number,
+  z: number,
+  radius: number,
+  scale: ShapeScale,
+  out: [number, number, number]
+): void {
+  const sx = Math.max(scale[0], 0.05);
+  const sy = Math.max(scale[1], 0.05);
+  const sz = Math.max(scale[2], 0.05);
+  if (shape === 0) {
+    const gx = x / (sx * sx);
+    const gy = y / (sy * sy);
+    const gz = z / (sz * sz);
+    const glen = Math.hypot(gx, gy, gz);
+    if (glen > 1e-8) {
+      out[0] = gx / glen;
+      out[1] = gy / glen;
+      out[2] = gz / glen;
+    } else {
+      out[0] = 0;
+      out[1] = 0;
+      out[2] = 1;
+    }
+    return;
+  }
+  const sMin = Math.min(sx, sy, sz);
+  const e = Math.max(radius * sMin * 1.5e-3, 1e-4);
+  const f1 = wormholeSdf(shape, x + e, y - e, z - e, radius, scale);
+  const f2 = wormholeSdf(shape, x - e, y - e, z + e, radius, scale);
+  const f3 = wormholeSdf(shape, x - e, y + e, z - e, radius, scale);
+  const f4 = wormholeSdf(shape, x + e, y + e, z + e, radius, scale);
+  const dx = f1 - f2 - f3 + f4;
+  const dy = -f1 - f2 + f3 + f4;
+  const dz = -f1 + f2 - f3 + f4;
+  const glen = Math.hypot(dx, dy, dz);
+  if (glen > 1e-8) {
+    out[0] = dx / glen;
+    out[1] = dy / glen;
+    out[2] = dz / glen;
+    return;
+  }
+  const plen = Math.hypot(x, y, z);
+  if (plen > 1e-8) {
+    out[0] = x / plen;
+    out[1] = y / plen;
+    out[2] = z / plen;
+    return;
+  }
+  out[0] = 0;
+  out[1] = 0;
+  out[2] = 1;
+}
+
 export function wormholeNormal(
   shape: number,
   x: number,
@@ -788,16 +844,9 @@ export function wormholeNormal(
   radius: number,
   scale: ShapeScale = DEFAULT_SHAPE_SCALE
 ): [number, number, number] {
-  const sMin = Math.min(Math.max(scale[0], 0.05), Math.max(scale[1], 0.05), Math.max(scale[2], 0.05));
-  const e = Math.max(radius * sMin * 1.5e-3, 1e-4);
-  const dx = wormholeSdf(shape, x + e, y, z, radius, scale) - wormholeSdf(shape, x - e, y, z, radius, scale);
-  const dy = wormholeSdf(shape, x, y + e, z, radius, scale) - wormholeSdf(shape, x, y - e, z, radius, scale);
-  const dz = wormholeSdf(shape, x, y, z + e, radius, scale) - wormholeSdf(shape, x, y, z - e, radius, scale);
-  const glen = Math.hypot(dx, dy, dz);
-  if (glen > 1e-8) return [dx / glen, dy / glen, dz / glen];
-  const plen = Math.hypot(x, y, z);
-  if (plen > 1e-8) return [x / plen, y / plen, z / plen];
-  return [0, 0, 1];
+  const out: [number, number, number] = [0, 0, 1];
+  wormholeNormalInto(shape, x, y, z, radius, scale, out);
+  return out;
 }
 
 /**

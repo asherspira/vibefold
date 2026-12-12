@@ -1,12 +1,10 @@
 import {
-  wormholeNormal,
+  wormholeNormalInto,
   wormholeSdf,
   type WormholeShapeId,
 } from './wormholeSdf.ts';
 import {
   normalizeQuaternion,
-  quatRotateInvVec3,
-  quatRotateVec3,
   type MouthFieldType,
   type MultiverseGraph,
 } from './wormholeMultiverse.ts';
@@ -154,49 +152,77 @@ export function compileMouthsForUniverse(
   return out;
 }
 
-export interface EvaluatedMouthSample {
-  mouth: CompiledMouth;
-  gap: number;
-  outwardN: [number, number, number];
-  localPos: [number, number, number];
-  accel: [number, number, number];
-}
+const _normalScratch: [number, number, number] = [0, 0, 1];
+const _mouthScratch = { gap: 0, ax: 0, ay: 0, nx: 0, ny: 0, nz: 1 };
 
 /**
- * CPU mirror of WORMHOLE_FRAGMENT_SHADER's evalMouthField + evalMouthAccel.
- * Evaluates a single mouth's oriented SDF gap, outward normal, and 3D distortion
- * acceleration (Attractor = 0, Cusp / Fold Shear = 1, Repeller = 2).
+ * Zero-allocation CPU mirror of WORMHOLE_FRAGMENT_SHADER's evalMouthField + evalMouthAccel.
+ * Writes gap, 2D acceleration (ax, ay), and outward normal (nx, ny, nz) into `_mouthScratch`.
  */
-function evalCompiledMouth(
-  m: CompiledMouth,
-  x: number,
-  y: number,
-  z: number = 0
-): EvaluatedMouthSample {
+function evalCompiledMouthInto(m: CompiledMouth, x: number, y: number): void {
   const wx = x - m.center[0];
   const wy = y - m.center[1];
-  const wz = z - m.center[2];
-  const localPos = quatRotateInvVec3(m.quat, [wx, wy, wz]);
-  const gap = wormholeSdf(m.shape, localPos[0], localPos[1], localPos[2], m.radius, m.scale);
-  const localN = wormholeNormal(
-    m.shape,
-    localPos[0],
-    localPos[1],
-    localPos[2],
-    m.radius,
-    m.scale
-  );
-  const outwardN = quatRotateVec3(m.quat, localN);
+  const wz = -m.center[2];
 
-  let accel: [number, number, number];
+  const qx = m.quat[0];
+  const qy = m.quat[1];
+  const qz = m.quat[2];
+  const qw = m.quat[3];
+
+  // Inverse quaternion rotation: q_inv = (-qx, -qy, -qz, qw)
+  const iqx = -qx;
+  const iqy = -qy;
+  const iqz = -qz;
+  const tx1 = iqy * wz - iqz * wy + qw * wx;
+  const ty1 = iqz * wx - iqx * wz + qw * wy;
+  const tz1 = iqx * wy - iqy * wx + qw * wz;
+  const lpx0 = wx + 2.0 * (iqy * tz1 - iqz * ty1);
+  const lpy0 = wy + 2.0 * (iqz * tx1 - iqx * tz1);
+  const lpz0 = wz + 2.0 * (iqx * ty1 - iqy * tx1);
+
+  const gap = wormholeSdf(m.shape, lpx0, lpy0, lpz0, m.radius, m.scale);
+  const hitEps = Math.max(m.effectiveR * 0.02, 1e-4);
+
+  let onx: number;
+  let ony: number;
+  let onz: number;
+
+  if (m.fieldType === 1 && gap >= hitEps) {
+    const dist = Math.hypot(wx, wy, wz);
+    if (dist > 1e-6) {
+      onx = wx / dist;
+      ony = wy / dist;
+      onz = wz / dist;
+    } else {
+      onx = 0;
+      ony = 0;
+      onz = 1;
+    }
+  } else {
+    wormholeNormalInto(m.shape, lpx0, lpy0, lpz0, m.radius, m.scale, _normalScratch);
+    const lnx = _normalScratch[0];
+    const lny = _normalScratch[1];
+    const lnz = _normalScratch[2];
+    // Forward quaternion rotation of localN
+    const nx1 = qy * lnz - qz * lny + qw * lnx;
+    const ny1 = qz * lnx - qx * lnz + qw * lny;
+    const nz1 = qx * lny - qy * lnx + qw * lnz;
+    onx = lnx + 2.0 * (qy * nz1 - qz * ny1);
+    ony = lny + 2.0 * (qz * nx1 - qx * nz1);
+    onz = lnz + 2.0 * (qx * ny1 - qy * nx1);
+  }
+
+  let ax: number;
+  let ay: number;
+
   if (m.fieldType === 1) {
     // Cusp / Fold Shear — exact mirror of GLSL evalMouthAccel(fieldType == 1)
     const sx = Math.max(m.radius * m.scale[0], 0.05);
     const sy = Math.max(m.radius * m.scale[1], 0.05);
     const sz = Math.max(m.radius * m.scale[2], 0.05);
-    const lpx = localPos[0] / sx;
-    const lpy = localPos[1] / sy;
-    const lpz = localPos[2] / sz;
+    const lpx = lpx0 / sx;
+    const lpy = lpy0 / sy;
+    const lpz = lpz0 / sz;
     const r2 = lpx * lpx + lpy * lpy + lpz * lpz;
     const env = Math.exp(-0.36 * r2);
     const sdfMod = 1.0 / (1.0 + Math.max(gap, 0) / Math.max(m.effectiveR * 1.75, 0.1));
@@ -208,20 +234,26 @@ function evalCompiledMouth(
     lsx *= dampPoly;
     lsy *= dampPoly;
 
-    const worldShear = quatRotateVec3(m.quat, [lsx, lsy, 0]);
+    // Forward quaternion rotation of (lsx, lsy, 0)
+    const sx1 = -qz * lsy + qw * lsx;
+    const sy1 = qz * lsx + qw * lsy;
+    const sz1 = qx * lsy - qy * lsx;
+    const wsx = lsx + 2.0 * (qy * sz1 - qz * sy1);
+    const wsy = lsy + 2.0 * (qz * sx1 - qx * sz1);
+
     const strength =
-      0.32 *
-      m.gravityRatio *
-      LIGHT_SPEED_SQ *
-      FIELD_FORCE_GAIN *
-      CUSP_FORCE_MULTIPLIER /
+      (0.32 *
+        m.gravityRatio *
+        LIGHT_SPEED_SQ *
+        FIELD_FORCE_GAIN *
+        CUSP_FORCE_MULTIPLIER) /
       Math.max(m.radius, 0.1);
     const factor = strength * env * sdfMod;
-    accel = [worldShear[0] * factor, worldShear[1] * factor, worldShear[2] * factor];
+    ax = wsx * factor;
+    ay = wsy * factor;
   } else {
     const shell = m.effectiveR * 0.1;
     const gravityScale = m.radius * LIGHT_SPEED_SQ * FIELD_FORCE_GAIN;
-    // Softly regularize interior of attractors so settled particles rest at center without NaN
     const safeGap = Math.max(gap, 0);
     const denom = safeGap + m.radius * m.gravityRatio;
     const safe = Math.max(denom, shell);
@@ -229,17 +261,23 @@ function evalCompiledMouth(
     let accelMag = gravityScale * amount * amount;
 
     if (m.fieldType === 2) {
-      accel = [outwardN[0] * accelMag, outwardN[1] * accelMag, outwardN[2] * accelMag];
+      ax = onx * accelMag;
+      ay = ony * accelMag;
     } else {
-      // Smoothly taper radial pull near the exact center of an attractor basin
       const distToCenter = Math.hypot(wx, wy, wz);
       const centerTaper = Math.min(1.0, distToCenter / Math.max(m.effectiveR * 0.35, 0.08));
       accelMag *= centerTaper;
-      accel = [-outwardN[0] * accelMag, -outwardN[1] * accelMag, -outwardN[2] * accelMag];
+      ax = -onx * accelMag;
+      ay = -ony * accelMag;
     }
   }
 
-  return { mouth: m, gap, outwardN, localPos, accel };
+  _mouthScratch.gap = gap;
+  _mouthScratch.ax = ax;
+  _mouthScratch.ay = ay;
+  _mouthScratch.nx = onx;
+  _mouthScratch.ny = ony;
+  _mouthScratch.nz = onz;
 }
 
 export interface CatastropheFieldEvaluation {
@@ -253,6 +291,7 @@ export interface CatastropheFieldEvaluation {
 /**
  * Fast inner-loop 2D field evaluator using pre-compiled mouths (reused by both
  * evalCatastropheField2D and the live inverse SDF solver).
+ * Uses scalar math with zero per-mouth temporary array/object allocations.
  */
 export function evalCompiledMouths2D(
   mouths: readonly CompiledMouth[],
@@ -263,17 +302,21 @@ export function evalCompiledMouths2D(
   let ay = 0;
   let nearestMouth: CompiledMouth | null = null;
   let nearestGap = Infinity;
-  let nearestOutwardN: [number, number, number] = [0, 0, 1];
+  let nearestNx = 0;
+  let nearestNy = 0;
+  let nearestNz = 1;
 
   for (let i = 0; i < mouths.length; i++) {
     const m = mouths[i];
-    const sample = evalCompiledMouth(m, x, y, 0);
-    ax += sample.accel[0];
-    ay += sample.accel[1];
-    if (sample.gap < nearestGap) {
-      nearestGap = sample.gap;
+    evalCompiledMouthInto(m, x, y);
+    ax += _mouthScratch.ax;
+    ay += _mouthScratch.ay;
+    if (_mouthScratch.gap < nearestGap) {
+      nearestGap = _mouthScratch.gap;
       nearestMouth = m;
-      nearestOutwardN = sample.outwardN;
+      nearestNx = _mouthScratch.nx;
+      nearestNy = _mouthScratch.ny;
+      nearestNz = _mouthScratch.nz;
     }
   }
 
@@ -285,7 +328,13 @@ export function evalCompiledMouths2D(
     ay *= scale;
   }
 
-  return { ax, ay, nearestMouth, nearestGap, nearestOutwardN };
+  return {
+    ax,
+    ay,
+    nearestMouth,
+    nearestGap,
+    nearestOutwardN: [nearestNx, nearestNy, nearestNz],
+  };
 }
 
 /**
@@ -404,17 +453,18 @@ export function stepCatastropheParticles(
       let hitGap = Infinity;
       let stillInsideTrackedMouth = false;
 
-      for (const m of mouths) {
-        const sample = evalCompiledMouth(m, p.x, p.y, 0);
-        ax += sample.accel[0];
-        ay += sample.accel[1];
+      for (let mIdx = 0; mIdx < mouths.length; mIdx++) {
+        const m = mouths[mIdx];
+        evalCompiledMouthInto(m, p.x, p.y);
+        ax += _mouthScratch.ax;
+        ay += _mouthScratch.ay;
 
         const hitEps = Math.max(m.effectiveR * 0.03, 0.015);
-        if (p.insideMouthKey === m.wormholeId && sample.gap < hitEps * 3.5) {
+        if (p.insideMouthKey === m.wormholeId && _mouthScratch.gap < hitEps * 3.5) {
           stillInsideTrackedMouth = true;
         }
-        if (sample.gap < hitEps && sample.gap < hitGap) {
-          hitGap = sample.gap;
+        if (_mouthScratch.gap < hitEps && _mouthScratch.gap < hitGap) {
+          hitGap = _mouthScratch.gap;
           hitMouth = m;
         }
       }

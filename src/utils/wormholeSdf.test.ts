@@ -11,6 +11,10 @@ import {
   wormholeShapeIdToName,
   WORMHOLE_SHAPES,
 } from './wormholeSdf.ts';
+import {
+  buildWormholeFragmentShader,
+  WORMHOLE_FRAGMENT_SHADER,
+} from '../components/wormholeShader.ts';
 
 const radius = 1;
 
@@ -329,3 +333,32 @@ test('non-uniform width/height/length scaling stretches all 6 shapes while remai
     assert.ok(wormholeSdf(shape.id, crossed.exitX, crossed.exitY, crossed.exitZ, radius, scale) > 0.05);
   }
 });
+
+test('active-shape shader specialization prunes unused sdf-core primitives and covers all 34 shapes', () => {
+  const sphereOnly = buildWormholeFragmentShader([0], false);
+  assert.ok(sphereOnly.includes('sdSphere'), 'sphere shader includes sdSphere');
+  assert.ok(!sphereOnly.includes('sdSpurGear'), 'sphere shader omits sdSpurGear');
+  assert.ok(!sphereOnly.includes('sdFacetedGem'), 'sphere shader omits sdFacetedGem');
+  assert.ok(!sphereOnly.includes('switch (shape)'), 'sphere shader omits shape switch');
+  assert.ok(
+    sphereOnly.length < WORMHOLE_FRAGMENT_SHADER.length * 0.75,
+    'sphere-only shader is significantly smaller than full 34-shape uber-shader'
+  );
+
+  for (const shape of WORMHOLE_SHAPES) {
+    for (const iso of [false, true]) {
+      const glsl = buildWormholeFragmentShader([shape.id], iso);
+      assert.ok(!glsl.includes('/*SDF_LIBRARY_AND_EVAL*/'), `no unreplaced SDF placeholder for ${shape.label}`);
+      assert.ok(!glsl.includes('/*ISO_'), `no unreplaced ISO placeholder for ${shape.label}`);
+      assert.ok(glsl.includes('float sdMouth('), `sdMouth emitted for ${shape.label}`);
+      assert.ok(glsl.includes('vec3 sdfMouthNormal('), `sdfMouthNormal emitted for ${shape.label}`);
+      if (shape.id >= 2) {
+        assert.ok(glsl.includes(`case ${shape.id}:`), `case ${shape.id} emitted for ${shape.label}`);
+      }
+      if (iso) {
+        assert.ok(glsl.includes('layout(location = 7) out vec4 isoVecTurn;'));
+      }
+    }
+  }
+});
+

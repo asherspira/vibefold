@@ -65,7 +65,7 @@ function Matrix2x2({
   );
 }
 
-export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = ({
+export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
   open,
   onToggleOpen,
   appMode,
@@ -350,4 +350,4 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = ({
       </div>
     </section>
   );
-};
+});

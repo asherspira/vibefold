@@ -13,40 +13,380 @@
 
 import { buildGlslLibrary } from 'sdf-core';
 
-const SDF_CORE_GLSL = buildGlslLibrary({
-  primitives: [
-    'sphere',
-    'box',
-    'roundedBox',
-    'torus',
-    'capsule',
-    'cylinder',
-    'cappedCone',
-    'octahedron',
-    'hemisphere',
-    'cutSphere',
-    'cutHollowSphere',
-    'tube',
-    'cappedTorus',
-    'roundCone',
-    'roundedCylinder',
-    'boxFrame',
-    'hexPrism',
-    'triPrism',
-    'pyramid',
-    'link',
-    'solidAngle',
-    'bicone',
-    'deathStar',
-    'rhombicPrism',
-    'starPrism',
-    'facetedGem',
-    'spurGear',
-    'supertoroid',
-  ],
-  operations: true,
-  falloff: false,
-});
+type SdfCorePrimitiveName =
+  | 'sphere'
+  | 'box'
+  | 'roundedBox'
+  | 'torus'
+  | 'capsule'
+  | 'cylinder'
+  | 'cappedCone'
+  | 'octahedron'
+  | 'hemisphere'
+  | 'cutSphere'
+  | 'cutHollowSphere'
+  | 'tube'
+  | 'cappedTorus'
+  | 'roundCone'
+  | 'roundedCylinder'
+  | 'boxFrame'
+  | 'hexPrism'
+  | 'triPrism'
+  | 'pyramid'
+  | 'link'
+  | 'solidAngle'
+  | 'bicone'
+  | 'deathStar'
+  | 'rhombicPrism'
+  | 'starPrism'
+  | 'facetedGem'
+  | 'spurGear'
+  | 'supertoroid';
+
+type ComposedHelperId =
+  | 'tetra'
+  | 'stepPyramid'
+  | 'pipeElbow'
+  | 'pipeTee'
+  | 'pipeY'
+  | 'pipeCross';
+
+interface ShapeShaderSpec {
+  primitives: readonly SdfCorePrimitiveName[];
+  needsOperations?: boolean;
+  needsYUpToZUp?: boolean;
+  helper?: ComposedHelperId;
+  caseGlsl?: string;
+}
+
+const SHAPE_SHADER_SPECS: Record<number, ShapeShaderSpec> = {
+  0: { primitives: ['sphere'] },
+  1: { primitives: ['box'] },
+  2: { primitives: ['cylinder'], caseGlsl: '    case 2: return sMin * sdCylinder(q, 0.85 * r, 1.45 * r);' },
+  3: { primitives: ['torus'], needsYUpToZUp: true, caseGlsl: '    case 3: return sMin * sdTorus(yUpToZUp(q), r, 0.36 * r);' },
+  4: { primitives: ['octahedron'], caseGlsl: '    case 4: return sMin * sdOctahedron(q, 1.55 * r);' },
+  5: { primitives: ['bicone'], caseGlsl: '    case 5: return sMin * sdBicone(q, r, 1.5 * r);' },
+  6: { primitives: ['roundCone'], helper: 'tetra', caseGlsl: '    case 6: return sMin * sdTetraEquipotential(q, r);' },
+  7: { primitives: ['tube'], needsYUpToZUp: true, caseGlsl: '    case 7: return sMin * sdTube(yUpToZUp(q), 0.77 * r, 1.13 * r, 0.42 * r);' },
+  8: { primitives: ['cappedTorus'], needsYUpToZUp: true, caseGlsl: '    case 8: return sMin * sdCappedTorus(yUpToZUp(q), r, 0.32 * r, 2.15);' },
+  9: { primitives: ['link'], caseGlsl: '    case 9: return sMin * sdLink(q, 0.48 * r, 0.72 * r, 0.28 * r);' },
+  10: { primitives: ['hemisphere'], caseGlsl: '    case 10: return sMin * sdHemisphere(vec3(q.x, q.y - 0.225 * r, q.z), 1.15 * r);' },
+  11: { primitives: ['cutSphere'], caseGlsl: '    case 11: return sMin * sdCutSphere(vec3(q.x, q.y + 0.62 * r, q.z), 1.15 * r, 0.28 * r);' },
+  12: { primitives: ['cutHollowSphere'], caseGlsl: '    case 12: return sMin * sdCutHollowSphere(vec3(q.x, q.y - 0.15 * r, q.z), 1.1 * r, 0.16 * r, 0.14 * r);' },
+  13: { primitives: ['deathStar'], caseGlsl: '    case 13: return sMin * sdDeathStar(vec3(-q.y, q.x, q.z), 1.1 * r, 0.85 * r, 0.95 * r);' },
+  14: { primitives: ['solidAngle'], caseGlsl: '    case 14: return sMin * sdSolidAngle(vec3(q.x, q.y + 0.58 * r, q.z), 1.35 * r, 0.65);' },
+  15: { primitives: ['capsule'], caseGlsl: '    case 15: return sMin * sdCapsule(q, 0.85 * r, 0.55 * r);' },
+  16: { primitives: ['roundCone'], caseGlsl: '    case 16: return sMin * sdRoundCone(q, 0.72 * r, 0.28 * r, 1.5 * r);' },
+  17: { primitives: ['cappedCone'], caseGlsl: '    case 17: return sMin * sdCappedCone(q, 1.05 * r, 0.95 * r, 0.42 * r);' },
+  18: { primitives: ['roundedCylinder'], caseGlsl: '    case 18: return sMin * sdRoundedCylinder(q, 0.9 * r, 0.25 * r, 1.15 * r);' },
+  19: { primitives: ['roundedBox'], caseGlsl: '    case 19: return sMin * sdRoundedBox(q, vec3(1.15, 0.85, 0.95) * r, 0.28 * r);' },
+  20: { primitives: ['boxFrame'], caseGlsl: '    case 20: return sMin * sdBoxFrame(q, vec3(1.05, 1.05, 1.05) * r, 0.18 * r);' },
+  21: { primitives: ['hexPrism'], needsYUpToZUp: true, caseGlsl: '    case 21: return sMin * sdHexPrism(yUpToZUp(q), 0.98 * r, 0.72 * r);' },
+  22: { primitives: ['triPrism'], needsYUpToZUp: true, caseGlsl: '    case 22: return sMin * sdTriPrism(yUpToZUp(q), 1.15 * r, 0.72 * r);' },
+  23: { primitives: ['rhombicPrism'], needsYUpToZUp: true, caseGlsl: '    case 23: return sMin * sdRhombicPrism(yUpToZUp(q), 1.2 * r, 0.75 * r, 0.62 * r, 0.08 * r);' },
+  24: { primitives: ['starPrism'], needsYUpToZUp: true, caseGlsl: '    case 24: return sMin * sdStarPrism(yUpToZUp(q), 1.18 * r, 5.0, 3.15, 0.62 * r);' },
+  25: {
+    primitives: ['pyramid'],
+    caseGlsl:
+      '    case 25: {\n      float h = 1.8 * 0.95 * r;\n      return sMin * sdPyramid(vec3(q.x, q.y - 0.08 * h, q.z), 0.9 * r, h);\n    }',
+  },
+  26: { primitives: ['supertoroid'], needsYUpToZUp: true, caseGlsl: '    case 26: return sMin * sdSupertoroid(yUpToZUp(q), 0.98 * r, 0.36 * r, 0.55, 0.55);' },
+  27: { primitives: ['facetedGem'], caseGlsl: '    case 27: return sMin * sdFacetedGem(vec3(q.x, q.y + 0.52 * r, q.z), 1.05 * r, 0.58 * r, 0.38 * r, 0.92 * r, 8.0);' },
+  28: { primitives: ['box'], needsOperations: true, helper: 'stepPyramid', caseGlsl: '    case 28: return sMin * sdStepPyramid(q, r);' },
+  29: { primitives: ['cylinder', 'sphere'], needsOperations: true, helper: 'pipeElbow', caseGlsl: '    case 29: return sMin * sdPipeElbowXY(q, r);' },
+  30: { primitives: ['cylinder', 'sphere'], needsOperations: true, helper: 'pipeTee', caseGlsl: '    case 30: return sMin * sdPipeTeeXY(q, r);' },
+  31: { primitives: ['cylinder', 'sphere'], needsOperations: true, helper: 'pipeY', caseGlsl: '    case 31: return sMin * sdPipeYXY(q, r);' },
+  32: { primitives: ['cylinder', 'sphere'], needsOperations: true, helper: 'pipeCross', caseGlsl: '    case 32: return sMin * sdPipeCrossXY(q, r);' },
+  33: { primitives: ['spurGear'], caseGlsl: '    case 33: return sMin * sdSpurGear(vec3(-q.y, -q.z, q.x), 0.74 * r, 1.06 * r, 0.30 * r, 10.0, 0.18, 0.07, 0.28 * r);' },
+};
+
+const ALL_SHAPE_IDS: readonly number[] = Array.from({ length: 34 }, (_, i) => i);
+
+const GLSL_YUP_TO_ZUP = `
+// Proper rotation (+90 deg about +X) matching sdf-core's yUpToZUp: maps Y-axis primitives to Z-facing throats.
+vec3 yUpToZUp(vec3 p) {
+  return vec3(p.x, -p.z, p.y);
+}
+`;
+
+const GLSL_HELPER_TETRA = `
+// Single teardrop lobe delegated directly to sdf-core's sdRoundCone along unit axis.
+float sdTetraLobe(vec3 p, vec3 axis, float y1, float y2, float r1, float r2) {
+  float proj = dot(p, axis);
+  float rho = length(p - axis * proj);
+  float midY = 0.5 * (y1 + y2);
+  return sdRoundCone(vec3(rho, proj - midY, 0.0), r1, r2, y2 - y1);
+}
+
+// 6. 3D equipotential surface of four separate teardrop lobes with exact tetrahedral symmetry
+// aligned to preserve f(x, y, -z) = f(x, y, z) portal gluing.
+float sdTetraEquipotential(vec3 p, float radius) {
+  const float S23 = 0.81649658093; // sqrt(2/3)
+  const float S13 = 0.57735026919; // sqrt(1/3)
+  float y1 = 0.30 * radius;
+  float y2 = 0.98 * radius;
+  float r1 = 0.045 * radius;
+  float r2 = 0.43 * radius;
+  float beta = 14.0 / radius;
+
+  float d0 = sdTetraLobe(p, vec3( S23,  S13,  0.0), y1, y2, r1, r2);
+  float d1 = sdTetraLobe(p, vec3(-S23,  S13,  0.0), y1, y2, r1, r2);
+  float d2 = sdTetraLobe(p, vec3( 0.0, -S13,  S23), y1, y2, r1, r2);
+  float d3 = sdTetraLobe(p, vec3( 0.0, -S13, -S23), y1, y2, r1, r2);
+
+  float m = min(min(d0, d1), min(d2, d3));
+  float sum =
+    exp(-beta * (d0 - m)) +
+    exp(-beta * (d1 - m)) +
+    exp(-beta * (d2 - m)) +
+    exp(-beta * (d3 - m));
+  return m - log(sum) / beta;
+}
+`;
+
+const GLSL_HELPER_STEP_PYRAMID = `
+// 28. Step pyramid / 5-tier ziggurat composed from sdf-core sdBox + opUnion.
+float sdStepPyramid(vec3 p, float r) {
+  float hStep = 0.16 * r;
+  float baseY = -0.8 * r;
+  float d = 1e9;
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    float w = (1.15 - fi * 0.2) * r;
+    float cy = baseY + (2.0 * fi + 1.0) * hStep;
+    d = opUnion(d, sdBox(vec3(p.x, p.y - cy, p.z), vec3(w, hStep, w)));
+  }
+  return d;
+}
+`;
+
+const GLSL_HELPER_PIPE_SEG = `
+// Helper: exact capped cylinder segment lying in the XY plane (z=0), delegated to sdf-core sdCylinder.
+float sdCappedCylSegmentXY(vec3 p, vec2 a, vec2 b, float rad) {
+  vec2 ba = b - a;
+  float len = length(ba);
+  if (len < 1e-6) return sdSphere(p - vec3(a, 0.0), rad);
+  vec2 u = ba / len;
+  float halfLen = len * 0.5;
+  vec2 m = p.xy - (a + b) * 0.5;
+  float axial = dot(m, u);
+  float perpXY = m.x * (-u.y) + m.y * u.x;
+  return sdCylinder(vec3(perpXY, axial, p.z), rad, halfLen);
+}
+`;
+
+const GLSL_HELPER_PIPE_ELBOW = `
+// 29. Hollow pipe elbow (90-degree L-joint in XY plane, composed via sdf-core)
+float sdPipeElbowXY(vec3 p, float r) {
+  float L = 1.2 * r;
+  float rOut = 0.42 * r;
+  float rIn = 0.27 * r;
+  float ext = 0.2 * r;
+  vec3 o = vec3(p.x + 0.25 * r, p.y + 0.25 * r, p.z);
+  float outer = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(0.0, 0.0), rOut),
+      sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)
+    ),
+    sdSphere(o, rOut)
+  );
+  float inner = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(0.0, 0.0), rIn),
+      sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)
+    ),
+    sdSphere(o, rIn)
+  );
+  return opSubtraction(outer, inner);
+}
+`;
+
+const GLSL_HELPER_PIPE_TEE = `
+// 30. Hollow pipe T-joint (in XY plane, composed via sdf-core)
+float sdPipeTeeXY(vec3 p, float r) {
+  float L = 1.2 * r;
+  float rOut = 0.40 * r;
+  float rIn = 0.25 * r;
+  float ext = 0.2 * r;
+  vec3 o = vec3(p.x, p.y + 0.22 * r, p.z);
+  float outer = opUnion(
+    sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(L, 0.0), rOut),
+    sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)
+  );
+  float inner = opUnion(
+    sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(L + ext, 0.0), rIn),
+    sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)
+  );
+  return opSubtraction(outer, inner);
+}
+`;
+
+const GLSL_HELPER_PIPE_Y = `
+// 31. Hollow pipe Y-joint (in XY plane, composed via sdf-core)
+float sdPipeYXY(vec3 p, float r) {
+  float L = 1.18 * r;
+  float rOut = 0.38 * r;
+  float rIn = 0.23 * r;
+  float ext = 0.2 * r;
+  const float c45 = 0.70710678119;
+  float outer = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, 0.0), rOut),
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(L * c45, L * c45), rOut)
+    ),
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-L * c45, L * c45), rOut),
+      sdSphere(p, rOut)
+    )
+  );
+  float Lext = (L + ext) * c45;
+  float inner = opUnion(
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, 0.0), rIn),
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(Lext, Lext), rIn)
+    ),
+    opUnion(
+      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-Lext, Lext), rIn),
+      sdSphere(p, rIn)
+    )
+  );
+  return opSubtraction(outer, inner);
+}
+`;
+
+const GLSL_HELPER_PIPE_CROSS = `
+// 32. Hollow pipe cross (4-way junction in XY plane, composed via sdf-core)
+float sdPipeCrossXY(vec3 p, float r) {
+  float L = 1.2 * r;
+  float rOut = 0.38 * r;
+  float rIn = 0.23 * r;
+  float ext = 0.2 * r;
+  float outer = opUnion(
+    sdCappedCylSegmentXY(p, vec2(-L, 0.0), vec2(L, 0.0), rOut),
+    sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, L), rOut)
+  );
+  float inner = opUnion(
+    sdCappedCylSegmentXY(p, vec2(-L - ext, 0.0), vec2(L + ext, 0.0), rIn),
+    sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, L + ext), rIn)
+  );
+  return opSubtraction(outer, inner);
+}
+`;
+
+export function normalizeActiveShapeIds(shapeIds: readonly number[]): number[] {
+  const unique = new Set<number>();
+  for (let i = 0; i < shapeIds.length; i++) {
+    const raw = Math.round(shapeIds[i]);
+    unique.add(raw >= 0 && raw <= 33 ? raw : 0);
+  }
+  if (unique.size === 0) unique.add(0);
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
+function buildSdfSectionGlsl(activeShapeIds: readonly number[]): string {
+  const primitives = new Set<SdfCorePrimitiveName>(['sphere']);
+  let needsOperations = false;
+  let needsYUpToZUp = false;
+  let hasCuboid = false;
+  const helpers = new Set<ComposedHelperId>();
+  const switchCases: string[] = [];
+
+  for (let i = 0; i < activeShapeIds.length; i++) {
+    const id = activeShapeIds[i];
+    const spec = SHAPE_SHADER_SPECS[id];
+    if (!spec) continue;
+    for (let p = 0; p < spec.primitives.length; p++) {
+      primitives.add(spec.primitives[p]);
+    }
+    if (spec.needsOperations) needsOperations = true;
+    if (spec.needsYUpToZUp) needsYUpToZUp = true;
+    if (id === 1) hasCuboid = true;
+    if (spec.helper) helpers.add(spec.helper);
+    if (spec.caseGlsl) switchCases.push(spec.caseGlsl);
+  }
+
+  const sdfCoreGlsl = buildGlslLibrary({
+    primitives: Array.from(primitives),
+    operations: needsOperations,
+    falloff: false,
+  });
+
+  const parts: string[] = [sdfCoreGlsl];
+  if (needsYUpToZUp) parts.push(GLSL_YUP_TO_ZUP);
+  if (helpers.has('tetra')) parts.push(GLSL_HELPER_TETRA);
+  if (helpers.has('stepPyramid')) parts.push(GLSL_HELPER_STEP_PYRAMID);
+
+  const hasAnyPipe =
+    helpers.has('pipeElbow') ||
+    helpers.has('pipeTee') ||
+    helpers.has('pipeY') ||
+    helpers.has('pipeCross');
+  if (hasAnyPipe) {
+    parts.push(GLSL_HELPER_PIPE_SEG);
+    if (helpers.has('pipeElbow')) parts.push(GLSL_HELPER_PIPE_ELBOW);
+    if (helpers.has('pipeTee')) parts.push(GLSL_HELPER_PIPE_TEE);
+    if (helpers.has('pipeY')) parts.push(GLSL_HELPER_PIPE_Y);
+    if (helpers.has('pipeCross')) parts.push(GLSL_HELPER_PIPE_CROSS);
+  }
+
+  const hasNonSphere = hasCuboid || switchCases.length > 0;
+  const cuboidLine = hasCuboid ? '  if (shape == 1) return sdBox(p, vec3(1.2, 0.72, 0.9) * r * s);\n' : '';
+  const body =
+    switchCases.length > 0
+      ? `  switch (shape) {\n${switchCases.join('\n')}\n    default: return sMin * sdSphere(q, r);\n  }`
+      : '  return sMin * sdSphere(q, r);';
+
+  parts.push(`
+float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
+  float r = max(radius, 0.001);
+  vec3 s = max(shapeScale, vec3(0.05));
+${cuboidLine}  vec3 q = p / s;
+  float sMin = min(s.x, min(s.y, s.z));
+${body}
+}
+`);
+
+  if (!hasNonSphere) {
+    parts.push(`
+vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
+  vec3 s = max(shapeScale, vec3(0.05));
+  vec3 g = p / (s * s);
+  float glen = length(g);
+  if (glen > 1e-6) return g / glen;
+  return vec3(0.0, 0.0, 1.0);
+}
+`);
+  } else {
+    parts.push(`
+vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
+  vec3 s = max(shapeScale, vec3(0.05));
+  // Analytical exact gradient for sphere/ellipsoid: grad(|p / s|) proportional to p / (s * s)
+  if (shape == 0) {
+    vec3 g = p / (s * s);
+    float glen = length(g);
+    if (glen > 1e-6) return g / glen;
+    return vec3(0.0, 0.0, 1.0);
+  }
+  float sMin = min(s.x, min(s.y, s.z));
+  float e = max(radius * sMin * 1.5e-3, 1e-4);
+  // 4-tap tetrahedral gradient (replaces 6-tap central difference, 33% fewer SDF evals)
+  const vec2 k = vec2(1.0, -1.0);
+  vec3 g =
+    k.xyy * sdMouth(p + k.xyy * e, shape, radius, s) +
+    k.yyx * sdMouth(p + k.yyx * e, shape, radius, s) +
+    k.yxy * sdMouth(p + k.yxy * e, shape, radius, s) +
+    k.xxx * sdMouth(p + k.xxx * e, shape, radius, s);
+  float glen = length(g);
+  if (glen > 1e-6) return g / glen;
+  float plen = length(p);
+  if (plen > 1e-6) return p / plen;
+  return vec3(0.0, 0.0, 1.0);
+}
+`);
+  }
+
+  return parts.join('\n');
+}
 
 export const WORMHOLE_VERTEX_SHADER = /* glsl */ `
 void main() {
@@ -178,231 +518,13 @@ MouthParams fetchMouth(int mIdx) {
   return m;
 }
 
-// Core primitives and CSG operations sourced directly from asherspira/sdf-core (Y-UP-RH).
-// Proportions match wormholeSdf.ts. Each field is XY-plane symmetric: f(x, y, -z) = f(x, y, z).
-${SDF_CORE_GLSL}
-
-// Proper rotation (+90 deg about +X) matching sdf-core's yUpToZUp: maps Y-axis primitives to Z-facing throats.
-vec3 yUpToZUp(vec3 p) {
-  return vec3(p.x, -p.z, p.y);
-}
-
-// Single teardrop lobe delegated directly to sdf-core's sdRoundCone along unit axis.
-float sdTetraLobe(vec3 p, vec3 axis, float y1, float y2, float r1, float r2) {
-  float proj = dot(p, axis);
-  float rho = length(p - axis * proj);
-  float midY = 0.5 * (y1 + y2);
-  return sdRoundCone(vec3(rho, proj - midY, 0.0), r1, r2, y2 - y1);
-}
-
-// 6. 3D equipotential surface of four separate teardrop lobes with exact tetrahedral symmetry
-// aligned to preserve f(x, y, -z) = f(x, y, z) portal gluing.
-float sdTetraEquipotential(vec3 p, float radius) {
-  const float S23 = 0.81649658093; // sqrt(2/3)
-  const float S13 = 0.57735026919; // sqrt(1/3)
-  float y1 = 0.30 * radius;
-  float y2 = 0.98 * radius;
-  float r1 = 0.045 * radius;
-  float r2 = 0.43 * radius;
-  float beta = 14.0 / radius;
-
-  float d0 = sdTetraLobe(p, vec3( S23,  S13,  0.0), y1, y2, r1, r2);
-  float d1 = sdTetraLobe(p, vec3(-S23,  S13,  0.0), y1, y2, r1, r2);
-  float d2 = sdTetraLobe(p, vec3( 0.0, -S13,  S23), y1, y2, r1, r2);
-  float d3 = sdTetraLobe(p, vec3( 0.0, -S13, -S23), y1, y2, r1, r2);
-
-  float m = min(min(d0, d1), min(d2, d3));
-  float sum =
-    exp(-beta * (d0 - m)) +
-    exp(-beta * (d1 - m)) +
-    exp(-beta * (d2 - m)) +
-    exp(-beta * (d3 - m));
-  return m - log(sum) / beta;
-}
-
-// 28. Step pyramid / 5-tier ziggurat composed from sdf-core sdBox + opUnion.
-float sdStepPyramid(vec3 p, float r) {
-  float hStep = 0.16 * r;
-  float baseY = -0.8 * r;
-  float d = 1e9;
-  for (int i = 0; i < 5; i++) {
-    float fi = float(i);
-    float w = (1.15 - fi * 0.2) * r;
-    float cy = baseY + (2.0 * fi + 1.0) * hStep;
-    d = opUnion(d, sdBox(vec3(p.x, p.y - cy, p.z), vec3(w, hStep, w)));
-  }
-  return d;
-}
-
-// Helper: exact capped cylinder segment lying in the XY plane (z=0), delegated to sdf-core sdCylinder.
-float sdCappedCylSegmentXY(vec3 p, vec2 a, vec2 b, float rad) {
-  vec2 ba = b - a;
-  float len = length(ba);
-  if (len < 1e-6) return sdSphere(p - vec3(a, 0.0), rad);
-  vec2 u = ba / len;
-  float halfLen = len * 0.5;
-  vec2 m = p.xy - (a + b) * 0.5;
-  float axial = dot(m, u);
-  float perpXY = m.x * (-u.y) + m.y * u.x;
-  return sdCylinder(vec3(perpXY, axial, p.z), rad, halfLen);
-}
-
-// 29. Hollow pipe elbow (90-degree L-joint in XY plane, composed via sdf-core)
-float sdPipeElbowXY(vec3 p, float r) {
-  float L = 1.2 * r;
-  float rOut = 0.42 * r;
-  float rIn = 0.27 * r;
-  float ext = 0.2 * r;
-  vec3 o = vec3(p.x + 0.25 * r, p.y + 0.25 * r, p.z);
-  float outer = opUnion(
-    opUnion(
-      sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(0.0, 0.0), rOut),
-      sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)
-    ),
-    sdSphere(o, rOut)
-  );
-  float inner = opUnion(
-    opUnion(
-      sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(0.0, 0.0), rIn),
-      sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)
-    ),
-    sdSphere(o, rIn)
-  );
-  return opSubtraction(outer, inner);
-}
-
-// 30. Hollow pipe T-joint (in XY plane, composed via sdf-core)
-float sdPipeTeeXY(vec3 p, float r) {
-  float L = 1.2 * r;
-  float rOut = 0.40 * r;
-  float rIn = 0.25 * r;
-  float ext = 0.2 * r;
-  vec3 o = vec3(p.x, p.y + 0.22 * r, p.z);
-  float outer = opUnion(
-    sdCappedCylSegmentXY(o, vec2(-L, 0.0), vec2(L, 0.0), rOut),
-    sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L), rOut)
-  );
-  float inner = opUnion(
-    sdCappedCylSegmentXY(o, vec2(-L - ext, 0.0), vec2(L + ext, 0.0), rIn),
-    sdCappedCylSegmentXY(o, vec2(0.0, 0.0), vec2(0.0, L + ext), rIn)
-  );
-  return opSubtraction(outer, inner);
-}
-
-// 31. Hollow pipe Y-joint (in XY plane, composed via sdf-core)
-float sdPipeYXY(vec3 p, float r) {
-  float L = 1.18 * r;
-  float rOut = 0.38 * r;
-  float rIn = 0.23 * r;
-  float ext = 0.2 * r;
-  const float c45 = 0.70710678119;
-  float outer = opUnion(
-    opUnion(
-      sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, 0.0), rOut),
-      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(L * c45, L * c45), rOut)
-    ),
-    opUnion(
-      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-L * c45, L * c45), rOut),
-      sdSphere(p, rOut)
-    )
-  );
-  float Lext = (L + ext) * c45;
-  float inner = opUnion(
-    opUnion(
-      sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, 0.0), rIn),
-      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(Lext, Lext), rIn)
-    ),
-    opUnion(
-      sdCappedCylSegmentXY(p, vec2(0.0, 0.0), vec2(-Lext, Lext), rIn),
-      sdSphere(p, rIn)
-    )
-  );
-  return opSubtraction(outer, inner);
-}
-
-// 32. Hollow pipe cross (4-way junction in XY plane, composed via sdf-core)
-float sdPipeCrossXY(vec3 p, float r) {
-  float L = 1.2 * r;
-  float rOut = 0.38 * r;
-  float rIn = 0.23 * r;
-  float ext = 0.2 * r;
-  float outer = opUnion(
-    sdCappedCylSegmentXY(p, vec2(-L, 0.0), vec2(L, 0.0), rOut),
-    sdCappedCylSegmentXY(p, vec2(0.0, -L), vec2(0.0, L), rOut)
-  );
-  float inner = opUnion(
-    sdCappedCylSegmentXY(p, vec2(-L - ext, 0.0), vec2(L + ext, 0.0), rIn),
-    sdCappedCylSegmentXY(p, vec2(0.0, -L - ext), vec2(0.0, L + ext), rIn)
-  );
-  return opSubtraction(outer, inner);
-}
-
-float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
-  float r = max(radius, 0.001);
-  vec3 s = max(shapeScale, vec3(0.05));
-  if (shape == 1) return sdBox(p, vec3(1.2, 0.72, 0.9) * r * s);
-  vec3 q = p / s;
-  float sMin = min(s.x, min(s.y, s.z));
-  switch (shape) {
-    case 2: return sMin * sdCylinder(q, 0.85 * r, 1.45 * r);
-    case 3: return sMin * sdTorus(yUpToZUp(q), r, 0.36 * r);
-    case 4: return sMin * sdOctahedron(q, 1.55 * r);
-    case 5: return sMin * sdBicone(q, r, 1.5 * r);
-    case 6: return sMin * sdTetraEquipotential(q, r);
-    case 7: return sMin * sdTube(yUpToZUp(q), 0.77 * r, 1.13 * r, 0.42 * r);
-    case 8: return sMin * sdCappedTorus(yUpToZUp(q), r, 0.32 * r, 2.15);
-    case 9: return sMin * sdLink(q, 0.48 * r, 0.72 * r, 0.28 * r);
-    case 10: return sMin * sdHemisphere(vec3(q.x, q.y - 0.225 * r, q.z), 1.15 * r);
-    case 11: return sMin * sdCutSphere(vec3(q.x, q.y + 0.62 * r, q.z), 1.15 * r, 0.28 * r);
-    case 12: return sMin * sdCutHollowSphere(vec3(q.x, q.y - 0.15 * r, q.z), 1.1 * r, 0.16 * r, 0.14 * r);
-    case 13: return sMin * sdDeathStar(vec3(-q.y, q.x, q.z), 1.1 * r, 0.85 * r, 0.95 * r);
-    case 14: return sMin * sdSolidAngle(vec3(q.x, q.y + 0.58 * r, q.z), 1.35 * r, 0.65);
-    case 15: return sMin * sdCapsule(q, 0.85 * r, 0.55 * r);
-    case 16: return sMin * sdRoundCone(q, 0.72 * r, 0.28 * r, 1.5 * r);
-    case 17: return sMin * sdCappedCone(q, 1.05 * r, 0.95 * r, 0.42 * r);
-    case 18: return sMin * sdRoundedCylinder(q, 0.9 * r, 0.25 * r, 1.15 * r);
-    case 19: return sMin * sdRoundedBox(q, vec3(1.15, 0.85, 0.95) * r, 0.28 * r);
-    case 20: return sMin * sdBoxFrame(q, vec3(1.05, 1.05, 1.05) * r, 0.18 * r);
-    case 21: return sMin * sdHexPrism(yUpToZUp(q), 0.98 * r, 0.72 * r);
-    case 22: return sMin * sdTriPrism(yUpToZUp(q), 1.15 * r, 0.72 * r);
-    case 23: return sMin * sdRhombicPrism(yUpToZUp(q), 1.2 * r, 0.75 * r, 0.62 * r, 0.08 * r);
-    case 24: return sMin * sdStarPrism(yUpToZUp(q), 1.18 * r, 5.0, 3.15, 0.62 * r);
-    case 25: {
-      float h = 1.8 * 0.95 * r;
-      return sMin * sdPyramid(vec3(q.x, q.y - 0.08 * h, q.z), 0.9 * r, h);
-    }
-    case 26: return sMin * sdSupertoroid(yUpToZUp(q), 0.98 * r, 0.36 * r, 0.55, 0.55);
-    case 27: return sMin * sdFacetedGem(vec3(q.x, q.y + 0.52 * r, q.z), 1.05 * r, 0.58 * r, 0.38 * r, 0.92 * r, 8.0);
-    case 28: return sMin * sdStepPyramid(q, r);
-    case 29: return sMin * sdPipeElbowXY(q, r);
-    case 30: return sMin * sdPipeTeeXY(q, r);
-    case 31: return sMin * sdPipeYXY(q, r);
-    case 32: return sMin * sdPipeCrossXY(q, r);
-    case 33: return sMin * sdSpurGear(vec3(-q.y, -q.z, q.x), 0.74 * r, 1.06 * r, 0.30 * r, 10.0, 0.18, 0.07, 0.28 * r);
-    default: return sMin * sdSphere(q, r);
-  }
-}
-
-vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
-  vec3 s = max(shapeScale, vec3(0.05));
-  float sMin = min(s.x, min(s.y, s.z));
-  float e = max(radius * sMin * 1.5e-3, 1e-4);
-  vec3 g = vec3(
-    sdMouth(p + vec3(e, 0.0, 0.0), shape, radius, s) - sdMouth(p - vec3(e, 0.0, 0.0), shape, radius, s),
-    sdMouth(p + vec3(0.0, e, 0.0), shape, radius, s) - sdMouth(p - vec3(0.0, e, 0.0), shape, radius, s),
-    sdMouth(p + vec3(0.0, 0.0, e), shape, radius, s) - sdMouth(p - vec3(0.0, 0.0, e), shape, radius, s)
-  );
-  float glen = length(g);
-  if (glen > 1e-6) return g / glen;
-  float plen = length(p);
-  if (plen > 1e-6) return p / plen;
-  return vec3(0.0, 0.0, 1.0);
-}
+// Core primitives, composed shapes, sdMouth, and sdfMouthNormal specialized to active shapes.
+/*SDF_LIBRARY_AND_EVAL*/
 
 // Two-tier near/far-field evaluator:
-// - Single-mouth universes or mouths within 2.4 * maxExtent use exact oriented SDF + 6-tap gradient.
-// - Distant mouths (> 3.2 * maxExtent) in multi-mouth universes use a fast analytical radial field.
-// - Smoothstep blends across [2.4, 3.2] * maxExtent so there is zero lensing seam.
+// - Spheres (shape == 0) always stay analytical (exact 1-tap SDF + exact p/(s*s) normal).
+// - Complex non-sphere shapes within farStart use exact oriented SDF + 4-tap tetrahedral gradient.
+// - Beyond farEnd, complex shapes blend smoothly into a fast analytical radial field with zero seam.
 void evalMouthField(
   MouthParams m,
   vec3 position,
@@ -423,10 +545,11 @@ void evalMouthField(
   effectiveR = max(m.radius * minScale, 0.001);
   maxExtent = m.radius * maxScale;
 
-  float farStart = maxExtent * 2.4;
-  float farEnd = maxExtent * 3.2;
+  bool useFar = allowFarApprox && (m.shape != 0);
+  float farStart = maxExtent * (uAppMode == 1 ? 2.8 : 2.4);
+  float farEnd = maxExtent * (uAppMode == 1 ? 3.8 : 3.2);
 
-  if (allowFarApprox && dist >= farEnd) {
+  if (useFar && dist >= farEnd) {
     float avgScale = (m.scale.x + m.scale.y + m.scale.z) * 0.33333333;
     gap = max(dist - m.radius * avgScale, 0.0);
     outwardN = dist > 1e-4 ? worldOffset / dist : vec3(0.0, 0.0, 1.0);
@@ -438,10 +561,23 @@ void evalMouthField(
 
   localPos = quatRotateInv(m.quat, worldOffset);
   float exactGap = sdMouth(localPos, m.shape, m.radius, m.scale);
+  float hitEps = max(effectiveR * 0.02, 1e-4);
+
+  // Cusp / Fold Shear (fieldType == 1) does not use outwardN in evalMouthAccel;
+  // skip the 4-tap gradient unless within crossing epsilon.
+  if (m.fieldType == 1 && exactGap >= hitEps) {
+    float lLen = length(localPos);
+    localN = lLen > 1e-5 ? localPos / lLen : vec3(0.0, 0.0, 1.0);
+    outwardN = dist > 1e-4 ? worldOffset / dist : vec3(0.0, 0.0, 1.0);
+    gap = exactGap;
+    isExactNear = true;
+    return;
+  }
+
   localN = sdfMouthNormal(localPos, m.shape, m.radius, m.scale);
   vec3 exactN = quatRotate(m.quat, localN);
 
-  if (allowFarApprox && dist > farStart) {
+  if (useFar && dist > farStart) {
     float blend = smoothstep(farStart, farEnd, dist);
     float avgScale = (m.scale.x + m.scale.y + m.scale.z) * 0.33333333;
     float farGap = max(dist - m.radius * avgScale, 0.0);
@@ -1015,6 +1151,13 @@ void main() {
   bool hitOrthoPlane = false;
   vec3 finalPos = position;
 
+  // Velocity Verlet FSAL (First Same As Last) cache:
+  // When Pass 2 sees no mouth within hitEps, reuse its exact acceleration & safe dt
+  // as the next iteration's Pass 1, cutting per-step SDF evaluations nearly in half.
+  bool hasCachedField = false;
+  vec3 cachedAccel = vec3(0.0);
+  float cachedDt = 0.0;
+
   for (int i = 0; i < 150; i++) {
     if (i >= uMaxSteps || uMouthCount <= 0 || activeU.mouthCount <= 0) break;
 
@@ -1029,7 +1172,9 @@ void main() {
     }
 
     int localMouthCount = min(activeU.mouthCount, MAX_MOUTHS_PER_UNIVERSE);
-    bool allowFar = (uAppMode == 0) && (localMouthCount > 1);
+    // Non-sphere attractors & repellers can smoothly blend into the fast radial far-field
+    // outside [2.4..3.2]*maxExtent (Explorer) or [2.8..3.8]*maxExtent (Catastrophe Lab).
+    bool allowFar = true;
 
     int hitMouthIdx = -1;
     MouthParams hitMouth;
@@ -1040,74 +1185,80 @@ void main() {
     float hitEpsBest = 1e-4;
     float hitGap = 1e9;
 
-    vec3 accel1 = vec3(0.0);
-    float dt = uAppMode == 1 ? 0.72 : 1e9;
+    vec3 accel1 = cachedAccel;
+    float dt = cachedDt;
 
-    // Pass 1: evaluate all mouths in the current universe for crossing + potential + safe dt
-    for (int k = 0; k < MAX_MOUTHS_PER_UNIVERSE; k++) {
-      if (k >= localMouthCount) break;
-      int mIdx = activeU.mouthOffset + k;
-      MouthParams m = fetchMouth(mIdx);
+    // Pass 1: evaluate all mouths in the current universe only on step 0, after a crossing,
+    // or whenever the previous step ended within crossing epsilon of any mouth.
+    if (!hasCachedField) {
+      accel1 = vec3(0.0);
+      dt = uAppMode == 1 ? 0.72 : 1e9;
 
-      float gap;
-      vec3 outwardN;
-      vec3 localPos;
-      vec3 localN;
-      float dist;
-      float effectiveR;
-      float maxExtent;
-      bool isExactNear;
+      for (int k = 0; k < MAX_MOUTHS_PER_UNIVERSE; k++) {
+        if (k >= localMouthCount) break;
+        int mIdx = activeU.mouthOffset + k;
+        MouthParams m = fetchMouth(mIdx);
 
-      evalMouthField(
-        m,
-        position,
-        allowFar && (m.fieldType == 0),
-        gap,
-        outwardN,
-        localPos,
-        localN,
-        dist,
-        effectiveR,
-        maxExtent,
-        isExactNear
-      );
+        float gap;
+        vec3 outwardN;
+        vec3 localPos;
+        vec3 localN;
+        float dist;
+        float effectiveR;
+        float maxExtent;
+        bool isExactNear;
 
-      float hitEps = max(effectiveR * 0.02, 1e-4);
-      bool guarded = (mIdx == lastExitedMouth && exitGuardSteps > 0);
+        evalMouthField(
+          m,
+          position,
+          allowFar && (m.fieldType != 1),
+          gap,
+          outwardN,
+          localPos,
+          localN,
+          dist,
+          effectiveR,
+          maxExtent,
+          isExactNear
+        );
 
-      if (isExactNear && !guarded && gap < hitEps) {
-        vec3 localRay = quatRotateInv(m.quat, ray);
-        if (dot(localRay, localN) < 0.15 && gap < hitGap) {
-          hitMouthIdx = mIdx;
-          hitMouth = m;
-          hitLocalPos = localPos;
-          hitLocalN = localN;
-          hitLocalRay = localRay;
-          hitEffectiveR = effectiveR;
-          hitEpsBest = hitEps;
-          hitGap = gap;
+        float hitEps = max(effectiveR * 0.02, 1e-4);
+        bool guarded = (mIdx == lastExitedMouth && exitGuardSteps > 0);
+
+        if (isExactNear && !guarded && gap < hitEps) {
+          vec3 localRay = quatRotateInv(m.quat, ray);
+          if (dot(localRay, localN) < 0.15 && gap < hitGap) {
+            hitMouthIdx = mIdx;
+            hitMouth = m;
+            hitLocalPos = localPos;
+            hitLocalN = localN;
+            hitLocalRay = localRay;
+            hitEffectiveR = effectiveR;
+            hitEpsBest = hitEps;
+            hitGap = gap;
+          }
         }
+
+        // Per-mouth adaptive step size and field acceleration
+        float scale = max(dist, effectiveR);
+        float scaled = effectiveR * clamp(0.18 * scale / effectiveR, 0.05, 1.1);
+        float legacy = clamp(0.18 * scale, 0.05, 1.1);
+        float dtM = max(max(scaled, legacy), effectiveR * 0.015);
+
+        vec3 accelM = evalMouthAccel(m, localPos, outwardN, gap, effectiveR);
+        float accelMag = length(accelM);
+
+        float bend = accelMag * dtM / LIGHT_SPEED;
+        if (bend > 0.35) dtM *= 0.35 / bend;
+
+        if (dot(ray, outwardN) < 0.0) {
+          float cover = 0.85 * max(gap, effectiveR * 0.004) / LIGHT_SPEED;
+          if (dtM > cover) dtM = cover;
+        }
+
+        dt = min(dt, dtM);
+        accel1 += accelM;
       }
-
-      // Per-mouth adaptive step size and field acceleration
-      float scale = max(dist, effectiveR);
-      float scaled = effectiveR * clamp(0.18 * scale / effectiveR, 0.05, 1.1);
-      float legacy = clamp(0.18 * scale, 0.05, 1.1);
-      float dtM = max(max(scaled, legacy), effectiveR * 0.015);
-
-      vec3 accelM = evalMouthAccel(m, localPos, outwardN, gap, effectiveR);
-      float accelMag = length(accelM);
-
-      float bend = accelMag * dtM / LIGHT_SPEED;
-      if (bend > 0.35) dtM *= 0.35 / bend;
-
-      if (dot(ray, outwardN) < 0.0) {
-        float cover = 0.85 * max(gap, effectiveR * 0.004) / LIGHT_SPEED;
-        if (dtM > cover) dtM = cover;
-      }
-
-      dt = min(dt, dtM);
-      accel1 += accelM;
     }
 
     if (hitMouthIdx >= 0) {
@@ -1141,6 +1292,7 @@ void main() {
       lastExitedMouth = hitMouth.destMouthIdx;
       exitGuardSteps = 2;
       activeU = fetchUniverse(currentUniverse);
+      hasCachedField = false;
     } else {
       if (exitGuardSteps > 0) exitGuardSteps -= 1;
 
@@ -1158,7 +1310,13 @@ void main() {
         break;
       }
 
+      float vMidLen = length(velocity);
+      vec3 rayMid = vMidLen > 1e-5 ? velocity / vMidLen : ray;
+
       vec3 accel2 = vec3(0.0);
+      float dt2 = uAppMode == 1 ? 0.72 : 1e9;
+      bool nearHit2 = false;
+
       for (int k = 0; k < MAX_MOUTHS_PER_UNIVERSE; k++) {
         if (k >= localMouthCount) break;
         int mIdx = activeU.mouthOffset + k;
@@ -1176,7 +1334,7 @@ void main() {
         evalMouthField(
           m,
           position,
-          allowFar && (m.fieldType == 0),
+          allowFar && (m.fieldType != 1),
           gap2,
           n2,
           lp2,
@@ -1187,12 +1345,38 @@ void main() {
           exact2
         );
 
-        accel2 += evalMouthAccel(m, lp2, n2, gap2, effR2);
+        float hitEps2 = max(effR2 * 0.02, 1e-4);
+        if (exact2 && gap2 < hitEps2) {
+          nearHit2 = true;
+        }
+
+        float scale2 = max(d2, effR2);
+        float scaled2 = effR2 * clamp(0.18 * scale2 / effR2, 0.05, 1.1);
+        float legacy2 = clamp(0.18 * scale2, 0.05, 1.1);
+        float dtM2 = max(max(scaled2, legacy2), effR2 * 0.015);
+
+        vec3 accelM2 = evalMouthAccel(m, lp2, n2, gap2, effR2);
+        float accelMag2 = length(accelM2);
+
+        float bend2 = accelMag2 * dtM2 / LIGHT_SPEED;
+        if (bend2 > 0.35) dtM2 *= 0.35 / bend2;
+
+        if (dot(rayMid, n2) < 0.05) {
+          float cover2 = 0.85 * max(gap2, effR2 * 0.004) / LIGHT_SPEED;
+          if (dtM2 > cover2) dtM2 = cover2;
+        }
+
+        dt2 = min(dt2, dtM2);
+        accel2 += accelM2;
       }
 
       velocity += 0.5 * accel2 * dt;
       float speed = length(velocity);
       if (speed > 1e-5) ray = velocity / speed;
+
+      cachedAccel = accel2;
+      cachedDt = dt2;
+      hasCachedField = !nearHit2;
     }
   }
 
@@ -1230,55 +1414,23 @@ void main() {
     float parityEdge2d = (!isTopoSeam2d && detSignJump2d > 0.5) ? 1.0 : 0.0;
 
     // 1. Base / Phase Regime Shading
-    vec3 col = uCatastropheLayers.w > 0.5
-      ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, hitBounceCap)
-      : vec3(0.032, 0.044, 0.068);
-
-    // Subtle flow-magnitude undertone when Displacement Vectors layer is active.
-    // Cyan on the flat sheet, violet where the grid has turned over.
     vec2 disp = finalPos.xy - startPos.xy;
     bool upsideDown = signedRatio2d < 0.0;
-    int baseArrowStyle = (currentUniverse > 0)
-      ? int(floor(uArrowHeadStyles.z + 0.5))
-      : (upsideDown
-          ? int(floor(uArrowHeadStyles.y + 0.5))
-          : int(floor(uArrowHeadStyles.x + 0.5)));
-    vec2 arrowInfo = evalDisplacementArrow(startPos.xy, disp, orthoScale, pixelWorld, baseArrowStyle);
+    vec2 arrowInfo = vec2(0.0);
     if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) {
-      vec3 undertone = upsideDown ? vec3(0.09, 0.02, 0.11) : vec3(0.015, 0.065, 0.095);
-      col = mix(col, col + undertone, arrowInfo.y * 0.45);
+      int baseArrowStyle = (currentUniverse > 0)
+        ? int(floor(uArrowHeadStyles.z + 0.5))
+        : (upsideDown
+            ? int(floor(uArrowHeadStyles.y + 0.5))
+            : int(floor(uArrowHeadStyles.x + 0.5)));
+      arrowInfo = evalDisplacementArrow(startPos.xy, disp, orthoScale, pixelWorld, baseArrowStyle);
     }
 
-    // 2. Flat Cartesian Output Grid evaluated directly on finalPos.xy
-    if (uCatastropheLayers.x > 0.5) {
-      col = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, col);
-    }
-
-    // Crisp phase-transition boundary hairline between crossed sheets
-    if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
-      col = mix(col, vec3(0.62, 0.92, 0.98), 0.72);
-    }
-
-    // 3. Procedural 2D Base Displacement Vector Field Overlay (from lines at infinity)
-    // Flat sheet arrows stay cyan, other-world rays shift sky-ice, upside-down sheets are violet.
-    if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d && arrowInfo.x > 0.001) {
-      vec3 flatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
-      vec3 otherWorldArrow = mix(vec3(0.32, 0.74, 0.98), vec3(0.88, 0.95, 1.0), arrowInfo.y);
-      vec3 turnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
-      vec3 arrowCol = upsideDown
-        ? turnedArrow
-        : (currentUniverse > 0 ? otherWorldArrow : flatArrow);
-      col = mix(col, arrowCol, arrowInfo.x * 0.88);
-    }
-
-    // 4. Bifurcation Fold Curves (det J = 0)
-    if (uCatastropheLayers.z > 0.5) {
-      float foldGlow2d = isTopoSeam2d ? 0.0 : (1.0 - smoothstep(0.0, 0.14, foldMetric2d));
-      float foldCore2d = isTopoSeam2d
-        ? 0.0
-        : max(1.0 - smoothstep(0.0, 0.038, foldMetric2d), parityEdge2d * 0.92);
-      col = mix(col, vec3(0.98, 0.58, 0.12), foldGlow2d * 0.82);
-      col = mix(col, vec3(1.0, 0.97, 0.88), foldCore2d);
+    float foldGlow2d = 0.0;
+    float foldCore2d = 0.0;
+    if (uCatastropheLayers.z > 0.5 && !isTopoSeam2d) {
+      foldGlow2d = 1.0 - smoothstep(0.0, 0.14, foldMetric2d);
+      foldCore2d = max(1.0 - smoothstep(0.0, 0.038, foldMetric2d), parityEdge2d * 0.92);
     }
 
     // 5. Door rim: the shape's edge on the control plane, drawn in rose so it
@@ -1287,12 +1439,8 @@ void main() {
     float doorSpan = max(fwidth(doorGap) * 1.35, pixelWorld * 1.25);
     float doorRim = 1.0 - smoothstep(doorSpan * 0.15, doorSpan, abs(doorGap));
     float doorCore = 1.0 - smoothstep(0.0, doorSpan * 0.42, abs(doorGap));
-    col = mix(col, vec3(0.96, 0.34, 0.55), doorRim * 0.92);
-    col = mix(col, vec3(1.0, 0.90, 0.93), doorCore);
 
-    /*ISO_WRITES*/
-
-    fragColor = vec4(col, 1.0);
+    /*ISO_SHADE_OR_FLAT*/
     return;
   }
 
@@ -1401,47 +1549,85 @@ void clearIsoLayers() {
 }
 `;
 
+const FLAT_CATASTROPHE_SHADE = `
+    vec3 col = uCatastropheLayers.w > 0.5
+      ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, hitBounceCap)
+      : vec3(0.032, 0.044, 0.068);
+
+    // Subtle flow-magnitude undertone when Displacement Vectors layer is active.
+    // Cyan on the flat sheet, violet where the grid has turned over.
+    if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) {
+      vec3 undertone = upsideDown ? vec3(0.09, 0.02, 0.11) : vec3(0.015, 0.065, 0.095);
+      col = mix(col, col + undertone, arrowInfo.y * 0.45);
+    }
+
+    // 2. Flat Cartesian Output Grid evaluated directly on finalPos.xy
+    if (uCatastropheLayers.x > 0.5) {
+      col = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, col);
+    }
+
+    // Crisp phase-transition boundary hairline between crossed sheets
+    if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
+      col = mix(col, vec3(0.62, 0.92, 0.98), 0.72);
+    }
+
+    // 3. Procedural 2D Base Displacement Vector Field Overlay (from lines at infinity)
+    // Flat sheet arrows stay cyan, other-world rays shift sky-ice, upside-down sheets are violet.
+    if (uCatastropheLayers.y > 0.5 && !isTopoSeam2d && arrowInfo.x > 0.001) {
+      vec3 flatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
+      vec3 otherWorldArrow = mix(vec3(0.32, 0.74, 0.98), vec3(0.88, 0.95, 1.0), arrowInfo.y);
+      vec3 turnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
+      vec3 arrowCol = upsideDown
+        ? turnedArrow
+        : (currentUniverse > 0 ? otherWorldArrow : flatArrow);
+      col = mix(col, arrowCol, arrowInfo.x * 0.88);
+    }
+
+    // 4. Bifurcation Fold Curves (det J = 0)
+    if (uCatastropheLayers.z > 0.5) {
+      col = mix(col, vec3(0.98, 0.58, 0.12), foldGlow2d * 0.82);
+      col = mix(col, vec3(1.0, 0.97, 0.88), foldCore2d);
+    }
+
+    col = mix(col, vec3(0.96, 0.34, 0.55), doorRim * 0.92);
+    col = mix(col, vec3(1.0, 0.90, 0.93), doorCore);
+    fragColor = vec4(col, 1.0);
+`;
+
 const ISO_LAYER_WRITES = `
-vec3 sheetFlat = vec3(0.032, 0.044, 0.068);
-if (uCatastropheLayers.x > 0.5) {
-  sheetFlat = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, sheetFlat);
-}
-isoFlat = vec4(sheetFlat, 1.0);
+    vec3 sheetFlat = vec3(0.032, 0.044, 0.068);
+    if (uCatastropheLayers.x > 0.5) {
+      sheetFlat = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, sheetFlat);
+    }
+    isoFlat = vec4(sheetFlat, 1.0);
 
-bool baselineSheet = currentUniverse == 0 && crossings == 0 && !hitBounceCap;
-isoFold = vec4(
-  vec3(0.24, 0.08, 0.30),
-  (uCatastropheLayers.w > 0.5 && baselineSheet && upsideDown) ? 1.0 : 0.0
-);
+    bool baselineSheet = currentUniverse == 0 && crossings == 0 && !hitBounceCap;
+    isoFold = vec4(
+      vec3(0.24, 0.08, 0.30),
+      (uCatastropheLayers.w > 0.5 && baselineSheet && upsideDown) ? 1.0 : 0.0
+    );
 
-bool otherRoom = uCatastropheLayers.w > 0.5 && !hitBounceCap && !baselineSheet;
-vec3 roomCol = otherRoom
-  ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, false)
-  : vec3(0.0);
-if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
-  roomCol = mix(max(roomCol, vec3(0.02)), vec3(0.62, 0.92, 0.98), 0.85);
-  otherRoom = true;
-}
-isoRoom = vec4(roomCol, otherRoom ? 1.0 : 0.0);
+    bool otherRoom = uCatastropheLayers.w > 0.5 && !hitBounceCap && !baselineSheet;
+    vec3 roomCol = otherRoom
+      ? catastropheRegimeColor(currentUniverse, crossings, signedRatio2d, false)
+      : vec3(0.0);
+    if (uCatastropheLayers.w > 0.5 && !hitBounceCap && topoJump2d > 1e-4) {
+      roomCol = mix(max(roomCol, vec3(0.02)), vec3(0.62, 0.92, 0.98), 0.85);
+      otherRoom = true;
+    }
+    isoRoom = vec4(roomCol, otherRoom ? 1.0 : 0.0);
 
-float doorA = max(doorRim * 0.95, doorCore);
-isoDoor = vec4(mix(vec3(0.96, 0.34, 0.55), vec3(1.0, 0.90, 0.93), clamp(doorCore, 0.0, 1.0)), doorA);
+    float doorA = max(doorRim * 0.95, doorCore);
+    isoDoor = vec4(mix(vec3(0.96, 0.34, 0.55), vec3(1.0, 0.90, 0.93), clamp(doorCore, 0.0, 1.0)), doorA);
 
-float creaseGlow = 0.0;
-float creaseCore = 0.0;
-if (uCatastropheLayers.z > 0.5) {
-  creaseGlow = isTopoSeam2d ? 0.0 : (1.0 - smoothstep(0.0, 0.14, foldMetric2d));
-  creaseCore = isTopoSeam2d
-    ? 0.0
-    : max(1.0 - smoothstep(0.0, 0.038, foldMetric2d), parityEdge2d * 0.92);
-}
-isoCrease = vec4(vec3(1.0, 0.86, 0.42), max(creaseGlow * 0.9, creaseCore));
+    isoCrease = vec4(vec3(1.0, 0.86, 0.42), max(foldGlow2d * 0.9, foldCore2d));
 
-vec3 isoFlatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
-vec3 isoTurnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
-float vecA = (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) ? arrowInfo.x : 0.0;
-isoVecFlat = vec4(isoFlatArrow, upsideDown ? 0.0 : vecA);
-isoVecTurn = vec4(isoTurnedArrow, upsideDown ? vecA : 0.0);
+    vec3 isoFlatArrow = mix(vec3(0.12, 0.82, 0.96), vec3(0.82, 0.97, 1.0), arrowInfo.y);
+    vec3 isoTurnedArrow = mix(vec3(0.78, 0.38, 0.98), vec3(0.98, 0.78, 1.0), arrowInfo.y);
+    float vecA = (uCatastropheLayers.y > 0.5 && !isTopoSeam2d) ? arrowInfo.x : 0.0;
+    isoVecFlat = vec4(isoFlatArrow, upsideDown ? 0.0 : vecA);
+    isoVecTurn = vec4(isoTurnedArrow, upsideDown ? vecA : 0.0);
+    fragColor = vec4(sheetFlat, 1.0);
 `;
 
 const ISO_METRIC_WRITES = `
@@ -1458,16 +1644,36 @@ isoVecFlat = vec4(vec3(0.32, 0.78, 0.94), spokeAlpha);
 isoVecTurn = vec4(0.0);
 `;
 
-function wormholeFragmentShader(isometricLayers: boolean): string {
-  return WORMHOLE_FRAGMENT_SOURCE.replace('/*ISO_DECLS*/', isometricLayers ? ISO_LAYER_DECLS : '')
+const specializedShaderCache = new Map<string, string>();
+
+/**
+ * Builds (and caches) a fragment shader specialized to only the active mouth shape IDs
+ * in the current scene, omitting unused sdf-core primitives and switch branches to reduce
+ * GPU register pressure and compile time.
+ */
+export function buildWormholeFragmentShader(
+  activeShapeIds: readonly number[],
+  isometricLayers: boolean
+): string {
+  const normalized = normalizeActiveShapeIds(activeShapeIds);
+  const cacheKey = `${isometricLayers ? 'iso' : 'flat'}:${normalized.join(',')}`;
+  const cached = specializedShaderCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const sdfSection = buildSdfSectionGlsl(normalized);
+  const glsl = WORMHOLE_FRAGMENT_SOURCE.replace('/*SDF_LIBRARY_AND_EVAL*/', sdfSection)
+    .replace('/*ISO_DECLS*/', isometricLayers ? ISO_LAYER_DECLS : '')
     .replace('/*ISO_CLEAR*/', isometricLayers ? ISO_LAYER_CLEAR : '')
     .replace('/*ISO_CLEAR_CALL*/', isometricLayers ? 'clearIsoLayers();' : '')
-    .replace('/*ISO_WRITES*/', isometricLayers ? ISO_LAYER_WRITES : '')
+    .replace('/*ISO_SHADE_OR_FLAT*/', isometricLayers ? ISO_LAYER_WRITES : FLAT_CATASTROPHE_SHADE)
     .replace('/*ISO_METRIC_WRITES*/', isometricLayers ? ISO_METRIC_WRITES : '');
+
+  specializedShaderCache.set(cacheKey, glsl);
+  return glsl;
 }
 
-/** Screen path. One color output, so the flat view stays on the original shader. */
-export const WORMHOLE_FRAGMENT_SHADER = wormholeFragmentShader(false);
+/** Screen path with all shapes compiled (legacy/fallback). */
+export const WORMHOLE_FRAGMENT_SHADER = buildWormholeFragmentShader(ALL_SHAPE_IDS, false);
 
-/** Same march, plus one output per isometric sheet. Used only for the stack pass. */
-export const WORMHOLE_FRAGMENT_SHADER_ISO = wormholeFragmentShader(true);
+/** Isometric MRT path with all shapes compiled (legacy/fallback). */
+export const WORMHOLE_FRAGMENT_SHADER_ISO = buildWormholeFragmentShader(ALL_SHAPE_IDS, true);
