@@ -18,3 +18,30 @@ body {
   color: var(--theme-text-strong);
 }
 
+/* Drag-to-fade: while scrubbing a TouchNumberField inside a DockPopover,
+   dim surrounding popover chrome so the 3D viewport shows through while
+   keeping the active slider track and thumb crisp and legible. */
+[data-popover-fading="true"] {
+  background-color: color-mix(in srgb, var(--theme-panel) 18%, transparent) !important;
+  border-color: rgba(148, 163, 184, 0.22) !important;
+  box-shadow: none !important;
+}
+
+[data-popover-fading="true"] [data-popover-chrome="true"] {
+  opacity: 0.14;
+}
+
+[data-popover-fading="true"] [data-popover-body="true"] > * {
+  opacity: 0.14;
+  transition: opacity 140ms ease;
+}
+
+[data-popover-fading="true"] [data-popover-body="true"] > *:has([data-touch-editor-active="true"]) {
+  opacity: 1;
+}
+
+[data-popover-fading="true"] [data-touch-editor-active="true"] {
+  background-color: color-mix(in srgb, var(--theme-panel-alt) 82%, transparent);
+}
+
+

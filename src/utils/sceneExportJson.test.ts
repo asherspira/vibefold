@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  parseCatastropheLabSceneJson,
+  parseWormholeExplorerSceneJson,
   serializeCatastropheLabScene,
   serializeWormholeExplorerScene,
 } from './sceneExportJson.ts';
@@ -254,4 +256,136 @@ test('serializeWormholeExplorerScene captures complete Explorer scene and stays 
   assert.equal(reimported.graph.universes.length, 3);
   assert.equal(reimported.graph.wormholes.length, 3);
   assert.equal(reimported.keyframes.length, 1);
+
+  // Full Wormhole Explorer round-trip restores observer camera, rendering, animation & theme
+  const restored = parseWormholeExplorerSceneJson(json);
+  assert.equal(restored.themePaletteId, 'crt1');
+  assert.equal(restored.activePreset, 'trinity-loop');
+  assert.equal(restored.observer?.activeUniverseIndex, 1);
+  assert.deepEqual(restored.observer?.camera?.position, [0, 0.5, -1.2]);
+  assert.equal(restored.rendering?.maxSteps, 96);
+  assert.equal(restored.rendering?.diagnosticMode, 1);
+  assert.equal(restored.rendering?.showOverlay3d, true);
+  assert.equal(restored.animation?.interpolation, 'smoothstep');
+  assert.equal(restored.animation?.durationSec, 8);
+  assert.equal(restored.animation?.loop, true);
+  assert.equal(restored.keyframes.length, 1);
+
+  // Rejects Catastrophe Lab JSON uploaded to Explorer
+  assert.throws(
+    () => parseCatastropheLabSceneJson(json),
+    /Wormhole Explorer scene/
+  );
 });
+
+test('parseCatastropheLabSceneJson round-trips complete SDF + Metric scene and rejects mismatched files', () => {
+  const graph = createCatastropheLabGraph('au-housing-credit');
+  const grid = createTargetVectorGrid();
+  groomTargetVectorGrid(grid, -1.2, 0.4, -0.4, 0.1, 1.4, 0.7, 'sharp');
+
+  const json = serializeCatastropheLabScene({
+    theme: { paletteId: 'mandella', paletteName: 'Mandella', isDark: true },
+    activePreset: 'au-housing-credit',
+    graph,
+    selectedGeneratorId: 'gen-2',
+    controlCenter: [0.35, -0.75],
+    orthoScale: 5.5,
+    gridDensity: 2.0,
+    axisDomains: {
+      x: { label: 'Cash Rate', unit: '%', min: 0.25, max: 7.5, decimals: 2 },
+      y: { label: 'Credit Flow', unit: '$B/mo', min: 5, max: 40, decimals: 1 },
+    },
+    layers: {
+      cartesianGrid: true,
+      displacementVectors: false,
+      forceVectors: true,
+      bifurcationFolds: true,
+      phaseRegimes: false,
+      calcBoundary: true,
+    },
+    arrowheadStyles: { ...DEFAULT_CATASTROPHE_ARROWHEADS, forceField: 7 },
+    interactionMode: 'fire',
+    metricState: {
+      ...createDefaultMetricState(),
+      solverMode: 'metric',
+      priorPin: [1.2, -0.9],
+      showDistanceRings: true,
+    },
+    isometricEnabled: true,
+    isoLayerVisible: DEFAULT_ISO_LAYER_VISIBILITY.map((_, i) => i !== 1),
+    brush: { radius: 1.8, strength: 0.85, falloff: 'sharp' },
+    solver: {
+      seedMode: 'auto-seed',
+      pace: 'fast',
+      isSolving: false,
+      fitError: 0.01,
+      evaluations: 200,
+    },
+    targetGrid: grid,
+    particles: {
+      running: false,
+      speed: 1.6,
+      damping: 0.4,
+      items: [
+        {
+          id: 9,
+          x: -0.25,
+          y: 0.75,
+          vx: 0.5,
+          vy: -0.3,
+          universeIdx: 1,
+          crossings: 3,
+          insideMouthKey: null,
+          lastCrossAge: 0,
+          age: 2.5,
+          trail: [{ x: -0.4, y: 0.8, universeIdx: 0 }],
+        },
+      ],
+    },
+    telemetry: {
+      hudOpen: false,
+      stickyCursor: true,
+      cursorSimCoords: [0.5, -1.25],
+      sample: null,
+    },
+  });
+
+  const restored = parseCatastropheLabSceneJson(json);
+  assert.equal(restored.themePaletteId, 'mandella');
+  assert.equal(restored.activePreset, 'au-housing-credit');
+  assert.equal(restored.selectedGeneratorId, 'gen-2');
+  assert.deepEqual(restored.controlCenter, [0.35, -0.75]);
+  assert.equal(restored.orthoScale, 5.5);
+  assert.equal(restored.gridDensity, 2.0);
+  assert.equal(restored.axisDomains.x.label, 'Cash Rate');
+  assert.equal(restored.layers.displacementVectors, false);
+  assert.equal(restored.layers.phaseRegimes, false);
+  assert.equal(restored.arrowheadStyles.forceField, 7);
+  assert.equal(restored.interactionMode, 'fire');
+  assert.equal(restored.metricState.solverMode, 'metric');
+  assert.deepEqual(restored.metricState.priorPin, [1.2, -0.9]);
+  assert.equal(restored.metricState.showDistanceRings, true);
+  assert.equal(restored.isometricEnabled, true);
+  assert.equal(restored.isoLayerVisible[1], false);
+  assert.equal(restored.brush.falloff, 'sharp');
+  assert.equal(restored.solver.seedMode, 'auto-seed');
+  assert.equal(restored.solver.pace, 'fast');
+  assert.equal(restored.graph.universes.length, 4);
+  assert.equal(restored.graph.wormholes.length, 2);
+  assert.equal(restored.targetGrid.cells.size, grid.cells.size);
+  assert.equal(restored.particles.running, false);
+  assert.equal(restored.particles.items.length, 1);
+  assert.equal(restored.particles.items[0].crossings, 3);
+  assert.equal(restored.telemetry.hudOpen, false);
+  assert.equal(restored.telemetry.stickyCursor, true);
+  assert.deepEqual(restored.telemetry.cursorSimCoords, [0.5, -1.25]);
+
+  // Rejects Catastrophe Lab JSON when passed to Explorer parser
+  assert.throws(
+    () => parseWormholeExplorerSceneJson(json),
+    /Catastrophe Lab scene/
+  );
+  // Rejects invalid syntax
+  assert.throws(() => parseCatastropheLabSceneJson('{bad json'), /Invalid JSON/);
+});
+

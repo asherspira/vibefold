@@ -1,5 +1,5 @@
-import React from 'react';
-import { Crosshair, Hexagon, Sigma, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronDown, Crosshair, Hexagon, Sigma, X } from 'lucide-react';
 import {
   getMetricPresetMeta,
   type CatastropheMetricState,
@@ -24,6 +24,8 @@ interface MathTelemetryHudProps {
   explorerActiveUniverseName: string;
   explorerCameraPos: readonly [number, number, number];
   explorerClearance: number;
+  /** Optional debug lines (uMouth, shape, scale, g, steps, bounces) shown in collapsed Debug row. */
+  explorerDebugLines?: readonly string[];
 }
 
 function fmtNum(v: number, digits: number = 3): string {
@@ -80,7 +82,9 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
   explorerActiveUniverseName,
   explorerCameraPos,
   explorerClearance,
+  explorerDebugLines,
 }) => {
+  const [debugOpen, setDebugOpen] = useState(false);
   const isCatastrophe = appMode === 'catastrophe';
   const isMetric = isCatastrophe && metricState.solverMode === 'metric';
   const presetMeta = getMetricPresetMeta(metricState.metricPreset);
@@ -348,6 +352,32 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
           </div>
         )}
       </div>
+
+      {/* Collapsed Debug Row (Explorer mode — merged from old A10 sidebar footer) */}
+      {!isCatastrophe && explorerDebugLines && explorerDebugLines.length > 0 && (
+        <div className="mt-2 border-t border-slate-800/90 pt-1.5">
+          <button
+            type="button"
+            aria-expanded={debugOpen}
+            onClick={() => setDebugOpen((prev) => !prev)}
+            className="flex w-full items-center justify-between text-[9px] text-slate-400 transition hover:text-slate-200"
+          >
+            <span>Debug</span>
+            <ChevronDown
+              className={`h-3 w-3 transition-transform ${debugOpen ? 'rotate-180' : ''}`}
+            />
+          </button>
+          {debugOpen && (
+            <div className="mt-1 flex flex-col gap-0.5 rounded border border-slate-800/80 bg-slate-950/75 px-2 py-1 text-[8.5px] leading-relaxed text-slate-400 tabular-nums">
+              {explorerDebugLines.map((line, i) => (
+                <div key={i} className="break-words">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 });

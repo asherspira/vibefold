@@ -2,29 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  Box,
-  Check,
   Clapperboard,
   Compass,
-  Crosshair,
-  Download,
   Eye,
   EyeOff,
   GitBranch,
-  Moon,
-  Palette,
-  Pause,
-  Play,
-  Plus,
-  RefreshCw,
-  Repeat,
-  Sigma,
-  Square,
+  Layers,
+  Orbit,
+  SlidersHorizontal,
   Sun,
-  Trash2,
 } from 'lucide-react';
 import {
   buildWormholeFragmentShader,
@@ -45,9 +31,7 @@ import {
 } from './CatastrophePanel';
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
 import { MathTelemetryHud } from './MathTelemetryHud';
-import { GridLineOverridesEditor } from './GridLineOverridesEditor';
 import {
-  WORMHOLE_SHAPE_CATEGORIES,
   WORMHOLE_SHAPES,
   type WormholeShapeId,
 } from '../utils/wormholeSdf';
@@ -55,7 +39,6 @@ import {
   applyPaletteThemeToDocument,
   getPaletteTheme,
   loadSavedPaletteId,
-  PALETTES as PHOTOGRAPHIC_PALETTES,
   savePaletteId,
   type ResolvedPaletteTheme,
 } from '../utils/paletteTheme';
@@ -63,7 +46,6 @@ import {
   buildMultiverseTimeline,
   computeRenderDimensions,
   generateMultiverseTourKeyframes,
-  INTERPOLATION_OPTIONS,
   resolveKeyframeUniverseIndex,
   sampleMultiverseTimeline,
   sampleTimelinePathInUniverse,
@@ -82,19 +64,18 @@ import {
   CATASTROPHE_PRESETS,
   createBlankCatastropheLabGraph,
   createCatastropheLabGraph,
+  createDefaultUniverseNode,
+  createDefaultWormholeEdge,
   createPresetMultiverseGraph,
   crossMouthWorld,
   detectMouthOverlaps,
   findNearestMouthInUniverse,
-  MULTIVERSE_PRESETS,
   packMultiverseToFloatBuffers,
   type CatastropheLabPresetId,
-  type GridLineColorOverrides,
   type MultiverseGraph,
   type MultiversePresetId,
   type SerializedCameraKeyframe,
   type UniverseNode,
-  type UniverseSkyMode,
   type WormholeEdge,
 } from '../utils/wormholeMultiverse';
 import {
@@ -173,8 +154,10 @@ import {
 } from '../utils/wormholeSkyArray';
 import {
   disposeOverlayGroup,
+  pickMouthCageFromNdc,
   syncWormholeOverlayGroup,
 } from '../utils/wormholeOverlay3d';
+import { getSelectedMouthHighlight } from '../utils/explorerSelection';
 import {
   AdaptiveRenderScaleMonitor,
   computeEffectivePixelRatio,
@@ -182,10 +165,34 @@ import {
   MIN_RENDER_QUALITY,
 } from '../utils/wormholePerfMonitor';
 import {
+  copyJsonToClipboard,
+  parseCatastropheLabSceneJson,
+  parseWormholeExplorerSceneJson,
+  readJsonFromClipboard,
   serializeCatastropheLabScene,
   serializeWormholeExplorerScene,
   triggerJsonFileDownload,
 } from '../utils/sceneExportJson';
+import {
+  exportCatastropheLabSvg,
+  exportWormholeExplorerSvg,
+  type CatastropheVectorLayerFlags,
+  type ExplorerVectorLayerFlags,
+} from '../utils/vectorLayerExport';
+import { Dock, type DockTool } from './ui/Dock';
+import { DragFadeContext } from './ui/DragFadeContext';
+import { SceneJsonEditorModal } from './ui/SceneJsonEditorModal';
+import { VectorExportModal } from './ui/VectorExportModal';
+import { SystemCluster } from './explorer/SystemCluster';
+import {
+  MultiverseDockPanel,
+  NavigateDockPanel,
+  RenderDockPanel,
+  SkyDockPanel,
+  ThroatDockPanel,
+} from './explorer/ExplorerDockPanels';
+import { AnimateBar, MovieRenderProgressHud } from './explorer/AnimateBar';
+import { VirtualSticks, type VirtualStickState } from './explorer/VirtualSticks';
 
 const DEFAULT_POSITION: [number, number, number] = [0, 0, 3];
 const DEFAULT_RADIUS = 1;
@@ -197,11 +204,6 @@ const DEFAULT_MAX_CROSSINGS = 8;
 const DEFAULT_QUALITY = DEFAULT_RENDER_QUALITY;
 const MIN_QUALITY = MIN_RENDER_QUALITY;
 
-const ACCENT = {
-  track: 'accent-fuchsia-400',
-  text: 'text-fuchsia-200',
-  border: 'border-fuchsia-500/40',
-};
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
@@ -335,62 +337,6 @@ function createInitialGraph(
   });
 }
 
-interface SliderRowProps {
-  label: string;
-  min: number;
-  max: number;
-  step: number;
-  value: number;
-  display: string;
-  onChange: (value: number) => void;
-  presets?: { label: string; value: number }[];
-}
-
-const SliderRow: React.FC<SliderRowProps> = ({
-  label,
-  min,
-  max,
-  step,
-  value,
-  display,
-  onChange,
-  presets,
-}) => (
-  <div className="flex flex-col gap-1">
-    <div className="flex items-center justify-between text-[11px]">
-      <span className="font-semibold text-slate-200">{label}</span>
-      <span className="font-mono text-fuchsia-200 tabular-nums">{display}</span>
-    </div>
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={value}
-      aria-label={label}
-      onChange={(event) => onChange(parseFloat(event.target.value))}
-      className={`w-full cursor-pointer ${ACCENT.track}`}
-    />
-    {presets && (
-      <div className="flex flex-wrap gap-1">
-        {presets.map((preset) => (
-          <button
-            key={preset.label}
-            type="button"
-            onClick={() => onChange(preset.value)}
-            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
-              Math.abs(value - preset.value) < step / 2
-                ? 'border-fuchsia-400/80 bg-fuchsia-950/80 text-fuchsia-100'
-                : 'border-slate-700 bg-slate-950/70 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {preset.label}
-          </button>
-        ))}
-      </div>
-    )}
-  </div>
-);
 
 function applyThemeToMultiverseGraph(
   source: MultiverseGraph,
@@ -526,8 +472,6 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [activePaletteId, setActivePaletteId] = useState<string>(() => loadSavedPaletteId());
   const activeTheme = useMemo(() => getPaletteTheme(activePaletteId), [activePaletteId]);
   const activeThemeRef = useRef<ResolvedPaletteTheme>(activeTheme);
-  const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
-  const paletteMenuRef = useRef<HTMLDivElement>(null);
 
   // Single source of truth for the entire multiverse topology
   const [graph, setGraph] = useState<MultiverseGraph>(() =>
@@ -536,18 +480,28 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [activePreset, setActivePreset] = useState<MultiversePresetId | 'custom'>('classic-binary');
   const [skyMetaById, setSkyMetaById] = useState<Record<string, UniverseSkyMeta>>({});
 
-  // Stage 3 Multiverse Workspace & 3D Wireframe Overlay state
+  // Multiverse Architect, unified selection, and 3D Wireframe Overlay state
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] = useState<WorkspaceSelection>({
-    kind: 'universe',
+    type: 'universe',
     id: 'A',
   });
   const [showOverlay3d, setShowOverlay3d] = useState(false);
 
+  // Shared single-popover slot across Dock tools & System Cluster, plus Animate popover & touch sticks
+  const [activePopover, setActivePopover] = useState<string | null>(null);
+  const [animatePopoverOpen, setAnimatePopoverOpen] = useState<boolean>(true);
+  const [draggingControlId, setDraggingControlId] = useState<string | null>(null);
+  const [virtualSticksEnabled, setVirtualSticksEnabled] = useState<boolean>(false);
+  const virtualStickRef = useRef<VirtualStickState>({
+    moveX: 0,
+    moveZ: 0,
+    lookYaw: 0,
+    moveY: 0,
+  });
+
   // Isolated application workspace mode: 'explorer' (default) vs 'catastrophe' (Catastrophe Lab)
   const [appMode, setAppMode] = useState<'explorer' | 'catastrophe'>('explorer');
-  const [modeMenuOpen, setModeMenuOpen] = useState(false);
-  const modeMenuRef = useRef<HTMLDivElement>(null);
 
   // Isolated Catastrophe Lab state (never mutates Wormhole Explorer graph or camera)
   const [catastrophePreset, setCatastrophePreset] = useState<CatastropheLabPresetId | 'custom'>('cusp-fold');
@@ -672,13 +626,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     text: string;
   } | null>(null);
 
+  const [slowAtThroat, setSlowAtThroat] = useState<boolean>(true);
+
   // Live overlap validation across all universes
   const overlaps = useMemo(() => detectMouthOverlaps(graph), [graph]);
 
   // Live compiled Stage 4 multiverse camera timeline
   const timeline = useMemo(
-    () => buildMultiverseTimeline(keyframes, graph, interpMode),
-    [keyframes, graph, interpMode]
+    () => buildMultiverseTimeline(keyframes, graph, interpMode, { slowAtThroat }),
+    [keyframes, graph, interpMode, slowAtThroat]
   );
 
   // Keep active universe index clamped when universes are deleted
@@ -856,31 +812,19 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     savePaletteId(activeTheme.id);
   }, [activeTheme]);
 
-  // Close the bottom-left workspace switcher or palette menu when clicking outside or pressing Escape
+  // Close active Dock / System Cluster popover on Escape
   useEffect(() => {
-    if (!modeMenuOpen && !paletteMenuOpen) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (modeMenuOpen && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
-        setModeMenuOpen(false);
-      }
-      if (paletteMenuOpen && paletteMenuRef.current && !paletteMenuRef.current.contains(target)) {
-        setPaletteMenuOpen(false);
-      }
-    };
+    if (!activePopover) return;
     const handleEsc = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setModeMenuOpen(false);
-        setPaletteMenuOpen(false);
+        setActivePopover(null);
       }
     };
-    window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleEsc);
     return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [modeMenuOpen, paletteMenuOpen]);
+  }, [activePopover]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -1473,8 +1417,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (appModeRef.current !== 'catastrophe') {
-        // In 3D Explorer when Pinned: record pointer-down so a quick click (non-orbit) repositions the pinned hex
-        if (mathHudOpenRef.current && mathCursorStickyRef.current) {
+        // In 3D Explorer: record pointer-down so a quick non-orbit tap selects a 3D mouth cage
+        // (when 3D Guides are on) or repositions the pinned telemetry hex.
+        if ((mathHudOpenRef.current && mathCursorStickyRef.current) || showOverlay3dRef.current) {
           explorerClickStart = {
             pointerId: event.pointerId,
             x: event.clientX,
@@ -1937,14 +1882,20 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           event.clientY - explorerClickStart.y
         );
         explorerClickStart = null;
-        if (
-          dist < 5 &&
-          appModeRef.current !== 'catastrophe' &&
-          mathHudOpenRef.current &&
-          mathCursorStickyRef.current
-        ) {
+        if (dist < 6 && appModeRef.current !== 'catastrophe') {
           const ndc = clientToExplorerNdc(event.clientX, event.clientY);
-          if (ndc) {
+          if (ndc && showOverlay3dRef.current) {
+            const g = graphRef.current;
+            const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
+            const hit = pickMouthCageFromNdc(ndc[0], ndc[1], viewCamera, g, safeU);
+            if (hit) {
+              setWorkspaceSelection({ type: 'mouth', id: hit.wormholeId, end: hit.end });
+              overlayDirtyRef.current = true;
+              dirtyRef.current = true;
+              return;
+            }
+          }
+          if (ndc && mathHudOpenRef.current && mathCursorStickyRef.current) {
             telemetryNdcRef.current = ndc;
             evaluateMathTelemetryAtCurrentHex();
             particleOverlayDirtyRef.current = true;
@@ -3229,7 +3180,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const handleKeyboardInput = (deltaSeconds: number) => {
-      if (keysDown.size === 0) return false;
+      const stick = virtualStickRef.current;
+      const hasStick =
+        Math.abs(stick.moveX) > 0.02 ||
+        Math.abs(stick.moveZ) > 0.02 ||
+        Math.abs(stick.moveY) > 0.02 ||
+        Math.abs(stick.lookYaw) > 0.02;
+
+      if (keysDown.size === 0 && !hasStick) return false;
 
       viewCamera.updateMatrixWorld();
       const basis = viewCamera.matrixWorld.elements;
@@ -3253,10 +3211,30 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         moveDir.sub(up);
       }
 
+      if (moveDir.lengthSq() > 1e-6) {
+        moveDir.normalize();
+      }
+
+      const STICK_SPEED_SCALE = 0.7;
+
+      if (hasStick) {
+        const sx = Math.abs(stick.moveX) > 0.02 ? stick.moveX : 0;
+        const sz = Math.abs(stick.moveZ) > 0.02 ? stick.moveZ : 0;
+        const sy = Math.abs(stick.moveY) > 0.02 ? stick.moveY : 0;
+        const sLen = Math.hypot(sx, sz, sy);
+        const sFactor = sLen > 1 ? STICK_SPEED_SCALE / sLen : STICK_SPEED_SCALE;
+        if (sx !== 0) moveDir.addScaledVector(right, sx * sFactor);
+        if (sz !== 0) moveDir.addScaledVector(forward, sz * sFactor);
+        if (sy !== 0) moveDir.addScaledVector(up, sy * sFactor);
+        if (moveDir.lengthSq() > 1) {
+          moveDir.normalize();
+        }
+      }
+
       let changed = false;
 
       if (moveDir.lengthSq() > 1e-6) {
-        moveDir.normalize().multiplyScalar(moveSpeed);
+        moveDir.multiplyScalar(moveSpeed);
         viewCamera.position.add(moveDir);
         controls.target.add(moveDir);
         changed = true;
@@ -3265,6 +3243,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       let yaw = 0;
       if (keysDown.has('q')) yaw += rotateSpeed;
       if (keysDown.has('e')) yaw -= rotateSpeed;
+      if (Math.abs(stick.lookYaw) > 0.02) {
+        yaw -= stick.lookYaw * rotateSpeed * STICK_SPEED_SCALE;
+      }
 
       if (Math.abs(yaw) > 1e-6) {
         const ahead = Math.max(controls.target.distanceTo(viewCamera.position), 2.5);
@@ -3502,11 +3483,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   }))
               : undefined;
 
+          const highlight = getSelectedMouthHighlight(sel);
           syncWormholeOverlayGroup(overlayGroup, {
             graph: g,
             activeUniverseIndex: safeU,
-            selectedWormholeId: sel?.kind === 'wormhole' ? sel.id : null,
-            selectedEnd: sel?.kind === 'wormhole' ? sel.end : null,
+            selectedWormholeId: highlight.wormholeId,
+            selectedEnd: highlight.end,
             overlaps: overlapsRef.current,
             cameraPathPolylines,
             keyframeMarkers,
@@ -4059,7 +4041,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     graphRef.current = nextGraph;
     setGraph(nextGraph);
     setActivePreset(nextPreset);
-    setWorkspaceSelection({ kind: 'universe', id: nextGraph.universes[0]?.id ?? 'A' });
+    setWorkspaceSelection({ type: 'universe', id: nextGraph.universes[0]?.id ?? 'A' });
     roomRef.current = 0;
     setRoom(0);
     overlayDirtyRef.current = true;
@@ -4081,7 +4063,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setRenderNotice(null);
     setActivePreset('custom');
     setWorkspaceSelection(
-      nextGraph.universes[0] ? { kind: 'universe', id: nextGraph.universes[0].id } : null
+      nextGraph.universes[0] ? { type: 'universe', id: nextGraph.universes[0].id } : null
     );
     roomRef.current = 0;
     setRoom(0);
@@ -4101,6 +4083,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     frameRef.current();
   };
 
+  const handleResetCamera = () => {
+    isPlayingAnimRef.current = false;
+    setIsPlayingAnim(false);
+    roomRef.current = 0;
+    setRoom(0);
+    overlayDirtyRef.current = true;
+    centerDirectRef.current();
+  };
+
   const resetAll = () => {
     isPlayingAnimRef.current = false;
     setIsPlayingAnim(false);
@@ -4116,7 +4107,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     graphRef.current = fresh;
     setGraph(fresh);
     setActivePreset('classic-binary');
-    setWorkspaceSelection({ kind: 'universe', id: 'A' });
+    setWorkspaceSelection({ type: 'universe', id: 'A' });
     setMaxSteps(DEFAULT_STEPS);
     setMaxCrossings(DEFAULT_MAX_CROSSINGS);
     perfMonitorRef.current.reset();
@@ -4131,17 +4122,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const handleSelectPalette = (paletteId: string) => {
     const nextTheme = getPaletteTheme(paletteId);
     setActivePaletteId(nextTheme.id);
-    setPaletteMenuOpen(false);
+    setActivePopover(null);
     setGraph((prev) => applyThemeToMultiverseGraph(prev, nextTheme));
   };
 
-  // Quick sidebar helpers for single-wormhole classic editing
   const singleWormhole = graph.wormholes.length === 1 ? graph.wormholes[0] : null;
-  const updateSingleWormhole = (updater: (wh: MultiverseGraph['wormholes'][0]) => MultiverseGraph['wormholes'][0]) => {
-    setGraph((prev) => {
-      if (prev.wormholes.length !== 1) return prev;
-      return { ...prev, wormholes: [updater(prev.wormholes[0])] };
-    });
+
+  const updateWormholeById = (
+    wormholeId: string,
+    updater: (wh: WormholeEdge) => WormholeEdge
+  ) => {
+    setActivePreset('custom');
+    setGraph((prev) => ({
+      ...prev,
+      wormholes: prev.wormholes.map((wh) => (wh.id === wormholeId ? updater(wh) : wh)),
+    }));
   };
 
   const updateUniverseField = (universeId: string, patch: Partial<UniverseNode>) => {
@@ -4149,6 +4144,39 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       ...prev,
       universes: prev.universes.map((u) => (u.id === universeId ? { ...u, ...patch } : u)),
     }));
+  };
+
+  const handleQuickAddUniverse = () => {
+    const baseNode = createDefaultUniverseNode(graph.universes);
+    const pairs = activeTheme.wormhole.universeGridPairs;
+    const pair = pairs.length > 0 ? pairs[graph.universes.length % pairs.length] : null;
+    const node: UniverseNode = pair
+      ? { ...baseNode, gridVerticalColor: pair.verticalColor, gridHorizontalColor: pair.horizontalColor }
+      : baseNode;
+    handleMutateGraph((prev) => ({
+      ...prev,
+      universes: [...prev.universes, node],
+    }));
+    setWorkspaceSelection({ type: 'universe', id: node.id });
+  };
+
+  const handleQuickAddWormhole = () => {
+    if (graph.universes.length === 0) return;
+    const uA = graph.universes[safeRoomIndex]?.id ?? graph.universes[0].id;
+    const uB = graph.universes[(safeRoomIndex + 1) % graph.universes.length]?.id ?? uA;
+    const wh = createDefaultWormholeEdge(graph, uA, uB, 0, DEFAULT_GRAVITY);
+    handleMutateGraph((prev) => ({
+      ...prev,
+      wormholes: [...prev.wormholes, wh],
+    }));
+    setWorkspaceSelection({ type: 'wormhole', id: wh.id, end: 'A' });
+  };
+
+  const handleChangeActivePopover = (nextId: string | null) => {
+    if (nextId === 'animate') {
+      setAnimatePopoverOpen(true);
+    }
+    setActivePopover(nextId);
   };
 
   const handleAddKeyframe = () => {
@@ -4346,12 +4374,36 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   }, [timeline.universeSequence, graph.universes]);
   const isRenderingMovie = Boolean(renderStatus?.active);
   const showControlsOverlay = isUiVisible && !isRenderingMovie;
-  const activeInterpOption =
-    INTERPOLATION_OPTIONS.find((opt) => opt.id === interpMode) ?? INTERPOLATION_OPTIONS[1];
-  const renderPct =
-    renderStatus && renderStatus.total > 0
-      ? Math.min(100, Math.round((renderStatus.frame / renderStatus.total) * 100))
-      : 0;
+
+  // Clear virtual stick output and drag-fade state whenever UI hides or movie rendering begins
+  useEffect(() => {
+    if (!showControlsOverlay) {
+      virtualStickRef.current = { moveX: 0, moveZ: 0, lookYaw: 0, moveY: 0 };
+      setDraggingControlId(null);
+    }
+  }, [showControlsOverlay]);
+
+  const dragFadeContextValue = useMemo(
+    () => ({
+      draggingControlId,
+      isDraggingValue: draggingControlId !== null,
+      setDraggingControl: setDraggingControlId,
+    }),
+    [draggingControlId]
+  );
+
+  const explorerDebugLines = useMemo<string[]>(() => {
+    if (singleWormhole) {
+      return [
+        `uMouth (${singleWormhole.mouthA.position[0].toFixed(2)}, ${singleWormhole.mouthA.position[1].toFixed(2)}, ${singleWormhole.mouthA.position[2].toFixed(2)}, ${singleWormhole.radius.toFixed(2)})`,
+        `shape ${(WORMHOLE_SHAPES[singleWormhole.shape]?.label ?? 'sphere').toLowerCase()} (${singleWormhole.scale[0].toFixed(2)}×${singleWormhole.scale[1].toFixed(2)}×${singleWormhole.scale[2].toFixed(2)}) · g ${singleWormhole.gravityRatio.toFixed(2)} · steps ${Math.round(maxSteps)} · bounces ${Math.round(maxCrossings)}`,
+      ];
+    }
+    return [
+      `multiverse ${graph.universes.length}U · ${graph.wormholes.length}W · active ${activeUniverse?.name ?? '—'}`,
+      `steps ${Math.round(maxSteps)} · bounces ${Math.round(maxCrossings)}`,
+    ];
+  }, [singleWormhole, graph.universes.length, graph.wormholes.length, activeUniverse?.name, maxSteps, maxCrossings]);
 
   const avgGravity =
     graph.wormholes.length > 0
@@ -4380,7 +4432,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   };
 
   const handleSwitchAppMode = (nextMode: 'explorer' | 'catastrophe') => {
-    setModeMenuOpen(false);
+    setActivePopover(null);
     if (nextMode === appMode) return;
     if (nextMode === 'catastrophe' && isPlayingAnimRef.current) {
       isPlayingAnimRef.current = false;
@@ -4566,6 +4618,45 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   };
 
   const [explorerJsonSaved, setExplorerJsonSaved] = useState(false);
+  const [jsonEditorTarget, setJsonEditorTarget] = useState<'explorer' | 'catastrophe' | null>(
+    null
+  );
+  const [vectorExportTarget, setVectorExportTarget] = useState<'explorer' | 'catastrophe' | null>(
+    null
+  );
+
+  const initialCatastropheVectorLayers = useMemo<CatastropheVectorLayerFlags>(
+    () => ({
+      phaseRegimes: catastropheLayers.phaseRegimes,
+      cartesianGrid: catastropheLayers.cartesianGrid,
+      bifurcationFolds: catastropheLayers.bifurcationFolds,
+      displacementVectors: catastropheLayers.displacementVectors,
+      forceVectors: catastropheLayers.forceVectors,
+      metricRings: metricState.showDistanceRings,
+      calcBoundary: catastropheLayers.calcBoundary,
+      generatorOutlines: true,
+      paintedField: paintedCellCount > 0,
+      particles: particleCount > 0,
+      axisRulers: true,
+    }),
+    [
+      catastropheLayers,
+      metricState.showDistanceRings,
+      paintedCellCount,
+      particleCount,
+    ]
+  );
+
+  const initialExplorerVectorLayers = useMemo<ExplorerVectorLayerFlags>(
+    () => ({
+      diagnosticRegions: diagnosticMode !== 0,
+      skyGrid: true,
+      throatSilhouettes: true,
+      wireframeCages: showOverlay3d,
+      animationPath: keyframes.length >= 2,
+    }),
+    [diagnosticMode, showOverlay3d, keyframes.length]
+  );
 
   useEffect(() => {
     if (!explorerJsonSaved) return;
@@ -4573,8 +4664,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     return () => window.clearTimeout(timer);
   }, [explorerJsonSaved]);
 
-  const handleDownloadCatastropheJson = () => {
-    const json = serializeCatastropheLabScene({
+  const buildCatastropheSceneJson = (): string =>
+    serializeCatastropheLabScene({
       theme: {
         paletteId: activeTheme.id,
         paletteName: activeTheme.name,
@@ -4619,17 +4710,113 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         sample: mathTelemetry,
       },
     });
+
+  const applyCatastropheSceneJson = (jsonText: string) => {
+    const parsed = parseCatastropheLabSceneJson(jsonText);
+    stopCatastropheSolver(false);
+
+    if (parsed.themePaletteId) {
+      const nextTheme = getPaletteTheme(parsed.themePaletteId);
+      setActivePaletteId(nextTheme.id);
+    }
+
+    catastropheGraphRef.current = parsed.graph;
+    setCatastropheGraph(parsed.graph);
+    setCatastrophePreset(parsed.activePreset);
+    selectedGeneratorIdRef.current = parsed.selectedGeneratorId;
+    setSelectedGeneratorId(parsed.selectedGeneratorId);
+
+    controlCenterRef.current = parsed.controlCenter;
+    setControlCenter(parsed.controlCenter);
+    orthoScaleRef.current = parsed.orthoScale;
+    setOrthoScale(parsed.orthoScale);
+    controlGridDensityRef.current = parsed.gridDensity;
+    setControlGridDensity(parsed.gridDensity);
+    axisDomainsRef.current = parsed.axisDomains;
+    setAxisDomains(parsed.axisDomains);
+
+    catastropheLayersRef.current = parsed.layers;
+    setCatastropheLayers(parsed.layers);
+    arrowheadStylesRef.current = parsed.arrowheadStyles;
+    setArrowheadStyles(parsed.arrowheadStyles);
+    catastropheInteractionModeRef.current = parsed.interactionMode;
+    setCatastropheInteractionMode(parsed.interactionMode);
+
+    metricStateRef.current = parsed.metricState;
+    setMetricState(parsed.metricState);
+    catastropheIsoRef.current = parsed.isometricEnabled;
+    setCatastropheIso(parsed.isometricEnabled);
+    isoLayerVisibleRef.current = parsed.isoLayerVisible;
+    setIsoLayerVisible(parsed.isoLayerVisible);
+
+    brushRadiusRef.current = parsed.brush.radius;
+    setBrushRadius(parsed.brush.radius);
+    brushStrengthRef.current = parsed.brush.strength;
+    setBrushStrength(parsed.brush.strength);
+    brushFalloffRef.current = parsed.brush.falloff;
+    setBrushFalloff(parsed.brush.falloff);
+
+    setSolverSeedMode(parsed.solver.seedMode);
+    solverPaceRef.current = parsed.solver.pace;
+    setSolverPace(parsed.solver.pace);
+    setSolverFitError(null);
+    setSolverEvaluations(0);
+
+    targetGridRef.current = parsed.targetGrid;
+    targetGridVersionRef.current += 1;
+    setPaintedCellCount(countPaintedCells(parsed.targetGrid));
+    setExcludedPaintedCellCount(countExcludedPaintedCells(parsed.targetGrid));
+
+    particlesRunningRef.current = parsed.particles.running;
+    setParticlesRunning(parsed.particles.running);
+    particleSpeedRef.current = parsed.particles.speed;
+    setParticleSpeed(parsed.particles.speed);
+    particleDampingRef.current = parsed.particles.damping;
+    setParticleDamping(parsed.particles.damping);
+    particlesRef.current = parsed.particles.items;
+    particleBurstIndexRef.current = parsed.particles.items.length;
+    setParticleCount(parsed.particles.items.length);
+
+    mathHudOpenRef.current = parsed.telemetry.hudOpen;
+    setMathHudOpen(parsed.telemetry.hudOpen);
+    mathCursorStickyRef.current = parsed.telemetry.stickyCursor;
+    setMathCursorSticky(parsed.telemetry.stickyCursor);
+    telemetryWorldRef.current = parsed.telemetry.cursorSimCoords;
+
+    setCatastropheProbe(null);
+    setCatastropheReadout(null);
+    telemetryDirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    dirtyRef.current = true;
+  };
+
+  const handleDownloadCatastropheJson = () => {
+    const json = buildCatastropheSceneJson();
     const modeSlug = metricStateRef.current.solverMode === 'metric' ? 'metric' : 'sdf';
     triggerJsonFileDownload(json, `catastrophe-lab-${modeSlug}-scene`);
   };
 
-  const handleDownloadExplorerJson = () => {
+  const handleUploadCatastropheJson = async (file: File) => {
+    const text = await file.text();
+    applyCatastropheSceneJson(text);
+  };
+
+  const handleCopyCatastropheJson = async () => {
+    await copyJsonToClipboard(buildCatastropheSceneJson());
+  };
+
+  const handlePasteCatastropheJson = async () => {
+    const text = await readJsonFromClipboard();
+    applyCatastropheSceneJson(text);
+  };
+
+  const buildExplorerSceneJson = (): string => {
     const livePose = captureKeyframeRef.current();
     const skyFileLabels: Record<string, string | null> = {};
     for (const [id, meta] of Object.entries(skyMetaById)) {
       skyFileLabels[id] = meta.fileLabel;
     }
-    const json = serializeWormholeExplorerScene({
+    return serializeWormholeExplorerScene({
       theme: {
         paletteId: activeTheme.id,
         paletteName: activeTheme.name,
@@ -4673,11 +4860,384 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         sample: mathTelemetry,
       },
     });
+  };
+
+  const applyExplorerSceneJson = (jsonText: string) => {
+    const parsed = parseWormholeExplorerSceneJson(jsonText);
+    isPlayingAnimRef.current = false;
+    setIsPlayingAnim(false);
+    clearAllSkiesRef.current();
+
+    if (parsed.themePaletteId) {
+      const nextTheme = getPaletteTheme(parsed.themePaletteId);
+      setActivePaletteId(nextTheme.id);
+    }
+
+    graphRef.current = parsed.graph;
+    setGraph(parsed.graph);
+    setKeyframes(parsed.keyframes);
+    animProgressRef.current = 0;
+    setAnimProgress(0);
+    setRenderNotice(null);
+    setActivePreset(parsed.activePreset);
+    setWorkspaceSelection(
+      parsed.graph.universes[0] ? { type: 'universe', id: parsed.graph.universes[0].id } : null
+    );
+
+    if (parsed.rendering) {
+      if (parsed.rendering.maxSteps !== undefined) setMaxSteps(parsed.rendering.maxSteps);
+      if (parsed.rendering.maxCrossings !== undefined) {
+        setMaxCrossings(parsed.rendering.maxCrossings);
+      }
+      if (parsed.rendering.diagnosticMode !== undefined) {
+        setDiagnosticMode(parsed.rendering.diagnosticMode);
+      }
+      if (parsed.rendering.quality !== undefined) setQuality(parsed.rendering.quality);
+      if (parsed.rendering.showOverlay3d !== undefined) {
+        setShowOverlay3d(parsed.rendering.showOverlay3d);
+      }
+    }
+
+    if (parsed.animation) {
+      if (parsed.animation.interpolation !== undefined) {
+        setInterpMode(parsed.animation.interpolation);
+      }
+      if (parsed.animation.durationSec !== undefined) {
+        setDurationSec(parsed.animation.durationSec);
+      }
+      if (parsed.animation.loop !== undefined) setLoopAnim(parsed.animation.loop);
+      if (parsed.animation.format !== undefined) setMovieFormat(parsed.animation.format);
+    }
+
+    if (parsed.telemetry) {
+      if (parsed.telemetry.hudOpen !== undefined) {
+        mathHudOpenRef.current = parsed.telemetry.hudOpen;
+        setMathHudOpen(parsed.telemetry.hudOpen);
+      }
+      if (parsed.telemetry.stickyCursor !== undefined) {
+        mathCursorStickyRef.current = parsed.telemetry.stickyCursor;
+        setMathCursorSticky(parsed.telemetry.stickyCursor);
+      }
+    }
+
+    const nextRoom = parsed.observer?.activeUniverseIndex ?? 0;
+    roomRef.current = nextRoom;
+    setRoom(nextRoom);
+    overlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+    dirtyRef.current = true;
+
+    if (parsed.observer?.camera) {
+      applyKeyframeRef.current({
+        room: nextRoom,
+        universeId: parsed.graph.universes[nextRoom]?.id,
+        position: parsed.observer.camera.position,
+        quaternion: parsed.observer.camera.quaternion,
+        target: parsed.observer.camera.target,
+      });
+    } else if (parsed.keyframes.length > 0) {
+      applyKeyframeRef.current(parsed.keyframes[0]);
+    } else {
+      frameRef.current();
+    }
+  };
+
+  const handleDownloadExplorerJson = () => {
+    const json = buildExplorerSceneJson();
     triggerJsonFileDownload(json, 'wormhole-explorer-scene');
     setExplorerJsonSaved(true);
   };
 
+  const handleUploadExplorerJson = async (file: File) => {
+    const text = await file.text();
+    applyExplorerSceneJson(text);
+  };
+
+  const handleCopyExplorerJson = async () => {
+    await copyJsonToClipboard(buildExplorerSceneJson());
+  };
+
+  const handlePasteExplorerJson = async () => {
+    const text = await readJsonFromClipboard();
+    applyExplorerSceneJson(text);
+  };
+
+  const handleSwapObserverUniverse = () => {
+    if (graph.universes.length <= 1) return;
+    const next = (safeRoomIndex + 1) % graph.universes.length;
+    roomRef.current = next;
+    setRoom(next);
+    overlayDirtyRef.current = true;
+  };
+
+  const explorerDockTools: DockTool[] = [
+    {
+      id: 'navigate',
+      label: 'Navigate',
+      icon: <Compass className="h-4 w-4" />,
+      indicatorActive: virtualSticksEnabled,
+      content: (
+        <NavigateDockPanel
+          activeUniverseName={activeUniverse?.name ?? 'Universe A'}
+          universeCount={graph.universes.length}
+          wormholeCount={graph.wormholes.length}
+          onEnterThroat={() => enterThroatRef.current()}
+          onSwapUniverse={handleSwapObserverUniverse}
+          onCenterLevel={() => centerDirectRef.current()}
+          onFrameThroat={() => frameRef.current()}
+          onResetCamera={handleResetCamera}
+          virtualSticksEnabled={virtualSticksEnabled}
+          onToggleVirtualSticks={() => setVirtualSticksEnabled((prev) => !prev)}
+        />
+      ),
+    },
+    {
+      id: 'throat',
+      label: 'Throat',
+      icon: <Orbit className="h-4 w-4" />,
+      content: (
+        <ThroatDockPanel
+          graph={graph}
+          selection={workspaceSelection}
+          onSelect={setWorkspaceSelection}
+          onUpdateWormhole={updateWormholeById}
+        />
+      ),
+    },
+    {
+      id: 'sky',
+      label: 'Sky',
+      icon: <Sun className="h-4 w-4" />,
+      content: (
+        <SkyDockPanel
+          graph={graph}
+          activeUniverseIndex={safeRoomIndex}
+          selection={workspaceSelection}
+          onSelect={setWorkspaceSelection}
+          skyMetaById={skyMetaById}
+          onUpdateUniverse={updateUniverseField}
+          onUploadUniverseSky={(id, file) => uploadUniverseSkyRef.current(id, file)}
+          onClearUniverseSky={(id) => clearUniverseSkyRef.current(id)}
+          activeTheme={activeTheme}
+        />
+      ),
+    },
+    {
+      id: 'multiverse',
+      label: 'Multiverse',
+      icon: <GitBranch className="h-4 w-4" />,
+      badge: overlaps.length > 0 ? overlaps.length : undefined,
+      indicatorActive: showOverlay3d || workspaceOpen,
+      content: (
+        <MultiverseDockPanel
+          graph={graph}
+          activePreset={activePreset}
+          onSelectPreset={handleSelectPreset}
+          onAddUniverse={handleQuickAddUniverse}
+          onAddWormhole={handleQuickAddWormhole}
+          showOverlay3d={showOverlay3d}
+          onToggleOverlay3d={() => setShowOverlay3d((prev) => !prev)}
+          overlaps={overlaps}
+          onFixFirstOverlap={() => {
+            if (overlaps.length === 0) return;
+            setWorkspaceOpen(true);
+            setWorkspaceSelection({
+              type: 'mouth',
+              id: overlaps[0].wormholeAId,
+              end: overlaps[0].endA,
+            });
+          }}
+          architectOpen={workspaceOpen}
+          onToggleArchitect={() => setWorkspaceOpen((prev) => !prev)}
+          onDownloadSceneJson={handleDownloadExplorerJson}
+          onUploadSceneJson={handleUploadExplorerJson}
+          onCopySceneJson={handleCopyExplorerJson}
+          onPasteSceneJson={handlePasteExplorerJson}
+          onOpenJsonEditor={() => {
+            setActivePopover(null);
+            setJsonEditorTarget('explorer');
+          }}
+          onOpenVectorExport={() => {
+            setActivePopover(null);
+            setVectorExportTarget('explorer');
+          }}
+          jsonSaved={explorerJsonSaved}
+        />
+      ),
+    },
+    {
+      id: 'animate',
+      label: 'Animate',
+      icon: <Clapperboard className="h-4 w-4" />,
+      badge: keyframes.length > 0 ? keyframes.length : undefined,
+      indicatorActive: isPlayingAnim,
+      customSurface: true,
+    },
+    {
+      id: 'render',
+      label: 'Render',
+      icon: <SlidersHorizontal className="h-4 w-4" />,
+      indicatorActive: diagnosticMode !== 0,
+      content: (
+        <RenderDockPanel
+          diagnosticMode={diagnosticMode}
+          onChangeDiagnosticMode={setDiagnosticMode}
+          mathHudOpen={mathHudOpen}
+          onToggleMathHud={() => setMathHudOpen((prev) => !prev)}
+          wormholeCount={graph.wormholes.length}
+          avgGravity={avgGravity}
+          onChangeAllGravity={(value) => {
+            setGraph((prev) => ({
+              ...prev,
+              wormholes: prev.wormholes.map((wh) => ({ ...wh, gravityRatio: value })),
+            }));
+          }}
+          maxSteps={maxSteps}
+          onChangeMaxSteps={setMaxSteps}
+          maxCrossings={maxCrossings}
+          onChangeMaxCrossings={setMaxCrossings}
+          quality={quality}
+          minQuality={MIN_QUALITY}
+          onChangeQuality={(value) => {
+            perfMonitorRef.current.setManualOverride(value > MIN_QUALITY);
+            setQuality(value);
+          }}
+          onResetAll={resetAll}
+        />
+      ),
+    },
+  ];
+
+  const catastropheDockTools: DockTool[] = [
+    {
+      id: 'iso-layers',
+      label: 'Layers',
+      icon: <Layers className="h-4 w-4" />,
+      indicatorActive: catastropheIso,
+      badge: catastropheIso ? isoLayerVisible.filter(Boolean).length : undefined,
+      content: (
+        <div className="flex flex-col gap-2.5">
+          <button
+            type="button"
+            aria-pressed={catastropheIso}
+            onClick={() => {
+              catastropheIsoRef.current = !catastropheIsoRef.current;
+              setCatastropheIso(catastropheIsoRef.current);
+              dirtyRef.current = true;
+            }}
+            className={`flex min-h-[38px] items-center justify-between rounded border px-3 py-1.5 text-xs font-semibold transition ${
+              catastropheIso
+                ? 'border-cyan-400/85 bg-cyan-950/85 text-cyan-100'
+                : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+            }`}
+          >
+            <span>Isometric Exploded Layers</span>
+            <span className="font-mono text-[10px]">{catastropheIso ? 'On' : 'Off'}</span>
+          </button>
+
+          {catastropheIso && (
+            <>
+              <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                <span className="font-mono text-cyan-200 tabular-nums">
+                  {isoLayerVisible.filter(Boolean).length} / {ISO_LAYERS.length} planes visible
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isoLayerVisible.every(Boolean)}
+                    onClick={() => {
+                      const next = ISO_LAYERS.map(() => true);
+                      isoLayerVisibleRef.current = next;
+                      setIsoLayerVisible(next);
+                      isoCompositeDirtyRef.current = true;
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-200 transition hover:border-cyan-400/60 disabled:opacity-40"
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isoLayerVisible.every((v) => !v)}
+                    onClick={() => {
+                      const next = ISO_LAYERS.map(() => false);
+                      isoLayerVisibleRef.current = next;
+                      setIsoLayerVisible(next);
+                      isoCompositeDirtyRef.current = true;
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-slate-500 disabled:opacity-40"
+                  >
+                    None
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                {ISO_LAYERS.map((layer, idx) => {
+                  const visible = isoLayerVisible[idx] !== false;
+                  const swatch = activeTheme.catastrophe.isoRimHex[idx] ?? layer.color;
+                  return (
+                    <button
+                      key={layer.id}
+                      type="button"
+                      aria-pressed={visible}
+                      onClick={() => {
+                        setIsoLayerVisible((prev) => {
+                          const next = [...prev];
+                          next[idx] = prev[idx] === false;
+                          isoLayerVisibleRef.current = next;
+                          isoCompositeDirtyRef.current = true;
+                          return next;
+                        });
+                      }}
+                      className={`flex min-h-[34px] items-center justify-between gap-2 rounded border px-2.5 py-1 text-left transition ${
+                        visible
+                          ? 'border-slate-700 bg-slate-900 text-slate-100 hover:border-slate-500'
+                          : 'border-slate-800/80 bg-slate-950/70 text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                          style={
+                            visible
+                              ? { backgroundColor: swatch }
+                              : { border: `1.5px solid ${swatch}`, backgroundColor: 'transparent' }
+                          }
+                        />
+                        <span className="truncate text-[11px] font-medium">
+                          {idx + 1}. {layer.label}
+                        </span>
+                      </span>
+                      {visible ? (
+                        <Eye className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      ) : (
+                        <EyeOff className="h-3.5 w-3.5 shrink-0 text-slate-600" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActivePopover(null);
+              setVectorExportTarget('catastrophe');
+            }}
+            className="flex min-h-[36px] items-center justify-center gap-1.5 rounded border border-cyan-500/50 bg-cyan-950/60 px-3 py-1.5 text-[11px] font-semibold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-900/70"
+          >
+            <Layers className="h-3.5 w-3.5 text-cyan-300" />
+            <span>Export Vector Layers (SVG)</span>
+          </button>
+        </div>
+      ),
+    },
+  ];
+
   return (
+    <DragFadeContext.Provider value={dragFadeContextValue}>
     <div className="relative h-full w-full overflow-hidden bg-[var(--theme-canvas)] text-slate-100">
       <div
         ref={containerRef}
@@ -4766,6 +5326,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           mathHudOpen={mathHudOpen}
           onToggleMathHud={() => setMathHudOpen((prev) => !prev)}
           onDownloadSceneJson={handleDownloadCatastropheJson}
+          onUploadSceneJson={handleUploadCatastropheJson}
+          onCopySceneJson={handleCopyCatastropheJson}
+          onPasteSceneJson={handlePasteCatastropheJson}
+          onOpenJsonEditor={() => setJsonEditorTarget('catastrophe')}
+          onOpenVectorExport={() => setVectorExportTarget('catastrophe')}
           onToggleUi={toggleUi}
         />
       )}
@@ -4798,934 +5363,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         />
       )}
 
-      {/* Left Control Sidebar (Wormhole Explorer — Default Mode) */}
-      <div
-        className={`absolute left-4 top-4 z-10 flex max-h-[calc(100%-5.5rem)] w-80 max-w-[calc(100%-2rem)] flex-col gap-3 overflow-y-auto rounded-xl border border-fuchsia-500/35 bg-slate-950/92 p-3.5 shadow-2xl transition-all duration-300 ${
-          !isCatastropheMode && showControlsOverlay
-            ? 'opacity-100 translate-x-0'
-            : 'opacity-0 -translate-x-6 pointer-events-none'
-        }`}
-      >
-        <div className="flex items-center justify-between border-b border-fuchsia-500/25 pb-2">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wider text-fuchsia-100">Wormhole</span>
-            <span className="rounded border border-fuchsia-500/40 bg-fuchsia-950/70 px-1.5 py-0.5 font-mono text-[10px] text-fuchsia-200 tabular-nums">
-              {graph.universes.length}U · {graph.wormholes.length}W
-            </span>
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={handleDownloadExplorerJson}
-              className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                explorerJsonSaved
-                  ? 'border-emerald-500/70 bg-emerald-950/70 text-emerald-100'
-                  : 'border-slate-700/80 bg-slate-900/80 text-slate-300 hover:border-fuchsia-400/70 hover:text-fuchsia-200'
-              }`}
-              title="Download complete Wormhole Explorer scene definition as JSON (universes, wormholes, associations, camera pose, keyframes & render settings)"
-            >
-              {explorerJsonSaved ? (
-                <Check className="h-3 w-3 text-emerald-300" />
-              ) : (
-                <Download className="h-3 w-3 text-fuchsia-300" />
-              )}
-              <span>{explorerJsonSaved ? 'Saved' : 'JSON'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setMathHudOpen((prev) => !prev)}
-              className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                mathHudOpen
-                  ? 'border-fuchsia-400/70 bg-fuchsia-950/70 text-fuchsia-100'
-                  : 'border-slate-700/80 bg-slate-900/80 text-slate-400 hover:bg-slate-800 hover:text-fuchsia-200'
-              }`}
-              title="Toggle Live Math Telemetry HUD (3D ray Jacobian & governing equations)"
-            >
-              <Sigma className="h-3 w-3" />
-              <span>HUD</span>
-            </button>
-            <button
-              type="button"
-              onClick={toggleUi}
-              className="flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800 hover:text-fuchsia-200 transition"
-              title="Hide user interface (Press Shift)"
-            >
-              <EyeOff className="w-3 h-3 text-slate-400" />
-              <span>Hide</span>
-            </button>
-          </div>
-        </div>
+      {/* Top-Left Observer Badge + System Cluster (Mode, Palette, Help, Hide UI) */}
+      {showControlsOverlay && (
+        <SystemCluster
+          appMode={appMode}
+          onSwitchAppMode={handleSwitchAppMode}
+          activeTheme={activeTheme}
+          onSelectPalette={handleSelectPalette}
+          activePopover={activePopover}
+          onChangePopover={handleChangeActivePopover}
+          onHideUi={toggleUi}
+          universes={graph.universes}
+          activeUniverseIndex={safeRoomIndex}
+          onSwapObserverUniverse={handleSwapObserverUniverse}
+          positionClassName={isCatastropheMode ? 'left-[21.5rem] top-4' : 'left-4 top-4'}
+        />
+      )}
 
-        {/* Observer Status & Navigation */}
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2">
-          <div className="flex min-w-0 flex-col">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Observer</span>
-            <span className="truncate font-mono text-[11px] text-slate-100" title={activeUniverse?.name}>
-              {activeUniverse?.name ?? 'Universe A'}
-            </span>
-          </div>
-          <div className="flex shrink-0 gap-1">
-            <button
-              type="button"
-              onClick={() => enterThroatRef.current()}
-              disabled={graph.wormholes.length === 0}
-              className="rounded border border-fuchsia-400/50 bg-fuchsia-900/50 px-2 py-1 text-[10px] font-semibold text-fuchsia-50 transition hover:bg-fuchsia-800/70 disabled:opacity-40"
-            >
-              {graph.wormholes.length === 1 ? 'Enter throat' : 'Enter nearest'}
-            </button>
-            <button
-              type="button"
-              disabled={graph.universes.length <= 1}
-              onClick={() => {
-                const count = Math.max(1, graph.universes.length);
-                const next = (safeRoomIndex + 1) % count;
-                roomRef.current = next;
-                setRoom(next);
-              }}
-              className="rounded border border-fuchsia-500/40 bg-fuchsia-950/50 px-2 py-1 text-[10px] font-semibold text-fuchsia-100 transition hover:bg-fuchsia-900/60 disabled:opacity-40"
-            >
-              {graph.universes.length > 2 ? 'Next univ' : 'Swap side'}
-            </button>
-          </div>
-        </div>
-
-        {/* Multiverse Topology & Stage 3 Architect Workspace Launcher */}
-        <div className="flex flex-col gap-2 rounded-lg border border-fuchsia-500/30 bg-slate-950/80 p-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
-              Multiverse Topology
-            </span>
-            <span className="font-mono text-[9px] text-fuchsia-300/80">
-              {activePreset === 'custom'
-                ? 'Custom'
-                : MULTIVERSE_PRESETS.find((p) => p.id === activePreset)?.badge}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-3 gap-1">
-            {MULTIVERSE_PRESETS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                onClick={() => handleSelectPreset(option.id)}
-                className={`flex flex-col items-center rounded border px-1.5 py-1 text-center transition ${
-                  activePreset === option.id
-                    ? 'border-fuchsia-400 bg-fuchsia-950/85 text-fuchsia-100'
-                    : 'border-slate-700 bg-slate-900/80 text-slate-300 hover:border-fuchsia-500/40 hover:text-fuchsia-100'
-                }`}
-              >
-                <span className="text-[10px] font-semibold leading-tight">{option.label}</span>
-                <span className="font-mono text-[8px] text-fuchsia-300/80">{option.badge}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-[1fr_auto] gap-1.5">
-            <button
-              type="button"
-              onClick={() => setWorkspaceOpen((prev) => !prev)}
-              className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                workspaceOpen
-                  ? 'border-fuchsia-300 bg-fuchsia-900/90 text-fuchsia-50'
-                  : 'border-fuchsia-400/70 bg-gradient-to-r from-fuchsia-950 to-purple-950 text-fuchsia-100 hover:border-fuchsia-300 hover:from-fuchsia-900 hover:to-purple-900'
-              }`}
-            >
-              <GitBranch className="h-3.5 w-3.5 text-fuchsia-300" />
-              <span>{workspaceOpen ? 'Hide Architect' : 'Multiverse Architect'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowOverlay3d((prev) => !prev)}
-              title="Toggle translucent 3D wireframe cages over wormhole mouths"
-              className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-                showOverlay3d
-                  ? 'border-sky-400 bg-sky-950/90 text-sky-100'
-                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
-              }`}
-            >
-              <Box className="h-3.5 w-3.5" />
-              <span>3D</span>
-            </button>
-          </div>
-
-          <div className="flex flex-col gap-1 pt-0.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                Render Mode
-              </span>
-              {diagnosticMode !== 0 && (
-                <span className="font-mono text-[9px] text-amber-300/90">
-                  {diagnosticMode === 1 ? 'Phase + |det J|' : 'RGBA Float Map'}
-                </span>
-              )}
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {(
-                [
-                  { mode: 0 as const, label: 'Normal', title: 'Standard sky grid / HDRI render' },
-                  {
-                    mode: 1 as const,
-                    label: 'Diagnostic',
-                    title: 'Topological phase regions with caustic fold contours (|det J| → 0)',
-                  },
-                  {
-                    mode: 2 as const,
-                    label: 'Raw Data',
-                    title: 'Raw RGBA output: R=u, G=v, B=topology, A=foldMetric',
-                  },
-                ]
-              ).map((item) => (
-                <button
-                  key={item.mode}
-                  type="button"
-                  title={item.title}
-                  onClick={() => setDiagnosticMode(item.mode)}
-                  className={`rounded border px-1.5 py-1 text-[10px] font-semibold transition ${
-                    diagnosticMode === item.mode
-                      ? item.mode === 0
-                        ? 'border-fuchsia-400 bg-fuchsia-950/85 text-fuchsia-100'
-                        : 'border-amber-400 bg-amber-950/80 text-amber-100'
-                      : 'border-slate-700 bg-slate-900/80 text-slate-400 hover:border-slate-500 hover:text-slate-200'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-            {diagnosticMode === 1 && (
-              <p className="font-mono text-[9px] leading-snug text-slate-400">
-                Flat tints = (universe, crossings) · Gold/white = caustic folds (det J = 0)
-              </p>
-            )}
-            {diagnosticMode === 2 && (
-              <p className="font-mono text-[9px] leading-snug text-slate-400">
-                R: u · G: v · B: uIdx + xings/max (-1 cap) · A: foldMetric
-              </p>
-            )}
-          </div>
-
-          {overlaps.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setWorkspaceOpen(true);
-                setWorkspaceSelection({
-                  kind: 'wormhole',
-                  id: overlaps[0].wormholeAId,
-                  end: overlaps[0].endA,
-                });
-              }}
-              className="flex items-center gap-1.5 rounded border border-rose-500/50 bg-rose-950/75 px-2 py-1 text-left text-[10px] font-medium text-rose-100 transition hover:bg-rose-900/80"
-            >
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-300" />
-              <span className="truncate">
-                {overlaps.length} mouth overlap{overlaps.length > 1 ? 's' : ''} — click to fix
-              </span>
-            </button>
-          )}
-        </div>
-
-        {/* Stage 4: Multiverse Camera Choreography & Offline Movie Render */}
-        <div className="flex flex-col gap-2 rounded-lg border border-fuchsia-500/30 bg-slate-950/80 p-2.5">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-fuchsia-200">
-              <Clapperboard className="h-3.5 w-3.5 text-fuchsia-400" />
-              Camera Animation
-            </span>
-            {keyframes.length > 0 && (
-              <button
-                type="button"
-                onClick={handleClearKeyframes}
-                className="flex items-center gap-1 rounded border border-slate-800 bg-slate-900/80 px-1.5 py-0.5 text-[9px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
-                title="Clear all captured keyframes"
-              >
-                <Trash2 className="h-2.5 w-2.5" />
-                <span>Clear</span>
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={handleAddKeyframe}
-              className="flex items-center justify-center gap-1.5 rounded border border-fuchsia-500/50 bg-fuchsia-950/55 px-2 py-1.5 text-[11px] font-semibold text-fuchsia-100 transition hover:border-fuchsia-400 hover:bg-fuchsia-900/65"
-              title="Capture current camera position, orientation, and active universe as next keyframe"
-            >
-              <Plus className="h-3.5 w-3.5 shrink-0" />
-              <span>Add Keyframe</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleGenerateAutoTour}
-              className="flex items-center justify-center gap-1.5 rounded border border-amber-500/40 bg-amber-950/35 px-2 py-1.5 text-[11px] font-semibold text-amber-100 transition hover:border-amber-400/70 hover:bg-amber-900/50"
-              title="Automatically build a collision-free tour visiting every connected universe"
-            >
-              <Compass className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-              <span>Auto Tour</span>
-            </button>
-          </div>
-
-          {keyframes.length === 0 ? (
-            <p className="text-[10px] leading-snug text-slate-400">
-              Capture 2+ poses across any universes, or click Auto Tour for an instant multiverse flythrough.
-            </p>
-          ) : (
-            <div className="flex flex-col gap-1 max-h-40 overflow-y-auto pr-0.5">
-              {keyframes.map((kf, idx) => {
-                const uIdx = resolveKeyframeUniverseIndex(kf, graph);
-                const uNode = graph.universes[uIdx];
-                return (
-                  <div
-                    key={kf.id ?? `kf-${idx}`}
-                    className="flex items-center gap-1 rounded border border-slate-800/90 bg-slate-900/65 px-1.5 py-1 text-[10px]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleJumpToKeyframe(idx)}
-                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left transition hover:text-fuchsia-100"
-                      title={`Jump camera to Keyframe #${idx + 1} (${uNode?.name ?? `Universe ${uIdx + 1}`})`}
-                    >
-                      <span className="font-mono text-[9px] font-semibold text-fuchsia-300 tabular-nums">
-                        #{idx + 1}
-                      </span>
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-sm border border-[var(--theme-swatch-border)]"
-                        style={{ backgroundColor: uNode?.gridVerticalColor ?? activeTheme.swatches[0] }}
-                      />
-                      <span className="font-mono text-[9px] font-semibold text-slate-200 shrink-0">
-                        {uNode?.id ?? `U${uIdx + 1}`}
-                      </span>
-                      <span className="truncate font-mono text-[9px] text-slate-400 tabular-nums">
-                        {kf.position[0].toFixed(1)},{kf.position[1].toFixed(1)},{kf.position[2].toFixed(1)}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateKeyframe(idx)}
-                      className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-emerald-300"
-                      title="Overwrite this keyframe with current camera pose"
-                    >
-                      <RefreshCw className="h-2.5 w-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === 0}
-                      onClick={() => handleMoveKeyframe(idx, -1)}
-                      className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-25"
-                      title="Move earlier"
-                    >
-                      <ArrowUp className="h-2.5 w-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === keyframes.length - 1}
-                      onClick={() => handleMoveKeyframe(idx, 1)}
-                      className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-25"
-                      title="Move later"
-                    >
-                      <ArrowDown className="h-2.5 w-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteKeyframe(idx)}
-                      className="rounded p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-rose-300"
-                      title="Delete keyframe"
-                    >
-                      <Trash2 className="h-2.5 w-2.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {keyframes.length === 1 && (
-            <p className="text-[10px] leading-snug text-slate-400">
-              Move or cross into another universe and add a second keyframe to build the route.
-            </p>
-          )}
-
-          {hasReadyTimeline && (
-            <div className="flex flex-col gap-1 border-t border-slate-800/80 pt-1.5">
-              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-slate-400 tabular-nums">
-                <span>{keyframes.length} poses</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {timeline.totalHops} portal {timeline.totalHops === 1 ? 'crossing' : 'crossings'}
-                </span>
-                {routeChainLabel && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono text-[9px] text-fuchsia-200">{routeChainLabel}</span>
-                  </>
-                )}
-              </div>
-
-              {timeline.disconnectedSegmentIndices.length > 0 && (
-                <div className="flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-950/50 px-2 py-1 text-[10px] leading-snug text-amber-200">
-                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-300" />
-                  <span>
-                    {timeline.disconnectedSegmentIndices.length} disconnected jump
-                    {timeline.disconnectedSegmentIndices.length > 1 ? 's' : ''} (no wormhole bridge — cuts directly).
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="flex flex-col gap-1 border-t border-slate-800/80 pt-2">
-            <div className="flex items-center justify-between text-[10px]">
-              <span className="font-semibold text-slate-300">Interpolation</span>
-              <span className="font-mono text-[9px] text-fuchsia-300">{activeInterpOption.formula}</span>
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {INTERPOLATION_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setInterpMode(opt.id)}
-                  title={opt.description}
-                  className={`rounded border px-1.5 py-1 text-[10px] font-semibold transition ${
-                    interpMode === opt.id
-                      ? 'border-fuchsia-400 bg-fuchsia-950/80 text-fuchsia-100'
-                      : 'border-slate-700 bg-slate-900/80 text-slate-400 hover:border-fuchsia-500/40 hover:text-slate-200'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 border-t border-slate-800/80 pt-2">
-            <label className="flex flex-col gap-1">
-              <span className="text-[10px] font-semibold text-slate-300">Duration (sec)</span>
-              <div className="flex items-center rounded border border-slate-700 bg-slate-900/90 px-2 py-1 focus-within:border-fuchsia-400">
-                <input
-                  type="number"
-                  min={0.5}
-                  max={60}
-                  step={0.5}
-                  value={durationInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setDurationInput(raw);
-                    const parsed = parseFloat(raw);
-                    if (Number.isFinite(parsed) && parsed > 0) {
-                      setDurationSec(clamp(parsed, 0.5, 60));
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = parseFloat(durationInput);
-                    const safe = Number.isFinite(parsed) ? clamp(parsed, 0.5, 60) : 6;
-                    setDurationSec(safe);
-                    setDurationInput(String(safe));
-                  }}
-                  aria-label="Animation duration in seconds"
-                  className="w-full bg-transparent font-mono text-xs text-fuchsia-100 outline-none tabular-nums"
-                />
-                <span className="font-mono text-[10px] text-slate-500 ml-1">s</span>
-              </div>
-            </label>
-
-            <div className="flex flex-col gap-1">
-              <span className="text-[10px] font-semibold text-slate-300">Format</span>
-              <div className="grid grid-cols-2 gap-1 h-full">
-                {(['mp4', 'webm'] as const).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setMovieFormat(fmt)}
-                    className={`rounded border py-1 font-mono text-[10px] font-semibold uppercase transition ${
-                      movieFormat === fmt
-                        ? 'border-fuchsia-400 bg-fuchsia-950/80 text-fuchsia-100'
-                        : 'border-slate-700 bg-slate-900/80 text-slate-400 hover:border-fuchsia-500/40 hover:text-slate-200'
-                    }`}
-                  >
-                    {fmt}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {hasReadyTimeline && (
-            <div className="flex flex-col gap-1 border-t border-slate-800/80 pt-2">
-              <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
-                <span>{(animProgress * durationSec).toFixed(2)}s</span>
-                <span className="text-fuchsia-300">{Math.round(animProgress * 100)}%</span>
-                <span>{durationSec.toFixed(1)}s</span>
-              </div>
-              <div className="relative flex items-center">
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.002}
-                  value={animProgress}
-                  aria-label="Animation timeline scrubber"
-                  onChange={(e) => handleScrub(parseFloat(e.target.value))}
-                  className={`w-full cursor-pointer ${ACCENT.track}`}
-                />
-              </div>
-            </div>
-          )}
-
-          <div className="grid grid-cols-[1fr_auto_1fr] gap-1.5 pt-0.5">
-            <button
-              type="button"
-              disabled={!hasReadyTimeline}
-              onClick={handleTogglePlay}
-              className="flex items-center justify-center gap-1.5 rounded border border-slate-700 bg-slate-900/90 py-1.5 text-[11px] font-semibold text-slate-100 transition hover:border-fuchsia-400/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {isPlayingAnim ? (
-                <>
-                  <Pause className="h-3.5 w-3.5 text-fuchsia-300" />
-                  <span>Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5 text-fuchsia-300" />
-                  <span>Play</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setLoopAnim((prev) => !prev)}
-              title={loopAnim ? 'Loop playback enabled' : 'Loop playback disabled'}
-              aria-label="Toggle loop playback"
-              className={`flex items-center justify-center rounded border px-2 py-1.5 transition ${
-                loopAnim
-                  ? 'border-fuchsia-400 bg-fuchsia-950/85 text-fuchsia-100'
-                  : 'border-slate-700 bg-slate-900/80 text-slate-400 hover:border-slate-500 hover:text-slate-200'
-              }`}
-            >
-              <Repeat className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              disabled={!hasReadyTimeline}
-              onClick={handleRenderMovie}
-              className="flex items-center justify-center gap-1.5 rounded border border-fuchsia-400/70 bg-gradient-to-r from-fuchsia-900/80 to-purple-900/80 py-1.5 text-[11px] font-semibold text-fuchsia-50 shadow-sm transition hover:border-fuchsia-300 hover:from-fuchsia-800 hover:to-purple-800 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Download className="h-3.5 w-3.5 text-fuchsia-200" />
-              <span>Render {movieFormat.toUpperCase()}</span>
-            </button>
-          </div>
-
-          <p className="text-[9px] leading-snug text-slate-500">
-            Renders {Math.max(2, Math.round(durationSec * 30))} frames one-by-one at 30fps directly from the shader — UI & 3D guides excluded. Enable 3D overlay to preview the camera path.
-          </p>
-
-          {renderNotice && (
-            <div
-              className={`rounded border px-2 py-1.5 text-[10px] leading-snug ${
-                renderNotice.kind === 'success'
-                  ? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-200'
-                  : 'border-amber-500/40 bg-amber-950/60 text-amber-200'
-              }`}
-            >
-              {renderNotice.text}
-            </div>
-          )}
-        </div>
-
-        {/* Keyboard Flight Quick Reference */}
-        <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5 text-[10px]">
-          <div className="flex items-center justify-between font-semibold text-slate-200 mb-1.5">
-            <span className="flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-fuchsia-400" />
-              Keyboard Flight & Controls
-            </span>
-            <span className="font-mono text-[9px] text-fuchsia-300">6-DOF</span>
-          </div>
-          <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-slate-400 leading-tight">
-            <div><span className="font-mono font-semibold text-slate-200">W / S</span> forward / back</div>
-            <div><span className="font-mono font-semibold text-slate-200">A / D</span> strafe left / right</div>
-            <div><span className="font-mono font-semibold text-slate-200">Space / C</span> move up / down</div>
-            <div><span className="font-mono font-semibold text-slate-200">Q / E</span> rotate left / right</div>
-            <div><span className="font-mono font-semibold text-fuchsia-300">H / Z</span> center level facing</div>
-            <div><span className="font-mono font-semibold text-cyan-300">Shift</span> hide / show UI</div>
-          </div>
-          <div className="mt-1.5 pt-1 border-t border-slate-800/80 text-[9px] text-slate-500">
-            Also supports <span className="font-mono text-slate-400">R / F</span> (up/down) and <span className="font-mono text-slate-400">Arrows</span>.
-          </div>
-        </div>
-
-        {/* Quick Universe Sky Cards (Shows A & B for 2-universe scenes, or Active Universe + link to Architect for 3+) */}
-        {quickUniverses.map((u) => {
-          const meta = skyMetaById[u.id] ?? { fileLabel: null, isLoading: false, error: null };
-          return (
-            <UniverseSource
-              key={u.id}
-              title={u.name}
-              detail={
-                u.skyMode === 'grid'
-                  ? `${u.gridCols}×${u.gridRows} · Rot ${Math.round(u.rotationY)}°`
-                  : u.isHdr && u.textureLayer >= 0
-                    ? `HDRI · ${u.exposureEv >= 0 ? '+' : ''}${u.exposureEv.toFixed(1)} EV`
-                    : `Rot ${Math.round(u.rotationY)}°`
-              }
-              mode={u.skyMode}
-              gridConfig={{
-                verticalColor: u.gridVerticalColor,
-                horizontalColor: u.gridHorizontalColor,
-                cols: u.gridCols,
-                rows: u.gridRows,
-                rotationY: u.rotationY,
-                rotationX: u.rotationX,
-              }}
-              onGridConfigChange={(updater) => {
-                setGraph((prev) => ({
-                  ...prev,
-                  universes: prev.universes.map((node) => {
-                    if (node.id !== u.id) return node;
-                    const curr: GridConfig = {
-                      verticalColor: node.gridVerticalColor,
-                      horizontalColor: node.gridHorizontalColor,
-                      cols: node.gridCols,
-                      rows: node.gridRows,
-                      rotationY: node.rotationY,
-                      rotationX: node.rotationX,
-                    };
-                    const next = typeof updater === 'function' ? updater(curr) : updater;
-                    return {
-                      ...node,
-                      gridVerticalColor: next.verticalColor,
-                      gridHorizontalColor: next.horizontalColor,
-                      gridCols: next.cols,
-                      gridRows: next.rows,
-                      rotationY: next.rotationY,
-                      rotationX: next.rotationX,
-                    };
-                  }),
-                }));
-              }}
-              lonOverrides={u.gridLonOverrides}
-              latOverrides={u.gridLatOverrides}
-              onLonOverridesChange={(next) => updateUniverseField(u.id, { gridLonOverrides: next })}
-              onLatOverridesChange={(next) => updateUniverseField(u.id, { gridLatOverrides: next })}
-              fileLabel={meta.fileLabel}
-              hasTexture={u.textureLayer >= 0}
-              isHdr={u.isHdr && u.textureLayer >= 0}
-              exposure={u.exposureEv}
-              onExposureChange={(ev) => updateUniverseField(u.id, { exposureEv: ev })}
-              isLoading={meta.isLoading}
-              errorMessage={meta.error}
-              onMode={(mode) => updateUniverseField(u.id, { skyMode: mode })}
-              onUpload={(file) => uploadUniverseSkyRef.current(u.id, file)}
-              onClear={() => clearUniverseSkyRef.current(u.id)}
-              gridPresets={activeTheme.wormhole.gridPresets}
-            />
-          );
-        })}
-
-        {graph.universes.length > 2 && (
-          <button
-            type="button"
-            onClick={() => setWorkspaceOpen(true)}
-            className="rounded-lg border border-slate-700 bg-slate-900/90 px-2.5 py-1.5 text-[10px] font-semibold text-slate-300 transition hover:border-fuchsia-400/60 hover:text-fuchsia-100"
-          >
-            Inspect all {graph.universes.length} universes & {graph.wormholes.length} wormholes in Architect →
-          </button>
-        )}
-
-        {/* Quick Throat Geometry Controls for Single-Wormhole Scenes */}
-        {singleWormhole && (
-          <div className="flex flex-col gap-2.5 border-t border-fuchsia-500/20 pt-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
-                Throat shape
-              </span>
-              <span className="font-mono text-[9px] text-slate-400">
-                {WORMHOLE_SHAPES[singleWormhole.shape]?.category ?? 'Core'} ·{' '}
-                {singleWormhole.shape + 1}/{WORMHOLE_SHAPES.length}
-              </span>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                aria-label="Previous throat shape"
-                onClick={() =>
-                  updateSingleWormhole((wh) => ({
-                    ...wh,
-                    shape: ((wh.shape - 1 + WORMHOLE_SHAPES.length) %
-                      WORMHOLE_SHAPES.length) as WormholeShapeId,
-                  }))
-                }
-                className="rounded border border-slate-700 bg-slate-900/80 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:border-fuchsia-500/50 hover:text-fuchsia-100"
-              >
-                ‹
-              </button>
-              <select
-                aria-label="Throat shape"
-                value={singleWormhole.shape}
-                onChange={(e) =>
-                  updateSingleWormhole((wh) => ({
-                    ...wh,
-                    shape: Number(e.target.value) as WormholeShapeId,
-                  }))
-                }
-                className="min-w-0 flex-1 rounded border border-fuchsia-400/50 bg-slate-900/90 px-2 py-1 text-[11px] font-semibold text-fuchsia-100 outline-none transition hover:border-fuchsia-400 focus:border-fuchsia-400"
-              >
-                {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
-                  <optgroup key={category} label={category} className="bg-slate-950 text-slate-300">
-                    {WORMHOLE_SHAPES.filter((s) => s.category === category).map((option) => (
-                      <option
-                        key={option.id}
-                        value={option.id}
-                        className="bg-slate-900 text-slate-100"
-                      >
-                        {option.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-              <button
-                type="button"
-                aria-label="Next throat shape"
-                onClick={() =>
-                  updateSingleWormhole((wh) => ({
-                    ...wh,
-                    shape: ((wh.shape + 1) % WORMHOLE_SHAPES.length) as WormholeShapeId,
-                  }))
-                }
-                className="rounded border border-slate-700 bg-slate-900/80 px-2 py-1 text-[11px] font-bold text-slate-300 transition hover:border-fuchsia-500/50 hover:text-fuchsia-100"
-              >
-                ›
-              </button>
-            </div>
-            <p className="text-[10px] leading-snug text-slate-400">
-              {WORMHOLE_SHAPES[singleWormhole.shape]?.title}
-            </p>
-            <p className="text-[10px] leading-snug text-slate-500">
-              Light bends along the surface normal. Crossing the throat preserves vertical orientation across universes without flipping the horizon.
-            </p>
-            <div className="flex flex-col gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 p-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
-                  Shape Dimensions
-                </span>
-                {(Math.abs(singleWormhole.scale[0] - 1) > 1e-3 ||
-                  Math.abs(singleWormhole.scale[1] - 1) > 1e-3 ||
-                  Math.abs(singleWormhole.scale[2] - 1) > 1e-3) && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateSingleWormhole((wh) => ({ ...wh, scale: [...DEFAULT_SHAPE_SCALE] }))
-                    }
-                    className="rounded border border-slate-700 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[9px] text-slate-300 transition hover:border-fuchsia-400/60 hover:text-fuchsia-200"
-                  >
-                    Reset 1:1:1
-                  </button>
-                )}
-              </div>
-              {(['Width (X)', 'Height (Y)', 'Length (Z)'] as const).map((label, axis) => (
-                <SliderRow
-                  key={label}
-                  label={label}
-                  min={0.25}
-                  max={3}
-                  step={0.05}
-                  value={singleWormhole.scale[axis]}
-                  display={`${singleWormhole.scale[axis].toFixed(2)}×`}
-                  onChange={(value) =>
-                    updateSingleWormhole((wh) => {
-                      const next: [number, number, number] = [wh.scale[0], wh.scale[1], wh.scale[2]];
-                      next[axis] = value;
-                      return { ...wh, scale: next };
-                    })
-                  }
-                  presets={[
-                    { label: '0.5×', value: 0.5 },
-                    { label: '1×', value: 1 },
-                    { label: '2×', value: 2 },
-                  ]}
-                />
-              ))}
-            </div>
-            <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
-              Throat Placement
-            </span>
-            {(['Position X', 'Position Y', 'Position Z'] as const).map((label, axis) => (
-              <SliderRow
-                key={label}
-                label={label}
-                min={-8}
-                max={8}
-                step={0.05}
-                value={singleWormhole.mouthA.position[axis]}
-                display={singleWormhole.mouthA.position[axis].toFixed(2)}
-                onChange={(value) =>
-                  updateSingleWormhole((wh) => {
-                    const nextA: [number, number, number] = [...wh.mouthA.position];
-                    const nextB: [number, number, number] = [...wh.mouthB.position];
-                    nextA[axis] = value;
-                    if (wh.mouthA.universeId !== wh.mouthB.universeId) {
-                      nextB[axis] = value;
-                    }
-                    return {
-                      ...wh,
-                      mouthA: { ...wh.mouthA, position: nextA },
-                      mouthB: { ...wh.mouthB, position: nextB },
-                    };
-                  })
-                }
-              />
-            ))}
-            <SliderRow
-              label="Wormhole radius"
-              min={0.1}
-              max={5}
-              step={0.01}
-              value={singleWormhole.radius}
-              display={singleWormhole.radius.toFixed(2)}
-              onChange={(value) => updateSingleWormhole((wh) => ({ ...wh, radius: value }))}
-              presets={[
-                { label: '0.5', value: 0.5 },
-                { label: '1.0', value: 1 },
-                { label: '2.5', value: 2.5 },
-              ]}
-            />
-          </div>
-        )}
-
-        {/* Raymarcher & Physics */}
-        <div className="flex flex-col gap-2.5 border-t border-fuchsia-500/20 pt-2.5">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-fuchsia-200/90">
-            Raymarcher & Physics
-          </span>
-          {graph.wormholes.length > 0 && (
-            <SliderRow
-              label={graph.wormholes.length === 1 ? 'Gravity strength' : 'All wormholes gravity'}
-              min={0}
-              max={2}
-              step={0.01}
-              value={avgGravity}
-              display={avgGravity.toFixed(2)}
-              onChange={(value) =>
-                setGraph((prev) => ({
-                  ...prev,
-                  wormholes: prev.wormholes.map((wh) => ({ ...wh, gravityRatio: value })),
-                }))
-              }
-              presets={[
-                { label: '0', value: 0 },
-                { label: '0.5', value: 0.5 },
-                { label: '1.2', value: 1.2 },
-              ]}
-            />
-          )}
-          <SliderRow
-            label="Max steps"
-            min={20}
-            max={150}
-            step={1}
-            value={maxSteps}
-            display={String(Math.round(maxSteps))}
-            onChange={(value) => setMaxSteps(Math.round(value))}
-            presets={[
-              { label: '40', value: 40 },
-              { label: '80', value: 80 },
-              { label: '140', value: 140 },
-            ]}
-          />
-          <SliderRow
-            label="Max portal bounces"
-            min={1}
-            max={16}
-            step={1}
-            value={maxCrossings}
-            display={String(Math.round(maxCrossings))}
-            onChange={(value) => setMaxCrossings(Math.round(value))}
-            presets={[
-              { label: '2', value: 2 },
-              { label: '6', value: 6 },
-              { label: '12', value: 12 },
-            ]}
-          />
-        </div>
-
-        <div className="flex flex-col gap-1 border-t border-fuchsia-500/20 pt-2.5">
-          <SliderRow
-            label="Render scale"
-            min={MIN_QUALITY}
-            max={1}
-            step={0.05}
-            value={quality}
-            display={`${Math.round(quality * 100)}%`}
-            onChange={(nextQuality) => {
-              perfMonitorRef.current.setManualOverride(nextQuality > MIN_QUALITY + 1e-3);
-              setQuality(nextQuality);
-            }}
-          />
-          <p className="text-[10px] leading-snug text-slate-500">
-            Resolution cap for the ray integrator (automatically drops to 35% if frame rate falls below ~3 fps). Pixel ratio is limited to 1.5 and tapers down at low scale.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => centerDirectRef.current()}
-          className="flex items-center justify-center gap-2 rounded-lg border border-fuchsia-400/80 bg-gradient-to-r from-fuchsia-950/90 via-purple-950/90 to-fuchsia-950/90 py-2 px-2.5 text-xs font-semibold text-fuchsia-100 shadow-md transition hover:border-fuchsia-300 hover:from-fuchsia-900 hover:to-purple-900 active:scale-[0.98]"
-          title="Center at exact height and horizontal position directly facing the wormhole (Hotkey: H or Z)"
-        >
-          <Crosshair className="w-3.5 h-3.5 text-fuchsia-300" />
-          <span>Center Level on Wormhole</span>
-          <kbd className="ml-auto rounded bg-fuchsia-950/90 border border-fuchsia-600/50 px-1 font-mono text-[9px] text-fuchsia-300">
-            H
-          </kbd>
-        </button>
-
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={() => frameRef.current()}
-            className="rounded border border-fuchsia-500/40 bg-fuchsia-950/40 py-1.5 text-[11px] font-semibold text-fuchsia-100 transition hover:bg-fuchsia-900/50"
-          >
-            Frame throat
-          </button>
-          <button
-            type="button"
-            onClick={resetAll}
-            className="rounded border border-slate-700 bg-slate-900/80 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-slate-800"
-          >
-            Reset
-          </button>
-        </div>
-
-        <p className="font-mono text-[10px] leading-relaxed text-slate-500 tabular-nums">
-          {singleWormhole ? (
-            <>
-              uMouth ({singleWormhole.mouthA.position[0].toFixed(2)},{' '}
-              {singleWormhole.mouthA.position[1].toFixed(2)},{' '}
-              {singleWormhole.mouthA.position[2].toFixed(2)}, {singleWormhole.radius.toFixed(2)})
-              <br />
-              shape {(WORMHOLE_SHAPES[singleWormhole.shape]?.label ?? 'sphere').toLowerCase()} (
-              {singleWormhole.scale[0].toFixed(2)}×{singleWormhole.scale[1].toFixed(2)}×
-              {singleWormhole.scale[2].toFixed(2)}) · g {singleWormhole.gravityRatio.toFixed(2)} · steps{' '}
-              {Math.round(maxSteps)} · bounces {Math.round(maxCrossings)}
-            </>
-          ) : (
-            <>
-              multiverse {graph.universes.length}U · {graph.wormholes.length}W · active{' '}
-              {activeUniverse?.name ?? '—'}
-              <br />
-              steps {Math.round(maxSteps)} · bounces {Math.round(maxCrossings)}
-            </>
-          )}
-        </p>
-      </div>
-
-      {/* Stage 3 Multiverse Architect Workspace Drawer (Explorer only) */}
+      {/* Multiverse Architect Workspace Drawer (Explorer only) */}
       <MultiverseWorkspaceDrawer
         open={!isCatastropheMode && workspaceOpen && showControlsOverlay}
         onClose={() => setWorkspaceOpen(false)}
@@ -5739,119 +5394,237 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         selection={workspaceSelection}
         onSelect={setWorkspaceSelection}
         overlaps={overlaps}
-        showOverlay3d={showOverlay3d}
-        onToggleOverlay3d={() => setShowOverlay3d((prev) => !prev)}
         skyMetaById={skyMetaById}
         onUploadUniverseSky={(id, file) => uploadUniverseSkyRef.current(id, file)}
         onClearUniverseSky={(id) => clearUniverseSkyRef.current(id)}
         onDeleteUniverseCleanup={(id) => clearUniverseSkyRef.current(id)}
         keyframes={keyframes}
         onImportGraph={handleImportGraph}
+        onOpenJsonEditor={() => setJsonEditorTarget('explorer')}
         activeTheme={activeTheme}
       />
 
+      {/* Inline Dual-Mode Scene JSON Editor Modal (Tree + CodeMirror 6) */}
+      <SceneJsonEditorModal
+        open={jsonEditorTarget !== null}
+        onClose={() => setJsonEditorTarget(null)}
+        title={
+          jsonEditorTarget === 'catastrophe'
+            ? 'Catastrophe Lab Scene JSON'
+            : 'Wormhole Explorer Scene JSON'
+        }
+        subtitle={
+          jsonEditorTarget === 'catastrophe'
+            ? 'Edit generators, regimes, axis domains, layers & metric settings in Tree or Code view'
+            : 'Edit universes, wormhole mouths, camera pose, keyframes & render settings in Tree or Code view'
+        }
+        accent={jsonEditorTarget === 'catastrophe' ? 'cyan' : 'fuchsia'}
+        getLiveSceneJson={() =>
+          jsonEditorTarget === 'catastrophe'
+            ? buildCatastropheSceneJson()
+            : buildExplorerSceneJson()
+        }
+        validateJson={(jsonText) => {
+          try {
+            if (jsonEditorTarget === 'catastrophe') {
+              parseCatastropheLabSceneJson(jsonText);
+            } else {
+              parseWormholeExplorerSceneJson(jsonText);
+            }
+            return null;
+          } catch (err) {
+            return err instanceof Error ? err.message : 'Invalid scene JSON.';
+          }
+        }}
+        onApplyJson={(jsonText) => {
+          if (jsonEditorTarget === 'catastrophe') {
+            applyCatastropheSceneJson(jsonText);
+          } else {
+            applyExplorerSceneJson(jsonText);
+          }
+        }}
+        onDownloadJson={(jsonText) => {
+          if (jsonEditorTarget === 'catastrophe') {
+            const modeSlug = metricStateRef.current.solverMode === 'metric' ? 'metric' : 'sdf';
+            triggerJsonFileDownload(jsonText, `catastrophe-lab-${modeSlug}-scene`);
+          } else {
+            triggerJsonFileDownload(jsonText, 'wormhole-explorer-scene');
+            setExplorerJsonSaved(true);
+          }
+        }}
+      />
+
+      {/* Raw-Layer Vector Export Modal (SVG / 2× PNG) for Explorer & Catastrophe Lab */}
+      <VectorExportModal
+        open={vectorExportTarget !== null}
+        onClose={() => setVectorExportTarget(null)}
+        mode={vectorExportTarget ?? 'explorer'}
+        isMetricMode={metricState.solverMode === 'metric'}
+        accent={vectorExportTarget === 'catastrophe' ? 'cyan' : 'fuchsia'}
+        viewportAspect={
+          containerRef.current
+            ? (containerRef.current.clientWidth || 1600) /
+              Math.max(containerRef.current.clientHeight || 900, 1)
+            : 16 / 9
+        }
+        initialCatastropheLayers={initialCatastropheVectorLayers}
+        initialExplorerLayers={initialExplorerVectorLayers}
+        hasPaintedField={paintedCellCount > 0}
+        hasParticles={particleCount > 0}
+        hasAnimationPath={keyframes.length >= 2}
+        filenamePrefix={
+          vectorExportTarget === 'catastrophe'
+            ? metricState.solverMode === 'metric'
+              ? 'catastrophe-metric-layers'
+              : 'catastrophe-lab-layers'
+            : 'wormhole-explorer-layers'
+        }
+        generateSvg={(opts) => {
+          if (vectorExportTarget === 'catastrophe') {
+            return exportCatastropheLabSvg({
+              width: opts.width,
+              height: opts.height,
+              transparentBackground: opts.transparentBackground,
+              detail: opts.detail,
+              colorMode: opts.colorMode,
+              strokeScale: opts.strokeScale,
+              theme: activeTheme,
+              graph: catastropheGraphRef.current,
+              controlCenter: controlCenterRef.current,
+              orthoScale: orthoScaleRef.current,
+              gridDensity: controlGridDensityRef.current,
+              axisDomains: axisDomainsRef.current,
+              metricState: metricStateRef.current,
+              targetGrid: targetGridRef.current,
+              particles: particlesRef.current,
+              maxSteps,
+              maxCrossings,
+              layers: opts.catastropheLayers,
+            });
+          }
+
+          const livePose = captureKeyframeRef.current();
+          return exportWormholeExplorerSvg({
+            width: opts.width,
+            height: opts.height,
+            transparentBackground: opts.transparentBackground,
+            detail: opts.detail,
+            colorMode: opts.colorMode,
+            strokeScale: opts.strokeScale,
+            theme: activeTheme,
+            graph: graphRef.current,
+            activeUniverseIndex: safeRoomIndex,
+            cameraPosition: livePose ? livePose.position : [hud.x, hud.y, hud.z],
+            cameraQuaternion: livePose ? livePose.quaternion : [0, 0, 0, 1],
+            maxSteps,
+            maxCrossings,
+            keyframes,
+            interpolationMode: interpMode,
+            slowAtThroat,
+            layers: opts.explorerLayers,
+          });
+        }}
+      />
+
+      {/* Restore UI button (only chrome visible when Hide UI is active) */}
       {!isUiVisible && !isRenderingMovie && (
         <button
           type="button"
           onClick={toggleUi}
-          className="absolute top-4 right-4 z-40 flex items-center gap-2 rounded-full border border-fuchsia-500/50 bg-slate-950/92 px-3.5 py-1.5 text-xs font-semibold text-fuchsia-200 shadow-2xl transition hover:bg-slate-900 hover:border-fuchsia-400 hover:scale-105 active:scale-95"
+          className="absolute right-4 top-4 z-40 flex items-center gap-2 rounded-full border border-fuchsia-500/60 bg-[var(--theme-panel)] px-3.5 py-1.5 text-xs font-semibold text-fuchsia-100 shadow-2xl transition hover:border-fuchsia-400 active:scale-95"
           title="Restore user interface (or press Shift)"
         >
-          <Eye className="w-3.5 h-3.5 text-fuchsia-400" />
+          <Eye className="h-3.5 w-3.5 text-fuchsia-300" />
           <span>Show UI</span>
-          <kbd className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] text-fuchsia-300 border border-slate-700">
+          <kbd className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-fuchsia-200">
             Shift
           </kbd>
         </button>
       )}
 
-      {/* Offline Movie Render Progress HUD */}
+      {/* Single Offline Movie Render Progress HUD (replaces Animate bar while rendering) */}
       {renderStatus?.active && (
-        <div className="absolute right-4 top-4 z-40 flex w-72 flex-col gap-2 rounded-xl border border-fuchsia-400/60 bg-slate-950/95 p-3 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-fuchsia-200">
-              <Clapperboard className="h-3.5 w-3.5 text-fuchsia-400" />
-              Rendering {renderStatus.format.toUpperCase()}
-            </span>
-            <span className="font-mono text-xs font-semibold text-fuchsia-100 tabular-nums">
-              {renderPct}%
-            </span>
-          </div>
-
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full bg-gradient-to-r from-fuchsia-500 to-purple-400 transition-[width] duration-100"
-              style={{ width: `${renderPct}%` }}
-            />
-          </div>
-
-          <div className="flex items-center justify-between font-mono text-[10px] text-slate-300 tabular-nums">
-            <span>
-              Frame {renderStatus.frame} / {renderStatus.total}
-            </span>
-            {renderStatus.width > 0 && (
-              <span className="text-slate-400">
-                {renderStatus.width}×{renderStatus.height}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[9px] text-slate-400">Clean shader pass · UI excluded</span>
-            <button
-              type="button"
-              onClick={handleCancelRender}
-              className="flex items-center gap-1 rounded border border-red-500/50 bg-red-950/70 px-2 py-1 text-[10px] font-semibold text-red-200 transition hover:bg-red-900/80"
-            >
-              <Square className="h-2.5 w-2.5 fill-current" />
-              <span>Cancel</span>
-            </button>
-          </div>
+        <div className="pointer-events-none absolute bottom-4 left-4 z-40">
+          <MovieRenderProgressHud
+            renderStatus={renderStatus}
+            onCancel={handleCancelRender}
+          />
         </div>
       )}
 
-      {/* Bottom Universe Swatch & Telemetry Legend (Wormhole Explorer only) */}
-      <div
-        className={`pointer-events-none absolute bottom-4 left-1/2 z-10 hidden max-w-[calc(100%-6rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-full border border-fuchsia-500/25 bg-slate-950/90 px-4 py-1.5 text-[11px] text-slate-300 shadow-xl transition-all duration-300 sm:flex ${
-          !isCatastropheMode && showControlsOverlay && !workspaceOpen
-            ? 'opacity-100 translate-y-0'
-            : 'opacity-0 translate-y-6'
-        }`}
-      >
-        {graph.universes.slice(0, 6).map((u, idx) => (
-          <span
-            key={u.id}
-            className={`inline-flex items-center gap-1.5 ${
-              idx === safeRoomIndex ? 'font-semibold text-[var(--theme-text-strong)]' : 'text-slate-400'
-            }`}
-          >
-            <span
-              className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
-              style={{ backgroundColor: u.gridVerticalColor }}
-            />
-            <span
-              className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
-              style={{ backgroundColor: u.gridHorizontalColor }}
-            />
-            {u.id}
-          </span>
-        ))}
-        {graph.universes.length > 6 && (
-          <span className="font-mono text-[10px] text-slate-400">
-            +{graph.universes.length - 6}
-          </span>
-        )}
-        <span className="text-slate-400">
-          <span className="font-mono text-fuchsia-200">WASD</span> move ·{' '}
-          <span className="font-mono text-fuchsia-200">Space/C</span> up/down ·{' '}
-          <span className="font-mono text-fuchsia-200">Q/E</span> turn ·{' '}
-          <span className="font-mono text-fuchsia-200">H</span> center ·{' '}
-          <span className="font-mono text-fuchsia-200">Shift</span> UI
-        </span>
-        <span className="font-mono text-slate-400 tabular-nums">
-          cam {hud.x.toFixed(1)}, {hud.y.toFixed(1)}, {hud.z.toFixed(1)} · Δ {clearance.toFixed(2)}
-        </span>
-      </div>
+      {/* Bottom-Center Dock (shared by Wormhole Explorer and Catastrophe Lab) */}
+      {showControlsOverlay && (
+        <Dock
+          tools={isCatastropheMode ? catastropheDockTools : explorerDockTools}
+          activeId={activePopover}
+          onActiveChange={handleChangeActivePopover}
+          popoverSubtitles={{
+            multiverse: `${graph.universes.length}U · ${graph.wormholes.length}W`,
+            render:
+              diagnosticMode === 1
+                ? 'Phase + |det J|'
+                : diagnosticMode === 2
+                  ? 'RGBA Float'
+                  : undefined,
+          }}
+          aboveDockSlot={
+            !isCatastropheMode && activePopover === 'animate' ? (
+              <AnimateBar
+                graph={graph}
+                activeTheme={activeTheme}
+                keyframes={keyframes}
+                timeline={timeline}
+                routeChainLabel={routeChainLabel}
+                interpMode={interpMode}
+                onChangeInterpMode={setInterpMode}
+                slowAtThroat={slowAtThroat}
+                onToggleSlowAtThroat={() => setSlowAtThroat((prev) => !prev)}
+                durationSec={durationSec}
+                durationInput={durationInput}
+                onChangeDurationInput={(raw) => {
+                  setDurationInput(raw);
+                  const parsed = parseFloat(raw);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    setDurationSec(clamp(parsed, 0.5, 60));
+                  }
+                }}
+                onBlurDurationInput={() => {
+                  const parsed = parseFloat(durationInput);
+                  const safe = Number.isFinite(parsed) ? clamp(parsed, 0.5, 60) : 6;
+                  setDurationSec(safe);
+                  setDurationInput(String(safe));
+                }}
+                movieFormat={movieFormat}
+                onChangeMovieFormat={setMovieFormat}
+                animProgress={animProgress}
+                isPlayingAnim={isPlayingAnim}
+                loopAnim={loopAnim}
+                onTogglePlay={handleTogglePlay}
+                onToggleLoop={() => setLoopAnim((prev) => !prev)}
+                onScrub={handleScrub}
+                onAddKeyframe={handleAddKeyframe}
+                onGenerateAutoTour={handleGenerateAutoTour}
+                onUpdateKeyframe={handleUpdateKeyframe}
+                onMoveKeyframe={handleMoveKeyframe}
+                onDeleteKeyframe={handleDeleteKeyframe}
+                onJumpToKeyframe={handleJumpToKeyframe}
+                onClearKeyframes={handleClearKeyframes}
+                onRenderMovie={handleRenderMovie}
+                renderNotice={renderNotice}
+                popoverOpen={animatePopoverOpen}
+                onTogglePopover={() => setAnimatePopoverOpen((prev) => !prev)}
+                onClosePopover={() => setAnimatePopoverOpen(false)}
+              />
+            ) : undefined
+          }
+          ariaLabel={isCatastropheMode ? 'Catastrophe Lab dock' : 'Wormhole Explorer dock'}
+        />
+      )}
+
+      {/* Dual Bottom-Corner Virtual Touch Sticks (Explorer only, toggled from Navigate) */}
+      {!isCatastropheMode && showControlsOverlay && virtualSticksEnabled && (
+        <VirtualSticks stickRef={virtualStickRef} />
+      )}
 
       {/* Unified Top-Right Math Telemetry HUD & Stacked Sheet Probe (Both Explorer & Catastrophe Lab) */}
       {!isRenderingMovie && showControlsOverlay && (
@@ -5871,6 +5644,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             explorerActiveUniverseName={activeUniverse?.name ?? 'Universe A'}
             explorerCameraPos={[hud.x, hud.y, hud.z]}
             explorerClearance={clearance}
+            explorerDebugLines={explorerDebugLines}
           />
           {isCatastropheMode &&
             metricState.solverMode === 'sdf' &&
@@ -6173,859 +5947,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       )}
       {/* Sheet probe card is stacked inside the unified top-right telemetry container above */}
 
-      {/* Obscure CAD-Style Workspace & Palette Switcher (Bottom-Left Corner) */}
-      {!isRenderingMovie && (
-        <div className="absolute bottom-4 left-4 z-30 flex items-end gap-2">
-        <div ref={modeMenuRef} className="relative">
-          {modeMenuOpen && (
-            <div
-              role="menu"
-              aria-label="Workspace Mode"
-              className="absolute bottom-full left-0 mb-2 w-60 rounded border border-slate-700/90 bg-[var(--theme-panel)]/96 p-1 text-slate-200 shadow-2xl"
-            >
-              <div className="border-b border-slate-800/90 px-2 py-1 font-mono text-[9px] uppercase tracking-widest text-slate-500">
-                Workspace Mode
-              </div>
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={!isCatastropheMode}
-                onClick={() => handleSwitchAppMode('explorer')}
-                className={`mt-1 flex w-full flex-col gap-0.5 rounded px-2 py-1.5 text-left transition ${
-                  !isCatastropheMode
-                    ? 'bg-slate-800/90 text-slate-100'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
-                }`}
-              >
-                <div className="flex items-center justify-between text-[11px] font-medium">
-                  <span>Wormhole Explorer</span>
-                  <span className="font-mono text-[9px] text-slate-400">
-                    {!isCatastropheMode ? 'ACTIVE' : '3D'}
-                  </span>
-                </div>
-                <span className="text-[9px] text-slate-500">
-                  Perspective camera &amp; spherical sky-grid lensing
-                </span>
-              </button>
-
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={isCatastropheMode}
-                onClick={() => handleSwitchAppMode('catastrophe')}
-                className={`mt-0.5 flex w-full flex-col gap-0.5 rounded px-2 py-1.5 text-left transition ${
-                  isCatastropheMode
-                    ? 'bg-cyan-950/70 text-cyan-100'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
-                }`}
-              >
-                <div className="flex items-center justify-between text-[11px] font-medium">
-                  <span>Catastrophe Lab</span>
-                  <span className="font-mono text-[9px] text-cyan-400">
-                    {isCatastropheMode ? 'ACTIVE' : '2D'}
-                  </span>
-                </div>
-                <span className="text-[9px] text-slate-500">
-                  Orthographic manifold folding &amp; bifurcation folds
-                </span>
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              setPaletteMenuOpen(false);
-              setModeMenuOpen((prev) => !prev);
-            }}
-            aria-haspopup="menu"
-            aria-expanded={modeMenuOpen}
-            aria-label="Switch workspace mode"
-            title={
-              isCatastropheMode
-                ? 'Workspace: Catastrophe Lab (click to switch)'
-                : 'Workspace: Wormhole Explorer (click to switch)'
-            }
-            className={`flex h-8 w-8 items-center justify-center rounded border bg-[var(--theme-panel)]/88 font-mono transition ${
-              modeMenuOpen
-                ? 'border-cyan-500/70 text-cyan-200 opacity-100'
-                : isCatastropheMode
-                  ? 'border-cyan-500/40 text-cyan-300/80 opacity-80 hover:border-cyan-400/80 hover:text-cyan-100 hover:opacity-100'
-                  : 'border-slate-700/70 text-slate-400 opacity-60 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
-            }`}
-          >
-            <svg
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.2"
-              className="h-4 w-4"
-              aria-hidden="true"
-            >
-              <path d="M2.5 11.5L8 14L13.5 11.5M2.5 8L8 10.5L13.5 8M8 2L13.5 4.5L8 7L2.5 4.5L8 2Z" />
-            </svg>
-          </button>
-        </div>
-
-        {/* Photographic Color Palette Switcher (Skins UI + Wormhole Explorer + Catastrophe Lab) */}
-        <div ref={paletteMenuRef} className="relative">
-          {paletteMenuOpen && (
-            <div
-              role="menu"
-              aria-label="Color Palette"
-              className="absolute bottom-full left-0 mb-2 flex max-h-[min(28rem,calc(100vh-6rem))] w-72 flex-col overflow-hidden rounded-lg border border-slate-700/90 bg-[var(--theme-panel)]/97 text-slate-200 shadow-2xl backdrop-blur-md"
-            >
-              <div className="flex items-center justify-between border-b border-slate-800/90 px-2.5 py-1.5">
-                <span className="font-mono text-[9px] font-semibold uppercase tracking-widest text-slate-400">
-                  Color Palette
-                </span>
-                <span className="flex items-center gap-1 font-mono text-[9px] text-slate-400">
-                  {activeTheme.isDark ? (
-                    <Moon className="h-2.5 w-2.5 text-cyan-400" />
-                  ) : (
-                    <Sun className="h-2.5 w-2.5 text-amber-400" />
-                  )}
-                  <span>{activeTheme.isDark ? 'Dark' : 'Light'}</span>
-                </span>
-              </div>
-              <div className="flex flex-col gap-0.5 overflow-y-auto p-1">
-                {PHOTOGRAPHIC_PALETTES.map((pal) => {
-                  const isSelected = pal.id === activeTheme.id;
-                  return (
-                    <button
-                      key={pal.id}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={isSelected}
-                      onClick={() => handleSelectPalette(pal.id)}
-                      className={`flex w-full flex-col gap-1 rounded px-2 py-1.5 text-left transition ${
-                        isSelected
-                          ? 'border border-cyan-500/60 bg-cyan-950/55 text-slate-100'
-                          : 'border border-transparent text-slate-300 hover:bg-slate-900/80 hover:text-slate-100'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="flex items-center gap-1.5 text-[11px] font-medium">
-                          {isSelected ? (
-                            <Check className="h-3 w-3 shrink-0 text-cyan-400" />
-                          ) : (
-                            <span className="h-3 w-3 shrink-0" />
-                          )}
-                          <span>{pal.name}</span>
-                        </span>
-                        <span className="flex items-center gap-1 font-mono text-[8.5px] uppercase tracking-wider text-slate-400">
-                          {pal.isDark ? (
-                            <Moon className="h-2.5 w-2.5 opacity-75" />
-                          ) : (
-                            <Sun className="h-2.5 w-2.5 text-amber-400" />
-                          )}
-                          <span>{pal.isDark ? 'Dark' : 'Light'}</span>
-                        </span>
-                      </div>
-                      <div className="flex flex-col overflow-hidden rounded-sm border border-[var(--theme-swatch-border)]">
-                        <div className="flex h-2 w-full">
-                          {pal.hues.map((hex, i) => (
-                            <span
-                              key={`fg-${i}`}
-                              className="h-full flex-1"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </div>
-                        <div className="flex h-1 w-full opacity-90">
-                          {pal.backgroundHues.map((hex, i) => (
-                            <span
-                              key={`bg-${i}`}
-                              className="h-full flex-1"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              setModeMenuOpen(false);
-              setPaletteMenuOpen((prev) => !prev);
-            }}
-            aria-haspopup="menu"
-            aria-expanded={paletteMenuOpen}
-            aria-label={`Color palette: ${activeTheme.name}`}
-            title={`Color Palette: ${activeTheme.name} (${activeTheme.isDark ? 'Dark' : 'Light'})`}
-            className={`flex h-8 items-center gap-1.5 rounded border bg-[var(--theme-panel)]/88 px-2 font-mono text-[10px] backdrop-blur-sm transition ${
-              paletteMenuOpen
-                ? 'border-cyan-500/75 text-cyan-200 opacity-100'
-                : 'border-slate-700/75 text-slate-300 opacity-80 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
-            }`}
-          >
-            <Palette className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-            <span className="hidden max-w-[5.5rem] truncate sm:inline">{activeTheme.name}</span>
-            <span className="flex h-2.5 w-8 overflow-hidden rounded-sm border border-[var(--theme-swatch-border)]">
-              {[0, 2, 5, 7].map((slot) => (
-                <span
-                  key={slot}
-                  className="h-full flex-1"
-                  style={{ backgroundColor: activeTheme.swatches[slot] }}
-                />
-              ))}
-            </span>
-          </button>
-        </div>
-
-        {isCatastropheMode && (
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-label="Isometric layers"
-              aria-pressed={catastropheIso}
-              title="Lift each sheet onto its own plane, about one centimeter apart"
-              onClick={() => {
-                catastropheIsoRef.current = !catastropheIsoRef.current;
-                setCatastropheIso(catastropheIsoRef.current);
-                dirtyRef.current = true;
-              }}
-              className={`flex h-8 w-8 items-center justify-center rounded border bg-[var(--theme-panel)]/88 backdrop-blur-sm transition-all ${
-                catastropheIso
-                  ? 'border-cyan-400/80 text-cyan-100 opacity-100'
-                  : 'border-slate-700/70 text-slate-400 opacity-70 hover:border-slate-500 hover:text-slate-100 hover:opacity-100'
-              }`}
-            >
-              <svg
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.2"
-                className="h-4 w-4"
-                aria-hidden="true"
-              >
-                <path d="M3 11.5 L8 14 L13 11.5 L8 9 Z" />
-                <path d="M3 8 L8 10.5 L13 8 L8 5.5 Z" />
-                <path d="M3 4.5 L8 7 L13 4.5 L8 2 Z" />
-              </svg>
-            </button>
-            {catastropheIso && (
-              <div
-                aria-label="Isometric layer visibility controls"
-                className="flex h-8 items-center gap-1.5 rounded border border-slate-700/80 bg-[var(--theme-panel)]/90 px-2 font-mono text-[10px] text-slate-300 backdrop-blur-sm"
-              >
-                <span className="tabular-nums text-cyan-200/90">
-                  {isoLayerVisible.filter(Boolean).length}/{ISO_LAYERS.length}
-                </span>
-                <span className="text-slate-700">|</span>
-                <button
-                  type="button"
-                  disabled={isoLayerVisible.every(Boolean)}
-                  onClick={() => {
-                    const next = ISO_LAYERS.map(() => true);
-                    isoLayerVisibleRef.current = next;
-                    setIsoLayerVisible(next);
-                    isoCompositeDirtyRef.current = true;
-                  }}
-                  className="text-slate-300 transition hover:text-cyan-200 disabled:cursor-default disabled:text-slate-600"
-                >
-                  All
-                </button>
-                <button
-                  type="button"
-                  disabled={isoLayerVisible.every((v) => !v)}
-                  onClick={() => {
-                    const next = ISO_LAYERS.map(() => false);
-                    isoLayerVisibleRef.current = next;
-                    setIsoLayerVisible(next);
-                    isoCompositeDirtyRef.current = true;
-                  }}
-                  className="text-slate-400 transition hover:text-slate-100 disabled:cursor-default disabled:text-slate-600"
-                >
-                  None
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-        </div>
-      )}
-
       {shaderError && (
-        <div className="absolute bottom-16 right-4 z-20 max-w-sm rounded-lg border border-red-500/50 bg-red-950/90 p-3 text-[11px] text-red-100">
+        <div className="absolute bottom-20 right-4 z-20 max-w-sm rounded-lg border border-red-500/50 bg-red-950/95 p-3 text-[11px] text-red-100">
           {shaderError}
         </div>
       )}
     </div>
+    </DragFadeContext.Provider>
   );
 };
 
-interface UniverseSourceProps {
-  title: string;
-  detail: string;
-  mode: UniverseSkyMode;
-  gridConfig: GridConfig;
-  onGridConfigChange: React.Dispatch<React.SetStateAction<GridConfig>>;
-  lonOverrides?: GridLineColorOverrides;
-  latOverrides?: GridLineColorOverrides;
-  onLonOverridesChange: (next: GridLineColorOverrides | undefined) => void;
-  onLatOverridesChange: (next: GridLineColorOverrides | undefined) => void;
-  fileLabel: string | null;
-  hasTexture?: boolean;
-  isHdr: boolean;
-  exposure: number;
-  onExposureChange: (ev: number) => void;
-  isLoading: boolean;
-  errorMessage: string | null;
-  onMode: (mode: UniverseSkyMode) => void;
-  onUpload: (file: File) => void;
-  onClear: () => void;
-  gridPresets?: readonly { v: string; h: string; name: string }[];
-}
-
-const PALETTES = [
-  { v: '#ff0000', h: '#0000ff', name: 'Red/Blue' },
-  { v: '#00ffff', h: '#ff00ff', name: 'Cyan/Magenta' },
-  { v: '#00ff66', h: '#006622', name: 'Emerald' },
-  { v: '#ffaa00', h: '#ff3300', name: 'Solar' },
-  { v: '#b026ff', h: '#4d0099', name: 'Violet' },
-  { v: '#ffffff', h: '#555555', name: 'Mono' },
-];
-
-const UniverseSource: React.FC<UniverseSourceProps> = ({
-  title,
-  detail,
-  mode,
-  gridConfig,
-  onGridConfigChange,
-  lonOverrides,
-  latOverrides,
-  onLonOverridesChange,
-  onLatOverridesChange,
-  fileLabel,
-  hasTexture = false,
-  isHdr,
-  exposure,
-  onExposureChange,
-  isLoading,
-  errorMessage,
-  onMode,
-  onUpload,
-  onClear,
-  gridPresets,
-}) => {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  return (
-  <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
-    <div className="mb-1.5 flex items-center justify-between">
-      <div className="flex items-center gap-1.5">
-        <span className="text-[11px] font-bold text-slate-100">{title}</span>
-        <div className="flex items-center gap-1">
-          <span
-            className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
-            style={{ backgroundColor: gridConfig.verticalColor }}
-            title={`Longitude: ${gridConfig.verticalColor}`}
-          />
-          <span
-            className="h-2 w-2 rounded-full border border-[var(--theme-swatch-border)] shadow-sm"
-            style={{ backgroundColor: gridConfig.horizontalColor }}
-            title={`Latitude: ${gridConfig.horizontalColor}`}
-          />
-        </div>
-        {isHdr && fileLabel && (
-          <span className="rounded border border-amber-400/50 bg-amber-950/70 px-1 py-0.5 font-mono text-[8px] font-bold uppercase tracking-wider text-amber-200">
-            HDRI
-          </span>
-        )}
-      </div>
-      <span className="font-mono text-[10px] text-slate-400 tabular-nums">{detail}</span>
-    </div>
-
-    <div className="grid grid-cols-2 gap-1 mb-2">
-      <button
-        type="button"
-        onClick={() => onMode('grid')}
-        className={`rounded border py-1 text-[10px] font-semibold transition ${
-          mode === 'grid'
-            ? 'border-fuchsia-400/70 bg-fuchsia-950/70 text-fuchsia-100'
-            : 'border-slate-700 bg-slate-900/60 text-slate-400 hover:text-slate-200'
-        }`}
-      >
-        Grid Pattern
-      </button>
-      <button
-        type="button"
-        onClick={() => {
-          onMode('texture');
-          if (!fileLabel && !hasTexture && !isLoading) {
-            fileInputRef.current?.click();
-          }
-        }}
-        className={`rounded border py-1 text-[10px] font-semibold transition ${
-          mode === 'texture'
-            ? 'border-fuchsia-400/70 bg-fuchsia-950/70 text-fuchsia-100'
-            : 'border-slate-700 bg-slate-900/60 text-slate-400 hover:text-slate-200'
-        }`}
-      >
-        Image / HDRI
-      </button>
-    </div>
-
-    {mode === 'texture' && isHdr && fileLabel && (
-      <div className="mb-2 flex flex-col gap-1.5 rounded-md border border-amber-500/30 bg-amber-950/20 p-2">
-        <div className="flex items-center justify-between text-[10px]">
-          <span className="font-semibold text-amber-100">HDRI Exposure</span>
-          <span className="font-mono text-amber-200 tabular-nums">
-            {exposure >= 0 ? `+${exposure.toFixed(1)}` : exposure.toFixed(1)} EV
-          </span>
-        </div>
-        <input
-          type="range"
-          min={-4}
-          max={4}
-          step={0.1}
-          value={exposure}
-          aria-label={`${title} HDRI exposure`}
-          onChange={(e) => onExposureChange(parseFloat(e.target.value))}
-          className="h-1 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-amber-400"
-        />
-        <div className="flex items-center justify-between gap-1">
-          <span className="text-[9px] text-slate-500">ACES Filmic</span>
-          <div className="flex items-center gap-1">
-            {[-2, -1, 0, 1, 2].map((ev) => (
-              <button
-                key={ev}
-                type="button"
-                onClick={() => onExposureChange(ev)}
-                className={`rounded border px-1.5 py-0.5 font-mono text-[9px] transition ${
-                  Math.abs(exposure - ev) < 0.05
-                    ? 'border-amber-400/80 bg-amber-950/80 text-amber-100'
-                    : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {ev > 0 ? `+${ev}` : `${ev}`}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-    )}
-
-    {mode === 'grid' && (
-      <div className="flex flex-col gap-2 rounded-md border border-slate-800/80 bg-slate-900/40 p-2">
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Grid Colors</span>
-          <div className="grid grid-cols-2 gap-1.5">
-            <label className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/90 px-2 py-1 cursor-pointer hover:border-slate-700 transition">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <div className="relative h-4 w-4 shrink-0 rounded border border-[var(--theme-swatch-border)] overflow-hidden shadow-sm">
-                  <div className="h-full w-full" style={{ backgroundColor: gridConfig.verticalColor }} />
-                  <input
-                    type="color"
-                    value={gridConfig.verticalColor}
-                    onChange={(e) =>
-                      onGridConfigChange((prev) => ({ ...prev, verticalColor: e.target.value }))
-                    }
-                    className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
-                  />
-                </div>
-                <span className="text-[10px] text-slate-300 truncate">Longitude</span>
-              </div>
-              <span className="font-mono text-[9px] uppercase text-fuchsia-300 ml-1">
-                {gridConfig.verticalColor}
-              </span>
-            </label>
-
-            <label className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/90 px-2 py-1 cursor-pointer hover:border-slate-700 transition">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <div className="relative h-4 w-4 shrink-0 rounded border border-[var(--theme-swatch-border)] overflow-hidden shadow-sm">
-                  <div className="h-full w-full" style={{ backgroundColor: gridConfig.horizontalColor }} />
-                  <input
-                    type="color"
-                    value={gridConfig.horizontalColor}
-                    onChange={(e) =>
-                      onGridConfigChange((prev) => ({ ...prev, horizontalColor: e.target.value }))
-                    }
-                    className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
-                  />
-                </div>
-                <span className="text-[10px] text-slate-300 truncate">Latitude</span>
-              </div>
-              <span className="font-mono text-[9px] uppercase text-fuchsia-300 ml-1">
-                {gridConfig.horizontalColor}
-              </span>
-            </label>
-          </div>
-
-          <div className="flex items-center gap-1 flex-wrap pt-0.5">
-            <span className="text-[9px] text-slate-500 mr-0.5">Palettes:</span>
-            {(gridPresets ?? PALETTES).map((pal, idx) => (
-              <button
-                key={idx}
-                type="button"
-                title={pal.name}
-                onClick={() =>
-                  onGridConfigChange((prev) => ({
-                    ...prev,
-                    verticalColor: pal.v,
-                    horizontalColor: pal.h,
-                  }))
-                }
-                className="flex h-3.5 w-6 overflow-hidden rounded border border-slate-700/80 hover:scale-110 transition shadow-sm"
-              >
-                <div className="h-full w-1/2" style={{ backgroundColor: pal.v }} />
-                <div className="h-full w-1/2" style={{ backgroundColor: pal.h }} />
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-1.5 border-t border-slate-800/80 pt-1.5">
-          <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">Grid Density</span>
-
-          <div className="flex flex-col gap-0.5">
-            <div className="flex items-center justify-between text-[10px]">
-              <span className="text-slate-300 font-medium">Longitude lines</span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onGridConfigChange((prev) => ({
-                      ...prev,
-                      cols: Math.max(4, prev.cols - 2),
-                    }))
-                  }
-                  className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-                >
-                  -
-                </button>
-                <span className="font-mono text-fuchsia-200 w-6 text-center tabular-nums">{gridConfig.cols}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onGridConfigChange((prev) => ({
-                      ...prev,
-                      cols: Math.min(72, prev.cols + 2),
-                    }))
-                  }
-                  className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-            <input
-              type="range"
-              min={4}
-              max={72}
-              step={2}
-              value={gridConfig.cols}
-              onChange={(e) => {
-                const val = Number(e.target.value);
-                onGridConfigChange((prev) => ({ ...prev, cols: val }));
-              }}
-              className="h-1 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-fuchsia-400"
-            />
-          </div>
-
-          <div className="flex flex-col gap-0.5">
-            <div className="flex items-center justify-between text-[10px]">
-              <span className="text-slate-300 font-medium">Latitude lines</span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onGridConfigChange((prev) => ({
-                      ...prev,
-                      rows: Math.max(2, prev.rows - 1),
-                    }))
-                  }
-                  className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-                >
-                  -
-                </button>
-                <span className="font-mono text-fuchsia-200 w-6 text-center tabular-nums">{gridConfig.rows}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onGridConfigChange((prev) => ({
-                      ...prev,
-                      rows: Math.min(36, prev.rows + 1),
-                    }))
-                  }
-                  className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-            <input
-              type="range"
-              min={2}
-              max={36}
-              step={1}
-              value={gridConfig.rows}
-              onChange={(e) => {
-                const val = Number(e.target.value);
-                onGridConfigChange((prev) => ({ ...prev, rows: val }));
-              }}
-              className="h-1 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-fuchsia-400"
-            />
-          </div>
-
-          <div className="flex items-center gap-1 pt-0.5">
-            <span className="text-[9px] text-slate-500 mr-0.5">Presets:</span>
-            {[
-              { label: '8×4', c: 8, r: 4 },
-              { label: '18×9', c: 18, r: 9 },
-              { label: '36×18', c: 36, r: 18 },
-              { label: '64×32', c: 64, r: 32 },
-            ].map((p) => (
-              <button
-                key={p.label}
-                type="button"
-                onClick={() =>
-                  onGridConfigChange((prev) => ({
-                    ...prev,
-                    cols: p.c,
-                    rows: p.r,
-                  }))
-                }
-                className={`rounded border px-1.5 py-0.5 font-mono text-[9px] transition ${
-                  gridConfig.cols === p.c && gridConfig.rows === p.r
-                    ? 'border-fuchsia-400 bg-fuchsia-950 text-fuchsia-100'
-                    : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <GridLineOverridesEditor
-          cols={gridConfig.cols}
-          rows={gridConfig.rows}
-          lonOverrides={lonOverrides}
-          latOverrides={latOverrides}
-          onChangeLonOverrides={onLonOverridesChange}
-          onChangeLatOverrides={onLatOverridesChange}
-        />
-      </div>
-    )}
-
-    <div className="flex flex-col gap-1.5 rounded-md border border-slate-800/80 bg-slate-900/50 p-2 mt-2">
-      <div className="flex items-center justify-between">
-        <span className="text-[9px] font-bold uppercase tracking-wider text-slate-300">
-          Image / Sky Rotation
-        </span>
-        <button
-          type="button"
-          onClick={() =>
-            onGridConfigChange((prev) => ({
-              ...prev,
-              rotationY: 0,
-              rotationX: 0,
-            }))
-          }
-          className="rounded border border-fuchsia-500/40 bg-fuchsia-950/60 px-1.5 py-0.5 font-mono text-[9px] text-fuchsia-200 hover:bg-fuchsia-900/60 transition"
-          title="Align image center directly with the wormhole (0° yaw, 0° pitch)"
-        >
-          Center on Wormhole
-        </button>
-      </div>
-
-      <div className="flex flex-col gap-0.5">
-        <div className="flex items-center justify-between text-[10px]">
-          <span className="text-slate-300 font-medium">Horizontal Yaw (Pan)</span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() =>
-                onGridConfigChange((prev) => {
-                  let next = prev.rotationY - 5;
-                  if (next < -180) next += 360;
-                  return { ...prev, rotationY: next };
-                })
-              }
-              className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-              title="Rotate 5° left"
-            >
-              -
-            </button>
-            <span className="font-mono text-fuchsia-200 w-12 text-center text-[10px] tabular-nums">
-              {gridConfig.rotationY > 0 ? `+${Math.round(gridConfig.rotationY)}°` : `${Math.round(gridConfig.rotationY)}°`}
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                onGridConfigChange((prev) => {
-                  let next = prev.rotationY + 5;
-                  if (next > 180) next -= 360;
-                  return { ...prev, rotationY: next };
-                })
-              }
-              className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-              title="Rotate 5° right"
-            >
-              +
-            </button>
-          </div>
-        </div>
-        <input
-          type="range"
-          min={-180}
-          max={180}
-          step={1}
-          value={gridConfig.rotationY}
-          onChange={(e) => {
-            const val = Number(e.target.value);
-            onGridConfigChange((prev) => ({ ...prev, rotationY: val }));
-          }}
-          className="h-1 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-fuchsia-400"
-        />
-        <div className="flex items-center justify-between gap-1 pt-0.5">
-          <span className="text-[9px] text-slate-500">Presets:</span>
-          {[
-            { label: 'Center (0°)', deg: 0 },
-            { label: 'Left (-90°)', deg: -90 },
-            { label: 'Right (+90°)', deg: 90 },
-            { label: 'Back (180°)', deg: 180 },
-          ].map((p) => (
-            <button
-              key={p.label}
-              type="button"
-              onClick={() =>
-                onGridConfigChange((prev) => ({
-                  ...prev,
-                  rotationY: p.deg,
-                }))
-              }
-              className={`rounded border px-1.5 py-0.5 font-mono text-[9px] transition ${
-                Math.round(gridConfig.rotationY) === p.deg
-                  ? 'border-fuchsia-400 bg-fuchsia-950 text-fuchsia-100'
-                  : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="flex flex-col gap-0.5 pt-1 border-t border-slate-800/80">
-        <div className="flex items-center justify-between text-[10px]">
-          <span className="text-slate-300 font-medium">Vertical Pitch (Tilt)</span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() =>
-                onGridConfigChange((prev) => {
-                  let next = prev.rotationX - 5;
-                  if (next < -180) next += 360;
-                  return { ...prev, rotationX: next };
-                })
-              }
-              className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-              title="Tilt 5° down"
-            >
-              -
-            </button>
-            <span className="font-mono text-fuchsia-200 w-12 text-center text-[10px] tabular-nums">
-              {gridConfig.rotationX > 0 ? `+${Math.round(gridConfig.rotationX)}°` : `${Math.round(gridConfig.rotationX)}°`}
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                onGridConfigChange((prev) => {
-                  let next = prev.rotationX + 5;
-                  if (next > 180) next -= 360;
-                  return { ...prev, rotationX: next };
-                })
-              }
-              className="h-4 w-4 rounded bg-slate-800 text-[10px] text-slate-300 hover:bg-slate-700 flex items-center justify-center font-bold"
-              title="Tilt 5° up"
-            >
-              +
-            </button>
-          </div>
-        </div>
-        <input
-          type="range"
-          min={-180}
-          max={180}
-          step={1}
-          value={gridConfig.rotationX}
-          onChange={(e) => {
-            const val = Number(e.target.value);
-            onGridConfigChange((prev) => ({ ...prev, rotationX: val }));
-          }}
-          className="h-1 w-full cursor-pointer appearance-none rounded-lg bg-slate-800 accent-fuchsia-400"
-        />
-        <div className="flex items-center justify-between gap-1 pt-0.5">
-          <span className="text-[9px] text-slate-500">Presets:</span>
-          {[
-            { label: 'Level (0°)', deg: 0 },
-            { label: 'Down (-90°)', deg: -90 },
-            { label: 'Up (+90°)', deg: 90 },
-            { label: 'Flip (180°)', deg: 180 },
-          ].map((p) => (
-            <button
-              key={p.label}
-              type="button"
-              onClick={() =>
-                onGridConfigChange((prev) => ({
-                  ...prev,
-                  rotationX: p.deg,
-                }))
-              }
-              className={`rounded border px-1.5 py-0.5 font-mono text-[9px] transition ${
-                Math.round(gridConfig.rotationX) === p.deg
-                  ? 'border-fuchsia-400 bg-fuchsia-950 text-fuchsia-100'
-                  : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
-        </div>
-      </div>
-    </div>
-
-    <div className="mt-2 flex items-center gap-1.5">
-      <label className="cursor-pointer whitespace-nowrap rounded border border-fuchsia-500/40 bg-fuchsia-950/40 px-2 py-1 text-[10px] font-semibold text-fuchsia-100 transition hover:border-fuchsia-400/70 hover:bg-fuchsia-900/50">
-        {isLoading ? 'Loading…' : 'Upload Image / HDRI'}
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*,.hdr,.exr,.pic,.rgbe"
-          className="hidden"
-          disabled={isLoading}
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) onUpload(file);
-            e.target.value = '';
-          }}
-        />
-      </label>
-      <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-slate-500" title={fileLabel ?? undefined}>
-        {isLoading
-          ? 'Decoding sky map…'
-          : (fileLabel ?? (mode === 'texture' ? '.hdr, .exr, or image' : 'Procedural lat/long'))}
-      </span>
-      {fileLabel && !isLoading && (
-        <button type="button" onClick={onClear} className="text-[10px] text-slate-400 hover:text-slate-200">
-          Clear
-        </button>
-      )}
-    </div>
-    {errorMessage && (
-      <p className="mt-1.5 rounded border border-red-500/40 bg-red-950/50 px-2 py-1 text-[10px] leading-snug text-red-200">
-        {errorMessage}
-      </p>
-    )}
-  </div>
-  );
-};

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildMultiverseTimeline,
+  buildThroatSlowdownLut,
   computeRenderDimensions,
+  evalThroatSlowdownWarp,
   evaluateEasing,
   findWormholeRoute,
   generateMultiverseTourKeyframes,
@@ -516,3 +518,97 @@ test('Stage 4 multiverse timeline maintains clearance from all mouths and contin
   assert.ok(rayErr < 0.03, `Oriented portal ray discontinuity: err=${rayErr}`);
 });
 
+test('throat slowdown warp is monotonic and eases speed and rotation across portal crossings', () => {
+  const lut = buildThroatSlowdownLut([0.5]);
+  assert.equal(evalThroatSlowdownWarp(0, lut), 0);
+  assert.equal(evalThroatSlowdownWarp(1, lut), 1);
+
+  let prev = -1;
+  for (let i = 0; i <= 100; i++) {
+    const val = evalThroatSlowdownWarp(i / 100, lut);
+    assert.ok(val > prev, `Expected strictly monotonic warp at step ${i}: ${val} <= ${prev}`);
+    prev = val;
+  }
+
+  const speedOpen =
+    evalThroatSlowdownWarp(0.05, lut) - evalThroatSlowdownWarp(0.01, lut);
+  const speedThroat =
+    evalThroatSlowdownWarp(0.52, lut) - evalThroatSlowdownWarp(0.48, lut);
+  assert.ok(
+    speedThroat < speedOpen * 0.35,
+    `Expected strong slowdown at throat: throat=${speedThroat}, open=${speedOpen}`
+  );
+
+  // Verify on a real classic-binary Auto Tour timeline that angular velocity across the throat drops
+  const classic = createPresetMultiverseGraph('classic-binary', makeTestParams());
+  const tour = generateMultiverseTourKeyframes(classic, 0);
+  const normalTl = buildMultiverseTimeline(tour, classic, 'lerp', { slowAtThroat: false });
+  const slowedTl = buildMultiverseTimeline(tour, classic, 'lerp', { slowAtThroat: true });
+
+  assert.equal(normalTl.slowAtThroat, false);
+  assert.equal(slowedTl.slowAtThroat, true);
+
+  const quatAngle = (
+    a: [number, number, number, number],
+    b: [number, number, number, number]
+  ) => {
+    const dot = Math.min(
+      1,
+      Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])
+    );
+    return 2 * Math.acos(dot);
+  };
+
+  // Locate exact crossing time in segment 0 for both normal and slowed timelines
+  const findCrossingT = (tl: ReturnType<typeof buildMultiverseTimeline>) => {
+    const seg0 = tl.segments[0];
+    let lo = seg0.tStart;
+    let hi = seg0.tEnd;
+    const startRoom = sampleMultiverseTimeline(tl, lo).room;
+    for (let i = 0; i < 32; i++) {
+      const mid = 0.5 * (lo + hi);
+      if (sampleMultiverseTimeline(tl, mid).room === startRoom) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    return 0.5 * (lo + hi);
+  };
+
+  const segSpan = normalTl.segments[0].tEnd - normalTl.segments[0].tStart;
+  const delta = 0.012 * segSpan;
+  const normalCrossT = findCrossingT(normalTl);
+  const slowedCrossT = findCrossingT(slowedTl);
+
+  // Measure visual angular speed immediately approaching and exiting the throat
+  // (staying within each room avoids mixing in the inter-universe frame gluing q_T)
+  const normalApproachA = sampleMultiverseTimeline(normalTl, normalCrossT - 2 * delta);
+  const normalApproachB = sampleMultiverseTimeline(normalTl, normalCrossT - delta * 0.25);
+  const slowedApproachA = sampleMultiverseTimeline(slowedTl, slowedCrossT - 2 * delta);
+  const slowedApproachB = sampleMultiverseTimeline(slowedTl, slowedCrossT - delta * 0.25);
+
+  const normalExitA = sampleMultiverseTimeline(normalTl, normalCrossT + delta * 0.25);
+  const normalExitB = sampleMultiverseTimeline(normalTl, normalCrossT + 2 * delta);
+  const slowedExitA = sampleMultiverseTimeline(slowedTl, slowedCrossT + delta * 0.25);
+  const slowedExitB = sampleMultiverseTimeline(slowedTl, slowedCrossT + 2 * delta);
+
+  assert.equal(normalApproachA.room, normalApproachB.room);
+  assert.equal(slowedApproachA.room, slowedApproachB.room);
+  assert.notEqual(normalApproachB.room, normalExitA.room);
+  assert.notEqual(slowedApproachB.room, slowedExitA.room);
+
+  const normalApproachAngle = quatAngle(normalApproachA.quaternion, normalApproachB.quaternion);
+  const slowedApproachAngle = quatAngle(slowedApproachA.quaternion, slowedApproachB.quaternion);
+  const normalExitAngle = quatAngle(normalExitA.quaternion, normalExitB.quaternion);
+  const slowedExitAngle = quatAngle(slowedExitA.quaternion, slowedExitB.quaternion);
+
+  assert.ok(
+    slowedApproachAngle < normalApproachAngle * 0.55,
+    `Expected slowed approach rotation near throat: slowed=${slowedApproachAngle}, normal=${normalApproachAngle}`
+  );
+  assert.ok(
+    slowedExitAngle < normalExitAngle * 0.55,
+    `Expected slowed exit rotation near throat: slowed=${slowedExitAngle}, normal=${normalExitAngle}`
+  );
+});

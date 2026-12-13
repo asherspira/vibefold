@@ -1,9 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Brush,
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCopy,
+  ClipboardPaste,
+  Code2,
   Compass,
   Cpu,
   Crosshair,
@@ -25,7 +28,9 @@ import {
   Square,
   Table2,
   Trash2,
+  Upload,
   Waves,
+  X,
 } from 'lucide-react';
 import {
   WORMHOLE_SHAPE_CATEGORIES,
@@ -148,6 +153,11 @@ interface CatastrophePanelProps {
   mathHudOpen: boolean;
   onToggleMathHud: () => void;
   onDownloadSceneJson: () => void;
+  onUploadSceneJson: (file: File) => Promise<void>;
+  onCopySceneJson: () => Promise<void>;
+  onPasteSceneJson: () => Promise<void>;
+  onOpenJsonEditor: () => void;
+  onOpenVectorExport: () => void;
   onToggleUi: () => void;
 }
 
@@ -608,19 +618,64 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   mathHudOpen,
   onToggleMathHud,
   onDownloadSceneJson,
+  onUploadSceneJson,
+  onCopySceneJson,
+  onPasteSceneJson,
+  onOpenJsonEditor,
+  onOpenVectorExport,
   onToggleUi,
 }) => {
   const isMetricMode = metricState.solverMode === 'metric';
   const activeMetricPreset = getMetricPresetMeta(metricState.metricPreset);
   const [activeArrowheadLayer, setActiveArrowheadLayer] = useState<ArrowheadLayerKey | null>(null);
   const [arrowheadSectionOpen, setArrowheadSectionOpen] = useState<boolean>(true);
-  const [jsonSaved, setJsonSaved] = useState<boolean>(false);
+  const [jsonStatus, setJsonStatus] = useState<'saved' | 'loaded' | 'copied' | 'pasted' | null>(
+    null
+  );
+  const [jsonUploadError, setJsonUploadError] = useState<string | null>(null);
+  const jsonInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!jsonSaved) return;
-    const timer = window.setTimeout(() => setJsonSaved(false), 1500);
+    if (!jsonStatus) return;
+    const timer = window.setTimeout(() => setJsonStatus(null), 1800);
     return () => window.clearTimeout(timer);
-  }, [jsonSaved]);
+  }, [jsonStatus]);
+
+  const handleJsonFileChange = async (file: File) => {
+    setJsonUploadError(null);
+    try {
+      await onUploadSceneJson(file);
+      setJsonStatus('loaded');
+    } catch (err) {
+      setJsonUploadError(
+        err instanceof Error ? err.message : 'Failed to load scene JSON file.'
+      );
+    }
+  };
+
+  const handleCopyJson = async () => {
+    setJsonUploadError(null);
+    try {
+      await onCopySceneJson();
+      setJsonStatus('copied');
+    } catch (err) {
+      setJsonUploadError(
+        err instanceof Error ? err.message : 'Failed to copy JSON to clipboard.'
+      );
+    }
+  };
+
+  const handlePasteJson = async () => {
+    setJsonUploadError(null);
+    try {
+      await onPasteSceneJson();
+      setJsonStatus('pasted');
+    } catch (err) {
+      setJsonUploadError(
+        err instanceof Error ? err.message : 'Failed to paste JSON from clipboard.'
+      );
+    }
+  };
 
   const selectedGen = useMemo<WormholeEdge | null>(() => {
     if (graph.wormholes.length === 0) return null;
@@ -735,26 +790,6 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            onClick={() => {
-              onDownloadSceneJson();
-              setJsonSaved(true);
-            }}
-            className={`flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
-              jsonSaved
-                ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
-                : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/70 hover:text-cyan-200'
-            }`}
-            title="Download complete Catastrophe Lab scene definition as JSON (objects, attributes, associations, domains, painted field, layers & metric state)"
-          >
-            {jsonSaved ? (
-              <Check className="h-3 w-3 text-emerald-300" />
-            ) : (
-              <Download className="h-3 w-3 text-cyan-400" />
-            )}
-            <span>{jsonSaved ? 'Saved' : 'JSON'}</span>
-          </button>
-          <button
-            type="button"
             onClick={onToggleMathHud}
             className={`flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
               mathHudOpen
@@ -777,6 +812,136 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Scene JSON I/O + Inline Editor Strip */}
+      <div className="grid grid-cols-5 gap-1">
+        <button
+          type="button"
+          onClick={() => {
+            setJsonUploadError(null);
+            onOpenJsonEditor();
+          }}
+          className="flex min-h-[28px] items-center justify-center gap-1 rounded border border-cyan-500/45 bg-cyan-950/50 px-1.5 py-1 text-[10px] font-semibold text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-900/60"
+          title="Edit Catastrophe Lab scene JSON inline (Tree & Code views)"
+        >
+          <Code2 className="h-3 w-3 shrink-0 text-cyan-300" />
+          <span>Edit</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => jsonInputRef.current?.click()}
+          className={`flex min-h-[28px] items-center justify-center gap-1 rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            jsonStatus === 'loaded'
+              ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
+              : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/70 hover:text-cyan-200'
+          }`}
+          title="Upload a Catastrophe Lab scene JSON file"
+        >
+          {jsonStatus === 'loaded' ? (
+            <Check className="h-3 w-3 shrink-0 text-emerald-300" />
+          ) : (
+            <Upload className="h-3 w-3 shrink-0 text-cyan-400" />
+          )}
+          <span>{jsonStatus === 'loaded' ? 'OK' : 'Load'}</span>
+        </button>
+        <input
+          ref={jsonInputRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleJsonFileChange(file);
+            e.target.value = '';
+          }}
+        />
+
+        <button
+          type="button"
+          onClick={() => {
+            setJsonUploadError(null);
+            onDownloadSceneJson();
+            setJsonStatus('saved');
+          }}
+          className={`flex min-h-[28px] items-center justify-center gap-1 rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            jsonStatus === 'saved'
+              ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
+              : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/70 hover:text-cyan-200'
+          }`}
+          title="Download complete Catastrophe Lab scene definition as JSON"
+        >
+          {jsonStatus === 'saved' ? (
+            <Check className="h-3 w-3 shrink-0 text-emerald-300" />
+          ) : (
+            <Download className="h-3 w-3 shrink-0 text-cyan-400" />
+          )}
+          <span>{jsonStatus === 'saved' ? 'OK' : 'Save'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handlePasteJson()}
+          className={`flex min-h-[28px] items-center justify-center gap-1 rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            jsonStatus === 'pasted'
+              ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
+              : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/70 hover:text-cyan-200'
+          }`}
+          title="Paste Catastrophe Lab scene JSON from clipboard"
+        >
+          {jsonStatus === 'pasted' ? (
+            <Check className="h-3 w-3 shrink-0 text-emerald-300" />
+          ) : (
+            <ClipboardPaste className="h-3 w-3 shrink-0 text-cyan-400" />
+          )}
+          <span>{jsonStatus === 'pasted' ? 'OK' : 'Paste'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleCopyJson()}
+          className={`flex min-h-[28px] items-center justify-center gap-1 rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            jsonStatus === 'copied'
+              ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
+              : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-cyan-500/70 hover:text-cyan-200'
+          }`}
+          title="Copy Catastrophe Lab scene JSON to clipboard"
+        >
+          {jsonStatus === 'copied' ? (
+            <Check className="h-3 w-3 shrink-0 text-emerald-300" />
+          ) : (
+            <ClipboardCopy className="h-3 w-3 shrink-0 text-cyan-400" />
+          )}
+          <span>{jsonStatus === 'copied' ? 'OK' : 'Copy'}</span>
+        </button>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => {
+          setJsonUploadError(null);
+          onOpenVectorExport();
+        }}
+        title="Export current view as editable raw vector SVG layers (distorted wireframe grid, folds, vectors, rings)"
+        className="flex min-h-[30px] w-full items-center justify-center gap-1.5 rounded border border-cyan-500/45 bg-cyan-950/50 px-2.5 py-1 text-[10.5px] font-semibold text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-900/65"
+      >
+        <Layers className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+        <span>Export Vector Layers (SVG)</span>
+      </button>
+
+      {jsonUploadError && (
+        <div className="flex items-start justify-between gap-2 rounded border border-rose-500/50 bg-rose-950/75 px-2.5 py-1.5 text-[10.5px] text-rose-100">
+          <span className="leading-snug">{jsonUploadError}</span>
+          <button
+            type="button"
+            onClick={() => setJsonUploadError(null)}
+            aria-label="Dismiss upload error"
+            className="shrink-0 text-rose-300 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Top-Level Solver Pipeline Switcher: SDF Mode vs Formal Metric Mode */}
       <div

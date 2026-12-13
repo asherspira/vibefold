@@ -1026,6 +1026,88 @@ interface CompiledLeg {
   uEnd: number;
 }
 
+export interface MultiverseTimelineOptions {
+  /** Smoothly decelerates camera translation and rotation while crossing each wormhole throat. */
+  slowAtThroat?: boolean;
+}
+
+export const THROAT_SLOWDOWN_STRENGTH = 3.5;
+export const THROAT_SLOWDOWN_SIGMA = 0.12;
+const THROAT_WARP_LUT_SAMPLES = 128;
+
+/**
+ * Builds a normalized cumulative time table T(s) in [0, 1] whose density
+ * w(s) = 1 + sum_k strength * exp(-(s - c_k)^2 / (2 * sigma^2)) peaks at every
+ * portal crossing point c_k. Inverting T gives a C^infinity monotonic warp s(u)
+ * whose speed ds/du slows smoothly across each throat crossing without stalling.
+ */
+export function buildThroatSlowdownLut(
+  crossings: readonly number[],
+  strength: number = THROAT_SLOWDOWN_STRENGTH,
+  sigma: number = THROAT_SLOWDOWN_SIGMA
+): Float64Array {
+  const n = THROAT_WARP_LUT_SAMPLES;
+  const cdf = new Float64Array(n + 1);
+  if (crossings.length === 0 || strength <= 0 || sigma <= 0) {
+    for (let i = 0; i <= n; i++) cdf[i] = i / n;
+    return cdf;
+  }
+
+  const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+  const weightAt = (s: number): number => {
+    let w = 1;
+    for (let k = 0; k < crossings.length; k++) {
+      const d = s - crossings[k];
+      w += strength * Math.exp(-d * d * invTwoSigmaSq);
+    }
+    return w;
+  };
+
+  let acc = 0;
+  let prevW = weightAt(0);
+  cdf[0] = 0;
+  for (let i = 1; i <= n; i++) {
+    const s = i / n;
+    const currW = weightAt(s);
+    acc += 0.5 * (prevW + currW) * (1 / n);
+    cdf[i] = acc;
+    prevW = currW;
+  }
+
+  const total = acc > 1e-12 ? acc : 1;
+  for (let i = 0; i <= n; i++) {
+    cdf[i] /= total;
+  }
+  cdf[n] = 1;
+  return cdf;
+}
+
+/**
+ * Inverts a monotonic throat-slowdown CDF table T(s) at normalized progress u in [0, 1].
+ */
+export function evalThroatSlowdownWarp(u: number, cdf: Float64Array): number {
+  const clamped = clamp01(u);
+  if (clamped <= 0) return 0;
+  if (clamped >= 1) return 1;
+  const n = cdf.length - 1;
+  if (n <= 0) return clamped;
+
+  let lo = 0;
+  let hi = n;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (cdf[mid] <= clamped) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const t0 = cdf[lo];
+  const t1 = cdf[hi];
+  const frac = t1 > t0 + 1e-12 ? (clamped - t0) / (t1 - t0) : 0;
+  return (lo + frac) / n;
+}
+
 export interface CompiledTimelineSegment {
   index: number;
   startKeyframe: CameraKeyframe;
@@ -1038,6 +1120,8 @@ export interface CompiledTimelineSegment {
   totalLength: number;
   /** Pullback of endKeyframe.quaternion into the start frame via cumulative Q_k^{-1}. */
   endQuatInStartFrame: Quat;
+  /** Optional cumulative time table that slows interpolation around each portal crossing. */
+  throatWarpLut?: Float64Array;
   /** Global timeline span [tStart, tEnd] within [0, 1]. */
   tStart: number;
   tEnd: number;
@@ -1046,6 +1130,7 @@ export interface CompiledTimelineSegment {
 export interface MultiverseTimeline {
   keyframes: CameraKeyframe[];
   mode: InterpolationMode;
+  slowAtThroat: boolean;
   segments: CompiledTimelineSegment[];
   totalHops: number;
   disconnectedSegmentIndices: number[];
@@ -1290,8 +1375,10 @@ function compileSegmentBetweenKeyframes(
 export function buildMultiverseTimeline(
   keyframes: readonly CameraKeyframe[],
   graph: MultiverseGraph,
-  mode: InterpolationMode
+  mode: InterpolationMode,
+  options?: MultiverseTimelineOptions
 ): MultiverseTimeline {
+  const slowAtThroat = Boolean(options?.slowAtThroat);
   const segments: CompiledTimelineSegment[] = [];
   const disconnectedSegmentIndices: number[] = [];
   let totalHops = 0;
@@ -1303,6 +1390,10 @@ export function buildMultiverseTimeline(
 
   for (let i = 0; i < keyframes.length - 1; i++) {
     const seg = compileSegmentBetweenKeyframes(i, keyframes[i], keyframes[i + 1], graph);
+    if (slowAtThroat && seg.hops.length > 0 && seg.legs.length > 1) {
+      const crossings = seg.legs.slice(0, -1).map((leg) => leg.uEnd);
+      seg.throatWarpLut = buildThroatSlowdownLut(crossings);
+    }
     segments.push(seg);
     totalHops += seg.hops.length;
     if (!seg.reachable) {
@@ -1332,6 +1423,7 @@ export function buildMultiverseTimeline(
   return {
     keyframes: keyframes.map((kf) => ({ ...kf })),
     mode,
+    slowAtThroat,
     segments,
     totalHops,
     disconnectedSegmentIndices,
@@ -1344,7 +1436,8 @@ function sampleCompiledSegment(
   localT: number,
   mode: InterpolationMode
 ): CameraKeyframe {
-  const u = evaluateEasing(localT, mode);
+  const rawU = evaluateEasing(localT, mode);
+  const u = seg.throatWarpLut ? evalThroatSlowdownWarp(rawU, seg.throatWarpLut) : rawU;
 
   if (u <= 0) {
     return {

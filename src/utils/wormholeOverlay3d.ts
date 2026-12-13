@@ -4,9 +4,9 @@ import type {
   MultiverseGraph,
   WormholeEdge,
   WormholeMouthPlacement,
-} from './wormholeMultiverse';
-import { TETRA_LOBE_AXES, type WormholeShapeId } from './wormholeSdf';
-import type { WormholeThemeColors } from './paletteTheme';
+} from './wormholeMultiverse.ts';
+import { TETRA_LOBE_AXES, type WormholeShapeId } from './wormholeSdf.ts';
+import type { WormholeThemeColors } from './paletteTheme.ts';
 
 function mergeLineGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
   let totalVerts = 0;
@@ -594,6 +594,7 @@ export function syncWormholeOverlayGroup(
     const opacity = isOverlapping ? 0.92 : isSelected ? 0.85 : isSameWormholeOtherEnd ? 0.65 : 0.42;
 
     const holder = new THREE.Group();
+    holder.userData = { wormholeId: wh.id, end };
     holder.position.set(mouth.position[0], mouth.position[1], mouth.position[2]);
     holder.quaternion.set(
       mouth.quaternion[0],
@@ -700,4 +701,160 @@ export function syncWormholeOverlayGroup(
       group.add(diamond);
     }
   }
+}
+
+const _pickRaycaster = new THREE.Raycaster();
+const _pickNdc = new THREE.Vector2();
+const _pickInvQuat = new THREE.Quaternion();
+const _pickLocalOrigin = new THREE.Vector3();
+const _pickLocalDir = new THREE.Vector3();
+const _pickCenter = new THREE.Vector3();
+
+/**
+ * Picks the nearest wormhole mouth cage in the active universe intersected by a screen-space NDC ray.
+ * Used when 3D Guides are enabled so tapping a 3D cage selects that mouth.
+ */
+export function pickMouthCageFromNdc(
+  ndcX: number,
+  ndcY: number,
+  camera: THREE.Camera,
+  graph: MultiverseGraph,
+  activeUniverseIndex: number
+): { wormholeId: string; end: 'A' | 'B' } | null {
+  const universe = graph.universes[activeUniverseIndex];
+  if (!universe) return null;
+
+  _pickNdc.set(ndcX, ndcY);
+  _pickRaycaster.setFromCamera(_pickNdc, camera);
+  const rayOrigin = _pickRaycaster.ray.origin;
+  const rayDir = _pickRaycaster.ray.direction;
+
+  let bestT = Number.POSITIVE_INFINITY;
+  let bestHit: { wormholeId: string; end: 'A' | 'B' } | null = null;
+
+  const testMouth = (wh: WormholeEdge, end: 'A' | 'B', mouth: WormholeMouthPlacement) => {
+    _pickCenter.set(mouth.position[0], mouth.position[1], mouth.position[2]);
+    _pickInvQuat
+      .set(mouth.quaternion[0], mouth.quaternion[1], mouth.quaternion[2], mouth.quaternion[3])
+      .normalize()
+      .invert();
+
+    const r = Math.max(wh.radius, 0.15);
+    const sx = Math.max(wh.scale[0], 0.1) * r;
+    const sy = Math.max(wh.scale[1], 0.1) * r;
+    const sz = Math.max(wh.scale[2], 0.1) * r;
+
+    _pickLocalOrigin.copy(rayOrigin).sub(_pickCenter).applyQuaternion(_pickInvQuat);
+    _pickLocalOrigin.set(_pickLocalOrigin.x / sx, _pickLocalOrigin.y / sy, _pickLocalOrigin.z / sz);
+
+    _pickLocalDir.copy(rayDir).applyQuaternion(_pickInvQuat);
+    _pickLocalDir.set(_pickLocalDir.x / sx, _pickLocalDir.y / sy, _pickLocalDir.z / sz);
+
+    // Intersect against a generous unit-shape bounding sphere (r = 1.25) for comfortable touch tapping
+    const boundR = 1.25;
+    const a = _pickLocalDir.dot(_pickLocalDir);
+    if (a < 1e-8) return;
+    const b = 2 * _pickLocalOrigin.dot(_pickLocalDir);
+    const c = _pickLocalOrigin.dot(_pickLocalOrigin) - boundR * boundR;
+    const disc = b * b - 4 * a * c;
+    if (disc < 0) return;
+
+    const sqrtDisc = Math.sqrt(disc);
+    let t = (-b - sqrtDisc) / (2 * a);
+    if (t < 0) t = (-b + sqrtDisc) / (2 * a);
+    if (t >= 0 && t < bestT) {
+      bestT = t;
+      bestHit = { wormholeId: wh.id, end };
+    }
+  };
+
+  for (const wh of graph.wormholes) {
+    if (wh.mouthA.universeId === universe.id) testMouth(wh, 'A', wh.mouthA);
+    if (wh.mouthB.universeId === universe.id) testMouth(wh, 'B', wh.mouthB);
+  }
+
+  return bestHit;
+}
+
+export interface OverlayWireframeExportItem {
+  wormholeId: string;
+  wormholeName: string;
+  end: 'A' | 'B';
+  /** Pairs of world-space endpoints [ax, ay, az, bx, by, bz] for the 3D shape cage. */
+  cageSegments: Array<[number, number, number, number, number, number]>;
+  /** Pairs of world-space endpoints for the mouth's local orientation axis arrow. */
+  axisSegments: Array<[number, number, number, number, number, number]>;
+}
+
+/**
+ * Extracts world-space 3D wireframe cage & orientation axis segments for every
+ * wormhole mouth residing in `activeUniverseIndex` (for vector SVG projection).
+ */
+export function extractUniverseWireframeSegments(
+  graph: MultiverseGraph,
+  activeUniverseIndex: number
+): OverlayWireframeExportItem[] {
+  const universe = graph.universes[activeUniverseIndex];
+  if (!universe) return [];
+
+  const items: OverlayWireframeExportItem[] = [];
+  const tmpA = new THREE.Vector3();
+  const tmpB = new THREE.Vector3();
+  const quat = new THREE.Quaternion();
+  const pos = new THREE.Vector3();
+  const scale = new THREE.Vector3();
+  const mat = new THREE.Matrix4();
+
+  const extractGeo = (
+    geo: THREE.BufferGeometry,
+    matrix: THREE.Matrix4
+  ): Array<[number, number, number, number, number, number]> => {
+    const out: Array<[number, number, number, number, number, number]> = [];
+    const attr = geo.getAttribute('position');
+    if (attr) {
+      for (let i = 0; i + 1 < attr.count; i += 2) {
+        tmpA.set(attr.getX(i), attr.getY(i), attr.getZ(i)).applyMatrix4(matrix);
+        tmpB.set(attr.getX(i + 1), attr.getY(i + 1), attr.getZ(i + 1)).applyMatrix4(matrix);
+        out.push([tmpA.x, tmpA.y, tmpA.z, tmpB.x, tmpB.y, tmpB.z]);
+      }
+    }
+    geo.dispose();
+    return out;
+  };
+
+  const processMouth = (wh: WormholeEdge, end: 'A' | 'B', mouth: WormholeMouthPlacement) => {
+    const r = Math.max(wh.radius, 0.05);
+    const sx = Math.max(wh.scale[0], 0.05);
+    const sy = Math.max(wh.scale[1], 0.05);
+    const sz = Math.max(wh.scale[2], 0.05);
+
+    pos.set(mouth.position[0], mouth.position[1], mouth.position[2]);
+    quat
+      .set(mouth.quaternion[0], mouth.quaternion[1], mouth.quaternion[2], mouth.quaternion[3])
+      .normalize();
+    scale.set(r * sx, r * sy, r * sz);
+    mat.compose(pos, quat, scale);
+
+    const cageSegments = extractGeo(createUnitShapeWireframeGeometry(wh.shape), mat);
+
+    const axisScale = Math.max(0.45, r * Math.max(sx, sy, sz) * 0.85);
+    scale.set(axisScale, axisScale, axisScale);
+    mat.compose(pos, quat, scale);
+    const axisSegments = extractGeo(createOrientationAxisGeometry(), mat);
+
+    items.push({
+      wormholeId: wh.id,
+      wormholeName: wh.name,
+      end,
+      cageSegments,
+      axisSegments,
+    });
+  };
+
+  for (const wh of graph.wormholes) {
+    if (wh.mouthA.universeId === universe.id) processMouth(wh, 'A', wh.mouthA);
+    if (wh.mouthB.universeId === universe.id) processMouth(wh, 'B', wh.mouthB);
+  }
+
+  return items;
 }

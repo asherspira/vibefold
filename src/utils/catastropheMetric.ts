@@ -184,11 +184,11 @@ export function evalMetricTelemetry(
 
 const LIGHT_SPEED = 0.3;
 const LIGHT_SPEED_SQ = LIGHT_SPEED * LIGHT_SPEED;
-const TAN_HALF_FOV = 0.57735026919;
-const ORTHO_START_Z = 4.0;
+export const TAN_HALF_FOV = 0.57735026919;
+export const ORTHO_START_Z = 4.0;
 const ORTHO_END_Z = -4.0;
 
-interface CpuMouth {
+export interface CpuMouth {
   idx: number;
   universeIdx: number;
   destUniverseIdx: number;
@@ -203,14 +203,14 @@ interface CpuMouth {
   effectiveR: number;
 }
 
-interface CpuMultiverse {
+export interface CpuMultiverse {
   mouths: CpuMouth[];
   mouthsByUniverse: CpuMouth[][];
   universeNames: string[];
   universeRots: [number, number][];
 }
 
-function compileCpuMultiverse(graph: MultiverseGraph): CpuMultiverse {
+export function compileCpuMultiverse(graph: MultiverseGraph): CpuMultiverse {
   const uIndex = new Map<string, number>();
   const mouthsByUniverse: CpuMouth[][] = [];
   const universeNames: string[] = [];
@@ -322,7 +322,7 @@ function evalShaderMouthAccel(
   return [-outwardN[0] * accelMag, -outwardN[1] * accelMag, -outwardN[2] * accelMag];
 }
 
-interface CpuRayResult {
+export interface CpuRayResult {
   finalPos: [number, number, number];
   finalRay: [number, number, number];
   universeIdx: number;
@@ -330,7 +330,7 @@ interface CpuRayResult {
   hitBounceCap: boolean;
 }
 
-function traceCpuRay(
+export function traceCpuRay(
   mv: CpuMultiverse,
   startPos: readonly [number, number, number],
   startRay: readonly [number, number, number],
@@ -602,7 +602,7 @@ export function evalSdfJacobianTelemetry(
   };
 }
 
-function directionToLonLat(
+export function directionToLonLat(
   dir: readonly [number, number, number],
   rot: readonly [number, number]
 ): { lonRad: number; latRad: number; cosLat: number } {
