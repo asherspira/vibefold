@@ -666,53 +666,108 @@ function drawOriginAndClipForEquation(
   if (!center) return;
 
   const [cx, cy] = center;
-  ctx.save();
+  const hasGlyph = Boolean(eq.glyph && eq.glyph.trim().length > 0);
+  const glyphText = hasGlyph ? eq.glyph!.trim() : '';
 
-  if (isSelected) {
-    ctx.strokeStyle = eq.color;
-    ctx.lineWidth = 1.5;
-    ctx.globalAlpha = 0.85;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 13, 0, Math.PI * 2);
-    ctx.stroke();
+  let uiSans = 'ui-sans-serif, system-ui, sans-serif';
+  let uiMono = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+  if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+    const style = getComputedStyle(document.documentElement);
+    const customSans = style.getPropertyValue('--font-sans').trim();
+    const customMono = style.getPropertyValue('--font-mono').trim();
+    if (customSans) uiSans = customSans;
+    if (customMono) uiMono = customMono;
   }
 
-  // Dark/light contrast backing
-  ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.86)' : 'rgba(255, 255, 255, 0.92)';
-  ctx.strokeStyle = eq.color;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 7.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
+  ctx.save();
 
-  // Precision crosshair ticks
-  ctx.beginPath();
-  ctx.moveTo(cx - 11, cy);
-  ctx.lineTo(cx - 4, cy);
-  ctx.moveTo(cx + 4, cy);
-  ctx.lineTo(cx + 11, cy);
-  ctx.moveTo(cx, cy - 11);
-  ctx.lineTo(cx, cy - 4);
-  ctx.moveTo(cx, cy + 4);
-  ctx.lineTo(cx, cy + 11);
-  ctx.stroke();
+  if (hasGlyph) {
+    if (isSelected) {
+      ctx.strokeStyle = eq.color;
+      ctx.lineWidth = 1.5;
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 17, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
 
-  // Center dot
-  ctx.fillStyle = eq.color;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
-  ctx.fill();
+    // Crisp glyph origin medallion
+    ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+    ctx.strokeStyle = eq.color;
+    ctx.lineWidth = isSelected ? 2.25 : 1.75;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 12.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Outer registration crosshair ticks around medallion
+    ctx.beginPath();
+    ctx.moveTo(cx - 18, cy);
+    ctx.lineTo(cx - 13.5, cy);
+    ctx.moveTo(cx + 13.5, cy);
+    ctx.lineTo(cx + 18, cy);
+    ctx.moveTo(cx, cy - 18);
+    ctx.lineTo(cx, cy - 13.5);
+    ctx.moveTo(cx, cy + 13.5);
+    ctx.lineTo(cx, cy + 18);
+    ctx.stroke();
+
+    // Centered glyph symbol
+    ctx.fillStyle = isDark ? '#f8fafc' : '#0f172a';
+    ctx.font = `600 13.5px ${uiSans}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(glyphText, cx, cy + 0.5);
+    ctx.textAlign = 'start';
+  } else {
+    if (isSelected) {
+      ctx.strokeStyle = eq.color;
+      ctx.lineWidth = 1.5;
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 13, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    // Dark/light contrast backing
+    ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.86)' : 'rgba(255, 255, 255, 0.92)';
+    ctx.strokeStyle = eq.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 7.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Precision crosshair ticks
+    ctx.beginPath();
+    ctx.moveTo(cx - 11, cy);
+    ctx.lineTo(cx - 4, cy);
+    ctx.moveTo(cx + 4, cy);
+    ctx.lineTo(cx + 11, cy);
+    ctx.moveTo(cx, cy - 11);
+    ctx.lineTo(cx, cy - 4);
+    ctx.moveTo(cx, cy + 4);
+    ctx.lineTo(cx, cy + 11);
+    ctx.stroke();
+
+    // Center dot
+    ctx.fillStyle = eq.color;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // Compact monospace origin label
   const label = `${eq.name} (${ox.toFixed(2)}, ${oy.toFixed(2)})`;
-  ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+  ctx.font = `600 10.5px ${uiMono}`;
   const metrics = ctx.measureText(label);
   const padX = 5;
   const tagW = metrics.width + padX * 2;
   const tagH = 17;
-  const tagX = cx + 13;
-  const tagY = cy - 20;
+  const tagX = cx + (hasGlyph ? 18 : 13);
+  const tagY = cy - (hasGlyph ? 22 : 20);
 
   ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.84)' : 'rgba(248, 250, 252, 0.92)';
   ctx.strokeStyle = isSelected ? eq.color : isDark ? 'rgba(148,163,184,0.3)' : 'rgba(15,23,42,0.18)';

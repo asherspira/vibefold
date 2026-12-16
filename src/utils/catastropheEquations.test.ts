@@ -31,6 +31,7 @@ import { createDefaultMetricState } from './catastropheMetric.ts';
 import { DEFAULT_ISO_LAYER_VISIBILITY } from './catastropheIso.ts';
 import { createTargetVectorGrid } from './catastropheSolver.ts';
 import { getPaletteTheme } from './paletteTheme.ts';
+import { MATH_GLYPH_CATALOG, filterGlyphCatalog } from './mathGlyphCatalog.ts';
 
 test('3×3 homogeneous matrix equation evaluates M(x, y) · [x, y, 1]^T with affine & projective rows', () => {
   const backend = getAlgebraBackend('real-homogeneous-2d');
@@ -317,3 +318,58 @@ test('Catastrophe Lab JSON export/import and SVG export preserve 3×3 view proje
   assert.ok(svgResult.layerIds.includes('matrix-equations'), 'expected matrix-equations in layerIds');
   assert.ok(svgResult.pathCount > 0, 'expected non-zero vector elements for matrix equations');
 });
+
+test('math glyph catalog filtering and glyph-backed placed equation round-trip', () => {
+  assert.ok(MATH_GLYPH_CATALOG.length >= 100);
+  const nablaMatches = filterGlyphCatalog('U+2207', 'all');
+  assert.equal(nablaMatches.length, 1);
+  assert.equal(nablaMatches[0].char, '∇');
+
+  const greekUpper = filterGlyphCatalog('omega', 'greek-upper');
+  assert.equal(greekUpper.length, 1);
+  assert.equal(greekUpper[0].char, 'Ω');
+
+  const glyphEq = createPlacedMatrixEquation(0, [1.25, -0.5], 'vortex', { glyph: 'Ω' });
+  assert.equal(glyphEq.glyph, 'Ω');
+  assert.equal(glyphEq.name, 'Ω · Vortex');
+
+  const graph = createCatastropheLabGraph();
+  const json = serializeCatastropheLabScene({
+    theme: { paletteId: 'obsidian', paletteName: 'Obsidian', isDark: true },
+    graph,
+    activePreset: 'custom',
+    selectedGeneratorId: null,
+    controlCenter: [0, 0],
+    orthoScale: 4,
+    gridDensity: 1.5,
+    axisDomains: createBlankAxisDomains(),
+    layers: {
+      cartesianGrid: true,
+      displacementVectors: true,
+      forceVectors: false,
+      bifurcationFolds: true,
+      phaseRegimes: true,
+      calcBoundary: false,
+    },
+    arrowheadStyles: { ...DEFAULT_CATASTROPHE_ARROWHEADS },
+    interactionMode: 'pan',
+    metricState: createDefaultMetricState(),
+    isometricEnabled: false,
+    isoLayerVisible: [...DEFAULT_ISO_LAYER_VISIBILITY],
+    brush: { radius: 1.35, strength: 0.65, falloff: 'parabolic' },
+    solver: { seedMode: 'optimize-existing', pace: 'normal', isSolving: false, fitError: null, evaluations: 0 },
+    targetGrid: createTargetVectorGrid(),
+    particles: { running: true, speed: 1, damping: 0.75, items: [] },
+    telemetry: { hudOpen: false, stickyCursor: false, cursorSimCoords: [0, 0], sample: null },
+    viewProjection: createDefaultViewProjectionState(),
+    mathParameters: [],
+    matrixEquations: [glyphEq],
+    selectedEquationId: glyphEq.id,
+    particleForceSource: 'combined',
+  });
+  const parsed = parseCatastropheLabSceneJson(json);
+  assert.equal(parsed.matrixEquations.length, 1);
+  assert.equal(parsed.matrixEquations[0].glyph, 'Ω');
+  assert.equal(parsed.matrixEquations[0].name, 'Ω · Vortex');
+});
+

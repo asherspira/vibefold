@@ -1,5 +1,5 @@
-import React from 'react';
-import { Check, EyeOff, HelpCircle, Moon, Palette, Sun, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Check, ChevronDown, EyeOff, HelpCircle, Moon, Palette, Sun, Type, X } from 'lucide-react';
 import {
   PALETTES as PHOTOGRAPHIC_PALETTES,
   type ResolvedPaletteTheme,
@@ -7,7 +7,31 @@ import {
 import type { UniverseNode } from '../../utils/wormholeMultiverse';
 import { CornerTicks } from '../ui/Dock';
 
-export type SystemPopoverId = 'mode' | 'palette' | 'help';
+export type SystemPopoverId = 'mode' | 'palette' | 'font' | 'help';
+
+type TempFontPreset = 'default' | 'ibm-plex';
+
+const TEMP_FONT_STORAGE_KEY = 'wormhole-temp-font-preset';
+
+const TEMP_FONT_OPTIONS: ReadonlyArray<{
+  id: TempFontPreset;
+  label: string;
+  shortLabel: string;
+  subtitle: string;
+}> = [
+  {
+    id: 'default',
+    label: 'UI Default',
+    shortLabel: 'Default',
+    subtitle: 'System Sans · System Mono',
+  },
+  {
+    id: 'ibm-plex',
+    label: 'IBM Plex',
+    shortLabel: 'IBM Plex',
+    subtitle: 'IBM Plex Sans · IBM Plex Mono',
+  },
+];
 
 export interface SystemClusterProps {
   appMode: 'explorer' | 'catastrophe';
@@ -42,7 +66,36 @@ export const SystemCluster: React.FC<SystemClusterProps> = ({
   const isCatastropheMode = appMode === 'catastrophe';
   const modeOpen = activePopover === 'mode';
   const paletteOpen = activePopover === 'palette';
+  const fontOpen = activePopover === 'font';
   const helpOpen = activePopover === 'help';
+
+  /* Temporary Font Switcher state */
+  const [fontPreset, setFontPreset] = useState<TempFontPreset>(() => {
+    try {
+      return window.localStorage.getItem(TEMP_FONT_STORAGE_KEY) === 'ibm-plex'
+        ? 'ibm-plex'
+        : 'default';
+    } catch {
+      return 'default';
+    }
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (fontPreset === 'ibm-plex') {
+      root.dataset.fontPreset = 'ibm-plex';
+    } else {
+      delete root.dataset.fontPreset;
+    }
+    try {
+      window.localStorage.setItem(TEMP_FONT_STORAGE_KEY, fontPreset);
+    } catch {
+      // ignore storage errors in restricted environments
+    }
+  }, [fontPreset]);
+
+  const activeFontOption =
+    TEMP_FONT_OPTIONS.find((opt) => opt.id === fontPreset) ?? TEMP_FONT_OPTIONS[0];
 
   const activeUniverse = universes[activeUniverseIndex] ?? universes[0];
   const canSwapUniverse = universes.length > 1;
@@ -310,6 +363,74 @@ export const SystemCluster: React.FC<SystemClusterProps> = ({
                           ))}
                         </div>
                       </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Temporary Font Switcher */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => onChangePopover(fontOpen ? null : 'font')}
+            aria-haspopup="menu"
+            aria-expanded={fontOpen}
+            aria-label={`UI Font: ${activeFontOption.label}`}
+            title={`UI Font (Temporary): ${activeFontOption.label}`}
+            className={`flex h-8 items-center gap-1.5 rounded border px-2 font-mono text-[10px] transition ${
+              fontOpen
+                ? 'border-cyan-400 bg-cyan-950/80 text-cyan-100'
+                : 'border-slate-800 bg-[var(--theme-panel-alt)] text-slate-200 hover:border-slate-500'
+            }`}
+          >
+            <Type className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+            <span className="hidden sm:inline">{activeFontOption.shortLabel}</span>
+            <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+          </button>
+
+          {fontOpen && (
+            <div
+              role="menu"
+              aria-label="UI Font"
+              className="absolute left-0 top-full mt-2 w-56 rounded-lg border border-slate-700/90 bg-[var(--theme-panel)] p-1.5 text-slate-200 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 px-2 py-1 font-mono text-[9.5px] font-semibold text-slate-400">
+                <span>UI Font</span>
+                <span className="text-[9px] font-normal text-slate-500">Temp</span>
+              </div>
+              <div className="mt-1 flex flex-col gap-0.5">
+                {TEMP_FONT_OPTIONS.map((opt) => {
+                  const isSelected = opt.id === fontPreset;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isSelected}
+                      onClick={() => {
+                        setFontPreset(opt.id);
+                        onChangePopover(null);
+                      }}
+                      className={`flex w-full flex-col gap-0.5 rounded px-2 py-1.5 text-left transition ${
+                        isSelected
+                          ? 'border border-cyan-500/70 bg-cyan-950/60 text-slate-100'
+                          : 'border border-transparent text-slate-300 hover:bg-slate-900 hover:text-slate-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium">
+                        {isSelected ? (
+                          <Check className="h-3 w-3 shrink-0 text-cyan-400" />
+                        ) : (
+                          <span className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>{opt.label}</span>
+                      </span>
+                      <span className="pl-[18px] font-mono text-[9.5px] text-slate-400">
+                        {opt.subtitle}
+                      </span>
                     </button>
                   );
                 })}

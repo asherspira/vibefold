@@ -974,6 +974,8 @@ export interface PlacedEquationLayers {
 export interface PlacedMatrixEquation {
   id: string;
   name: string;
+  /** Optional mathematical glyph shown inside the equation's origin medallion on canvas. */
+  glyph?: string;
   visible: boolean;
   algebra: AlgebraKind;
   color: string;
@@ -1097,19 +1099,30 @@ export const MATRIX_EQUATION_PRESETS: readonly MatrixEquationPresetMeta[] = [
 
 let nextEquationCounter = 1;
 
+export interface CreatePlacedEquationOptions {
+  glyph?: string;
+  name?: string;
+}
+
 export function createPlacedMatrixEquation(
   indexHint: number,
   origin: [number, number] = [0, 0],
-  presetId: MatrixEquationPresetId = 'nonlinear-fold'
+  presetId: MatrixEquationPresetId = 'nonlinear-fold',
+  options?: CreatePlacedEquationOptions
 ): PlacedMatrixEquation {
   const preset =
     MATRIX_EQUATION_PRESETS.find((p) => p.id === presetId) ?? MATRIX_EQUATION_PRESETS[0];
   const color = EQUATION_COLOR_PALETTE[indexHint % EQUATION_COLOR_PALETTE.length];
   const id = `eq-${Date.now().toString(36)}-${nextEquationCounter++}`;
+  const cleanGlyph = options?.glyph?.trim() || undefined;
+  const resolvedName =
+    options?.name?.trim() ||
+    (cleanGlyph ? `${cleanGlyph} · ${preset.shortLabel}` : `Eq ${indexHint + 1} · ${preset.shortLabel}`);
 
   return {
     id,
-    name: `Eq ${indexHint + 1} · ${preset.shortLabel}`,
+    name: resolvedName,
+    ...(cleanGlyph ? { glyph: cleanGlyph } : {}),
     visible: true,
     algebra: 'real-homogeneous-2d',
     color,

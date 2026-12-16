@@ -131,6 +131,8 @@ export interface CatastropheEquationsSectionProps {
   controlCenter: readonly [number, number];
   interactionMode: CatastropheInteractionMode;
   onChangeInteractionMode: (mode: CatastropheInteractionMode) => void;
+  glyphViewerOpen?: boolean;
+  onToggleGlyphViewer?: () => void;
 }
 
 export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionProps> = ({
@@ -152,6 +154,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   controlCenter,
   interactionMode,
   onChangeInteractionMode,
+  glyphViewerOpen = false,
+  onToggleGlyphViewer,
 }) => {
   const [openProjection, setOpenProjection] = useState<boolean>(true);
   const [openEquations, setOpenEquations] = useState<boolean>(true);
@@ -379,6 +383,21 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
             <span className="font-mono text-[9.5px] text-slate-500 tabular-nums">
               {visibleEqCount}/{equations.length}
             </span>
+            {onToggleGlyphViewer && (
+              <button
+                type="button"
+                onClick={onToggleGlyphViewer}
+                className={`flex items-center gap-0.5 whitespace-nowrap rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                  glyphViewerOpen
+                    ? 'border-fuchsia-400/90 bg-fuchsia-950/60 text-fuchsia-100'
+                    : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+                }`}
+                title="Open scrollable Glyph Viewer and drag any glyph onto the canvas to create a new equation"
+              >
+                <span className="font-sans text-[10px] leading-none">Ω</span>
+                <span>Glyphs</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -437,10 +456,23 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           onClick={() => onSelectEquation(eq.id)}
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
-                          <span
-                            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/25"
-                            style={{ backgroundColor: eq.color }}
-                          />
+                          {eq.glyph ? (
+                            <span
+                              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border text-[10.5px] font-semibold leading-none text-slate-100"
+                              style={{
+                                borderColor: eq.color,
+                                backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                              }}
+                              title={`Glyph: ${eq.glyph}`}
+                            >
+                              {eq.glyph}
+                            </span>
+                          ) : (
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/25"
+                              style={{ backgroundColor: eq.color }}
+                            />
+                          )}
                           <span className="truncate text-[10px] font-medium text-slate-200">
                             {eq.name}
                           </span>
@@ -502,8 +534,24 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                 {/* Selected Equation Inspector */}
                 {selectedEquation && (
                   <div className="flex flex-col gap-2 rounded border border-slate-800/90 bg-slate-950/60 p-2">
-                    {/* Name + Color Swatches */}
+                    {/* Glyph + Name + Color Swatches */}
                     <div className="flex items-center justify-between gap-1.5">
+                      <input
+                        type="text"
+                        value={selectedEquation.glyph ?? ''}
+                        maxLength={2}
+                        placeholder="∅"
+                        aria-label="Equation Glyph"
+                        title="Origin medallion glyph (leave blank for standard crosshair)"
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onUpdateEquation(selectedEquation.id, (prev) => ({
+                            ...prev,
+                            glyph: raw || undefined,
+                          }));
+                        }}
+                        className="w-7 shrink-0 rounded border border-slate-800 bg-slate-950 py-0.5 text-center text-[11px] font-semibold text-slate-100 placeholder:text-slate-600 outline-none focus:border-cyan-500/70"
+                      />
                       <input
                         type="text"
                         value={selectedEquation.name}

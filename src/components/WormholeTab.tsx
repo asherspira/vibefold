@@ -108,6 +108,7 @@ import {
   type MathTelemetrySample,
 } from '../utils/catastropheMetric';
 import {
+  EQUATION_COLOR_PALETTE,
   IDENTITY_MAT3,
   MATRIX_EQUATION_PRESETS,
   VIEW_PROJECTION_PRESETS,
@@ -124,6 +125,7 @@ import {
   screenToControlProjected,
   syncMathParameters,
   type CompiledMatrix3x3,
+  type CreatePlacedEquationOptions,
   type EvaluatedViewProjection,
   type Mat3RowMajor,
   type MathParameterDef,
@@ -133,6 +135,7 @@ import {
   type ViewProjectionPresetId,
   type ViewProjectionState,
 } from '../utils/catastropheEquations';
+import { MATH_GLYPH_CATALOG, type MathGlyphEntry } from '../utils/mathGlyphCatalog';
 import {
   createEquationRenderCache,
   hitTestEquationOrigin,
@@ -230,6 +233,10 @@ import { DragFadeContext } from './ui/DragFadeContext';
 import { SceneJsonEditorModal } from './ui/SceneJsonEditorModal';
 import { VectorExportModal } from './ui/VectorExportModal';
 import { SystemCluster } from './explorer/SystemCluster';
+import {
+  CatastropheGlyphViewer,
+  type GlyphCanvasDropResolution,
+} from './CatastropheGlyphViewer';
 import {
   MultiverseDockPanel,
   NavigateDockPanel,
@@ -639,6 +646,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [mathParameters, setMathParameters] = useState<MathParameterDef[]>([]);
   const [matrixEquations, setMatrixEquations] = useState<PlacedMatrixEquation[]>([]);
   const [selectedEquationId, setSelectedEquationId] = useState<string | null>(null);
+  const [isDraggingGlyph, setIsDraggingGlyph] = useState<boolean>(false);
   const [particleForceSource, setParticleForceSource] =
     useState<ParticleForceSource>('combined');
 
@@ -5344,14 +5352,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
   const handleAddEquationAt = (
     presetId: MatrixEquationPresetId = 'vortex',
-    origin?: readonly [number, number]
+    origin?: readonly [number, number],
+    options?: CreatePlacedEquationOptions
   ) => {
     const presetMeta = MATRIX_EQUATION_PRESETS.find((p) => p.id === presetId);
     const o = origin ?? controlCenterRef.current;
     const created = createPlacedMatrixEquation(
       matrixEquationsRef.current.length,
       [o[0], o[1]],
-      presetId
+      presetId,
+      options
     );
     setMatrixEquations((prev) => {
       const next = [...prev, created];
@@ -5376,6 +5386,52 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     telemetryDirtyRef.current = true;
   };
 
+  const resolveGlyphDropAtClientPoint = (
+    clientX: number,
+    clientY: number
+  ): GlyphCanvasDropResolution => {
+    const container = containerRef.current;
+    if (!container) return { world: null, overCanvas: false };
+    const rect = container.getBoundingClientRect();
+    if (
+      clientX < rect.left ||
+      clientX > rect.right ||
+      clientY < rect.top ||
+      clientY > rect.bottom
+    ) {
+      return { world: null, overCanvas: false };
+    }
+    const hitEl = document.elementFromPoint(clientX, clientY);
+    const overCanvas = Boolean(hitEl && container.contains(hitEl));
+    if (!overCanvas) {
+      return { world: null, overCanvas: false };
+    }
+    const world = screenToControlProjected(
+      clientX - rect.left,
+      clientY - rect.top,
+      Math.max(rect.width, 1),
+      Math.max(rect.height, 1),
+      controlCenterRef.current,
+      Math.max(orthoScaleRef.current, 0.25),
+      evaluatedViewProjRef.current.inv
+    );
+    if (!world) return { world: null, overCanvas: false };
+    return {
+      world: [clamp(world[0], -14, 14), clamp(world[1], -14, 14)],
+      overCanvas: true,
+    };
+  };
+
+  const handleCreateEquationFromGlyph = (
+    glyphEntry: MathGlyphEntry,
+    world: readonly [number, number] | undefined,
+    presetId: MatrixEquationPresetId
+  ) => {
+    handleAddEquationAt(presetId, world, {
+      glyph: glyphEntry.char,
+    });
+  };
+
   placeEquationAtRef.current = (wx: number, wy: number) => {
     handleAddEquationAt('vortex', [wx, wy]);
   };
@@ -5398,7 +5454,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const base = createPlacedMatrixEquation(
       matrixEquationsRef.current.length,
       [clamp(src.origin[0] + 0.85, -14, 14), clamp(src.origin[1] - 0.55, -14, 14)],
-      'vortex'
+      'vortex',
+      { glyph: src.glyph }
     );
     const dup: PlacedMatrixEquation = {
       ...base,
@@ -6245,6 +6302,31 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         </div>
       ),
     },
+    {
+      id: 'glyphs',
+      label: 'Glyphs',
+      icon: (
+        <span className="font-sans text-[14px] font-semibold leading-none" aria-hidden="true">
+          Ω
+        </span>
+      ),
+      badge: matrixEquations.length > 0 ? matrixEquations.length : undefined,
+      content: (
+        <CatastropheGlyphViewer
+          nextEquationColor={
+            EQUATION_COLOR_PALETTE[matrixEquations.length % EQUATION_COLOR_PALETTE.length]
+          }
+          resolveDropAtClientPoint={resolveGlyphDropAtClientPoint}
+          onDropGlyphAtWorld={(glyph, world, presetId) =>
+            handleCreateEquationFromGlyph(glyph, world, presetId)
+          }
+          onPlaceGlyphAtCenter={(glyph, presetId) =>
+            handleCreateEquationFromGlyph(glyph, undefined, presetId)
+          }
+          onDraggingChange={setIsDraggingGlyph}
+        />
+      ),
+    },
   ];
 
   return (
@@ -6332,6 +6414,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             onUpdateEquation: handleUpdateEquation,
             onDeleteEquation: handleDeleteEquation,
             onApplyEquationPreset: handleApplyEquationPreset,
+            glyphViewerOpen: activePopover === 'glyphs',
+            onToggleGlyphViewer: () =>
+              handleChangeActivePopover(activePopover === 'glyphs' ? null : 'glyphs'),
           }}
           brushRadius={brushRadius}
           onChangeBrushRadius={setBrushRadius}
@@ -6595,6 +6680,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           tools={isCatastropheMode ? catastropheDockTools : explorerDockTools}
           activeId={activePopover}
           onActiveChange={handleChangeActivePopover}
+          popoverDimmed={isCatastropheMode && activePopover === 'glyphs' && isDraggingGlyph}
           popoverSubtitles={{
             multiverse: `${graph.universes.length}U · ${graph.wormholes.length}W`,
             render:
@@ -6605,6 +6691,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   : undefined,
             particles:
               explorerParticleCount > 0 ? `${explorerParticleCount} active` : '3D rolling balls',
+            glyphs: `${MATH_GLYPH_CATALOG.length} symbols`,
           }}
           aboveDockSlot={
             !isCatastropheMode && activePopover === 'animate' ? (

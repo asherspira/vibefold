@@ -13,9 +13,17 @@
   --theme-accent-metric: #34d399;
 }
 
+:root[data-font-preset="ibm-plex"] {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --default-font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --default-mono-font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 body {
   background-color: var(--theme-canvas);
   color: var(--theme-text-strong);
+  font-family: var(--font-sans);
 }
 
 /* Drag-to-fade: while scrubbing a TouchNumberField inside a DockPopover,

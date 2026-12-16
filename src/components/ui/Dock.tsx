@@ -94,6 +94,8 @@ export interface DockProps {
   popoverSubtitles?: Record<string, React.ReactNode>;
   /** Optional custom surface rendered above the dock (e.g. AnimateBar). */
   aboveDockSlot?: React.ReactNode;
+  /** Temporarily dim and pass pointer events through the open popover (e.g. while dragging a glyph onto canvas). */
+  popoverDimmed?: boolean;
   ariaLabel?: string;
 }
 
@@ -103,6 +105,7 @@ export const Dock: React.FC<DockProps> = ({
   onActiveChange,
   popoverSubtitles,
   aboveDockSlot,
+  popoverDimmed = false,
   ariaLabel = 'Workspace tools dock',
 }) => {
   const activeTool = tools.find((t) => t.id === activeId) ?? null;
@@ -113,7 +116,11 @@ export const Dock: React.FC<DockProps> = ({
       {aboveDockSlot && <div className="pointer-events-auto">{aboveDockSlot}</div>}
 
       {showStandardPopover && activeTool && (
-        <div className="pointer-events-auto">
+        <div
+          className={`transition-opacity duration-150 ${
+            popoverDimmed ? 'pointer-events-none opacity-25' : 'pointer-events-auto opacity-100'
+          }`}
+        >
           <DockPopover
             title={activeTool.label}
             subtitle={popoverSubtitles?.[activeTool.id]}

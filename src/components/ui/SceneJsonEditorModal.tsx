@@ -60,8 +60,7 @@ const TREE_DARK_THEME: Theme = {
   styles: {
     container: {
       backgroundColor: 'transparent',
-      fontFamily:
-        'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+      fontFamily: 'var(--font-mono)',
       fontSize: '12.5px',
       color: '#e2e8f0',
     },
@@ -120,8 +119,7 @@ const CODEMIRROR_DARK_THEME = EditorView.theme(
     },
     '.cm-scroller': {
       overflow: 'auto',
-      fontFamily:
-        'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+      fontFamily: 'var(--font-mono)',
       lineHeight: '1.5',
     },
     '.cm-content': {

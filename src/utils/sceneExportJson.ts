@@ -537,6 +537,7 @@ export function serializeCatastropheLabScene(input: CatastropheSceneExportInput)
       equations: (input.matrixEquations ?? []).map((eq) => ({
         id: eq.id,
         name: eq.name,
+        ...(eq.glyph ? { glyph: eq.glyph } : {}),
         visible: eq.visible,
         algebra: eq.algebra,
         color: eq.color,
@@ -1474,9 +1475,12 @@ export function parseCatastropheLabSceneJson(json: string): ParsedCatastropheLab
           ? clampRange(rawClip, 0.5, 16)
           : 3.2;
 
+    const rawGlyph =
+      typeof rec.glyph === 'string' && rec.glyph.trim() ? rec.glyph.trim().slice(0, 4) : undefined;
     matrixEquations.push({
       id: typeof rec.id === 'string' && rec.id.trim() ? rec.id : `eq-import-${i + 1}`,
       name: typeof rec.name === 'string' && rec.name.trim() ? rec.name : `Eq ${i + 1}`,
+      ...(rawGlyph ? { glyph: rawGlyph } : {}),
       visible: typeof rec.visible === 'boolean' ? rec.visible : true,
       algebra,
       color:
