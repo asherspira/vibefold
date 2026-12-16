@@ -16,6 +16,7 @@ import {
   Grid,
   Hand,
   Layers,
+  MapPin,
   MoveUpRight,
   Pause,
   Pipette,
@@ -86,6 +87,11 @@ import {
   type CatastropheMetricState,
 } from '../utils/catastropheMetric';
 import type { CatastropheThemeColors } from '../utils/paletteTheme';
+import {
+  CatastropheEquationsSection,
+  type CatastropheEquationsSectionProps,
+} from './CatastropheEquationsSection';
+import type { ParticleForceSource } from '../utils/catastropheEquations';
 
 export interface CatastropheLayersState {
   cartesianGrid: boolean;
@@ -159,6 +165,13 @@ interface CatastrophePanelProps {
   onOpenJsonEditor: () => void;
   onOpenVectorExport: () => void;
   onToggleUi: () => void;
+  /** 3×3 View Projection Matrix, shared parameter sliders, and placed 3×3 Matrix Equations. */
+  equationsProps: Omit<
+    CatastropheEquationsSectionProps,
+    'controlCenter' | 'interactionMode' | 'onChangeInteractionMode'
+  >;
+  particleForceSource: ParticleForceSource;
+  onChangeParticleForceSource: (source: ParticleForceSource) => void;
 }
 
 function ArrowheadPreviewSvg({
@@ -624,6 +637,9 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   onOpenJsonEditor,
   onOpenVectorExport,
   onToggleUi,
+  equationsProps,
+  particleForceSource,
+  onChangeParticleForceSource,
 }) => {
   const isMetricMode = metricState.solverMode === 'metric';
   const activeMetricPreset = getMetricPresetMeta(metricState.metricPreset);
@@ -1174,17 +1190,17 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           </span>
         </div>
 
-        {/* Control-plane tools: pan, fire, brush, sheet probe */}
-        <div className="grid grid-cols-4 gap-1">
+        {/* Control-plane tools: pan, fire, brush, sheet probe, place equation */}
+        <div className="grid grid-cols-5 gap-1">
           <button
             type="button"
             onClick={() => onChangeInteractionMode('pan')}
-            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            className={`flex items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 py-1 text-[9.5px] font-medium transition ${
               interactionMode === 'pan'
                 ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
                 : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
             }`}
-            title="Drag viewport to pan around the anchored chart frame"
+            title="Drag viewport to pan, or drag any equation origin reticle"
           >
             <Hand className="h-3 w-3 shrink-0" />
             <span>Pan</span>
@@ -1192,7 +1208,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           <button
             type="button"
             onClick={() => onChangeInteractionMode('fire')}
-            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            className={`flex items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 py-1 text-[9.5px] font-medium transition ${
               interactionMode === 'fire'
                 ? 'border-amber-400/90 bg-amber-950/60 text-amber-100'
                 : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
@@ -1205,7 +1221,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           <button
             type="button"
             onClick={() => onChangeInteractionMode('brush')}
-            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium transition ${
+            className={`flex items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 py-1 text-[9.5px] font-medium transition ${
               interactionMode === 'brush'
                 ? 'border-pink-400/90 bg-pink-950/60 text-pink-100'
                 : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
@@ -1218,7 +1234,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           <button
             type="button"
             onClick={() => onChangeInteractionMode('probe')}
-            className={`flex items-center justify-center gap-1 whitespace-nowrap rounded border px-1 py-1 text-[10px] font-medium transition ${
+            className={`flex items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 py-1 text-[9.5px] font-medium transition ${
               interactionMode === 'probe'
                 ? 'border-fuchsia-400/90 bg-fuchsia-950/60 text-fuchsia-100'
                 : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
@@ -1227,6 +1243,19 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
           >
             <Pipette className="h-3 w-3 shrink-0" />
             <span>Probe</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeInteractionMode('place-equation')}
+            className={`flex items-center justify-center gap-0.5 whitespace-nowrap rounded border px-1 py-1 text-[9.5px] font-medium transition ${
+              interactionMode === 'place-equation'
+                ? 'border-emerald-400/90 bg-emerald-950/60 text-emerald-100'
+                : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Click anywhere on the canvas to place a new 3×3 matrix equation with its own origin"
+          >
+            <MapPin className="h-3 w-3 shrink-0" />
+            <span>Eq</span>
           </button>
         </div>
 
@@ -1463,9 +1492,44 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
             onChange={onChangeParticleDamping}
           />
         </div>
+
+        {/* Particle force source when Matrix Equations coexist with SDF shapes */}
+        <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+          <span className="font-medium text-slate-400">Field Source</span>
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                { id: 'combined', label: 'Both' },
+                { id: 'sdf-only', label: 'SDF' },
+                { id: 'equations-only', label: 'Eqs' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onChangeParticleForceSource(opt.id)}
+                className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[9px] font-medium transition ${
+                  particleForceSource === opt.id
+                    ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
+                    : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
         </>
       )}
+
+      {/* 3×3 View Projection Matrix, Auto-Detected Parameters & Placed 3×3 Matrix Equations */}
+      <CatastropheEquationsSection
+        {...equationsProps}
+        controlCenter={controlCenter}
+        interactionMode={interactionMode}
+        onChangeInteractionMode={onChangeInteractionMode}
+      />
 
       {/* Visual Layers */}
       <div className="flex flex-col gap-1.5 border-t border-slate-800/90 pt-2.5">
@@ -2208,15 +2272,17 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
 
       {/* Footer note */}
       <p className="border-t border-slate-800/80 pt-2 font-mono text-[9px] leading-relaxed text-slate-500 tabular-nums">
-        {isMetricMode
-          ? 'Drag viewport to pan · Hover for live g_ij / J / R telemetry'
-          : interactionMode === 'brush'
-            ? 'Drag to groom target vectors'
-            : interactionMode === 'fire'
-              ? 'Click to drop · Drag to launch'
-              : interactionMode === 'probe'
-                ? 'Drag to read each sheet’s vector'
-                : 'Drag viewport to pan'}{' '}
+        {interactionMode === 'place-equation'
+          ? 'Click canvas to place a 3×3 matrix equation origin'
+          : isMetricMode
+            ? 'Drag viewport to pan · Drag equation origins · Hover for live telemetry'
+            : interactionMode === 'brush'
+              ? 'Drag to groom target vectors'
+              : interactionMode === 'fire'
+                ? 'Click to drop · Drag to launch'
+                : interactionMode === 'probe'
+                  ? 'Drag to read each sheet’s vector'
+                  : 'Drag viewport to pan · Drag equation origins'}{' '}
         · Scroll to zoom · Center (
         {formatAxisValue(
           simToReal(controlCenter[0], DEFAULT_CALIBRATION_SPAN, axisDomains.x),

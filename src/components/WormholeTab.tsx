@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
+  CircleDot,
   Clapperboard,
   Compass,
   Eye,
@@ -107,6 +108,38 @@ import {
   type MathTelemetrySample,
 } from '../utils/catastropheMetric';
 import {
+  IDENTITY_MAT3,
+  MATRIX_EQUATION_PRESETS,
+  VIEW_PROJECTION_PRESETS,
+  cloneMatrix3x3Exprs,
+  compileViewProjection,
+  controlToScreenProjected,
+  createDefaultViewProjectionState,
+  createPlacedMatrixEquation,
+  evalMatrixEquationsField2D,
+  evaluateViewProjection,
+  getAlgebraBackend,
+  isIdentityMat3,
+  parameterValuesMap,
+  screenToControlProjected,
+  syncMathParameters,
+  type CompiledMatrix3x3,
+  type EvaluatedViewProjection,
+  type Mat3RowMajor,
+  type MathParameterDef,
+  type MatrixEquationPresetId,
+  type ParticleForceSource,
+  type PlacedMatrixEquation,
+  type ViewProjectionPresetId,
+  type ViewProjectionState,
+} from '../utils/catastropheEquations';
+import {
+  createEquationRenderCache,
+  hitTestEquationOrigin,
+  renderPlacedEquationsOverlay,
+  type EquationRenderCache,
+} from '../utils/catastropheEquationRenderer';
+import {
   DEFAULT_ISO_LAYER_VISIBILITY,
   ISO_GAP_CSS_PX,
   ISO_LAYERS,
@@ -153,10 +186,23 @@ import {
   SkyArrayManager,
 } from '../utils/wormholeSkyArray';
 import {
+  createWormholeParticleTrailsHandle,
   disposeOverlayGroup,
   pickMouthCageFromNdc,
   syncWormholeOverlayGroup,
+  syncWormholeParticleTrails,
 } from '../utils/wormholeOverlay3d';
+import {
+  MAX_EXPLORER_PARTICLES,
+  MAX_PARTICLE_UNIVERSE_BUCKETS,
+  packWormholeParticlesToFloatBuffers,
+  PARTICLE_TEXELS_PER_ROW,
+  spawnExplorerParticle,
+  spawnExplorerParticleVolley,
+  stepWormholeParticles3D,
+  type ExplorerParticleAimMode,
+  type WormholeParticle3D,
+} from '../utils/wormholeParticles3d';
 import { getSelectedMouthHighlight } from '../utils/explorerSelection';
 import {
   AdaptiveRenderScaleMonitor,
@@ -187,6 +233,7 @@ import { SystemCluster } from './explorer/SystemCluster';
 import {
   MultiverseDockPanel,
   NavigateDockPanel,
+  ParticlesDockPanel,
   RenderDockPanel,
   SkyDockPanel,
   ThroatDockPanel,
@@ -487,6 +534,19 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     id: 'A',
   });
   const [showOverlay3d, setShowOverlay3d] = useState(false);
+  const [showSelfMarker, setShowSelfMarker] = useState(true);
+
+  // 3D Wormhole Explorer rolling particles state
+  const [explorerParticleCount, setExplorerParticleCount] = useState(0);
+  const [explorerParticlesRunning, setExplorerParticlesRunning] = useState(true);
+  const [explorerShowTrails, setExplorerShowTrails] = useState(true);
+  const [explorerPlaceParticles, setExplorerPlaceParticles] = useState(false);
+  const [explorerParticleAimMode, setExplorerParticleAimMode] =
+    useState<ExplorerParticleAimMode>('nearest-mouth');
+  const [explorerThrowSpeed, setExplorerThrowSpeed] = useState(3.6);
+  const [explorerBallRadius, setExplorerBallRadius] = useState(0.16);
+  const [explorerSimSpeed, setExplorerSimSpeed] = useState(1.0);
+  const [explorerParticleDamping, setExplorerParticleDamping] = useState(0.0);
 
   // Shared single-popover slot across Dock tools & System Cluster, plus Animate popover & touch sticks
   const [activePopover, setActivePopover] = useState<string | null>(null);
@@ -571,6 +631,86 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const particlesRef = useRef<CatastropheParticle[]>([]);
   const particleBurstIndexRef = useRef<number>(0);
   const particleOverlayDirtyRef = useRef<boolean>(true);
+
+  // Spatial 3×3 Matrix Equations & Independent 3×3 2D View Projection Matrix state
+  const [viewProjection, setViewProjection] = useState<ViewProjectionState>(() =>
+    createDefaultViewProjectionState()
+  );
+  const [mathParameters, setMathParameters] = useState<MathParameterDef[]>([]);
+  const [matrixEquations, setMatrixEquations] = useState<PlacedMatrixEquation[]>([]);
+  const [selectedEquationId, setSelectedEquationId] = useState<string | null>(null);
+  const [particleForceSource, setParticleForceSource] =
+    useState<ParticleForceSource>('combined');
+
+  const compiledViewProjection = useMemo(
+    () => compileViewProjection(viewProjection.entries),
+    [viewProjection.entries]
+  );
+
+  const compiledEquationsMap = useMemo<Map<string, CompiledMatrix3x3>>(() => {
+    const map = new Map<string, CompiledMatrix3x3>();
+    for (const eq of matrixEquations) {
+      map.set(eq.id, getAlgebraBackend(eq.algebra).compileMatrix3x3(eq.matrix));
+    }
+    return map;
+  }, [matrixEquations]);
+
+  const mathParamValues = useMemo(
+    () => parameterValuesMap(mathParameters),
+    [mathParameters]
+  );
+
+  const lastValidViewProjRef = useRef<{ mat: Mat3RowMajor; inv: Mat3RowMajor }>({
+    mat: IDENTITY_MAT3,
+    inv: IDENTITY_MAT3,
+  });
+
+  const evaluatedViewProjection = useMemo<EvaluatedViewProjection>(() => {
+    const res = evaluateViewProjection(
+      compiledViewProjection,
+      mathParamValues,
+      lastValidViewProjRef.current.mat,
+      lastValidViewProjRef.current.inv
+    );
+    if (!res.hasErrors && !res.isSingular) {
+      lastValidViewProjRef.current = { mat: res.mat, inv: res.inv };
+    }
+    return res;
+  }, [compiledViewProjection, mathParamValues]);
+
+  // Auto-discover free parameter symbols (e.g. a, k, sx, sy) across the projection matrix and all placed equations
+  useEffect(() => {
+    const discovered = new Set<string>(compiledViewProjection.symbols);
+    for (const compiled of compiledEquationsMap.values()) {
+      for (const sym of compiled.symbols) {
+        discovered.add(sym);
+      }
+    }
+    setMathParameters((prev) => {
+      const next = syncMathParameters(prev, Array.from(discovered));
+      if (
+        next.length === prev.length &&
+        next.every((p, idx) => p.name === prev[idx].name)
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [compiledViewProjection, compiledEquationsMap]);
+
+  const viewProjectionRef = useRef<ViewProjectionState>(viewProjection);
+  const compiledViewProjRef = useRef<CompiledMatrix3x3>(compiledViewProjection);
+  const evaluatedViewProjRef = useRef<EvaluatedViewProjection>(evaluatedViewProjection);
+  const mathParametersRef = useRef<MathParameterDef[]>(mathParameters);
+  const mathParamValuesRef = useRef<Record<string, number>>(mathParamValues);
+  const mathParamAnimDirRef = useRef<Record<string, 1 | -1>>({});
+  const matrixEquationsRef = useRef<PlacedMatrixEquation[]>(matrixEquations);
+  const compiledEquationsRef = useRef<Map<string, CompiledMatrix3x3>>(compiledEquationsMap);
+  const selectedEquationIdRef = useRef<string | null>(selectedEquationId);
+  const particleForceSourceRef = useRef<ParticleForceSource>(particleForceSource);
+  const equationRenderCacheRef = useRef<EquationRenderCache>(createEquationRenderCache());
+  const placeEquationAtRef = useRef<(wx: number, wy: number) => void>(() => {});
+  const updateEquationOriginRef = useRef<(id: string, ox: number, oy: number) => void>(() => {});
 
   // Catastrophe Lab vector grooming brush & live inverse SDF solver state
   const [brushRadius, setBrushRadius] = useState<number>(1.35);
@@ -665,6 +805,19 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const overlapsRef = useRef(overlaps);
   const workspaceSelectionRef = useRef(workspaceSelection);
   const showOverlay3dRef = useRef(showOverlay3d);
+  const showSelfMarkerRef = useRef(showSelfMarker);
+  const explorerParticlesRef = useRef<WormholeParticle3D[]>([]);
+  const explorerParticlesRunningRef = useRef(explorerParticlesRunning);
+  const explorerShowTrailsRef = useRef(explorerShowTrails);
+  const explorerPlaceParticlesRef = useRef(explorerPlaceParticles);
+  const explorerParticleAimModeRef = useRef<ExplorerParticleAimMode>(explorerParticleAimMode);
+  const explorerThrowSpeedRef = useRef(explorerThrowSpeed);
+  const explorerBallRadiusRef = useRef(explorerBallRadius);
+  const explorerSimSpeedRef = useRef(explorerSimSpeed);
+  const explorerParticleDampingRef = useRef(explorerParticleDamping);
+  const throwSingleParticleRef = useRef<() => void>(() => {});
+  const throwVolleyParticlesRef = useRef<() => void>(() => {});
+  const clearExplorerParticlesRef = useRef<() => void>(() => {});
   const stepsRef = useRef(maxSteps);
   const maxCrossingsRef = useRef(maxCrossings);
   const diagnosticModeRef = useRef<0 | 1 | 2>(diagnosticMode);
@@ -691,6 +844,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
   const themeChanged = activeTheme !== activeThemeRef.current;
 
+  const viewProjChanged =
+    evaluatedViewProjection.mat !== evaluatedViewProjRef.current.mat ||
+    evaluatedViewProjection.inv !== evaluatedViewProjRef.current.inv;
+
+  const matrixEquationsChanged =
+    matrixEquations !== matrixEquationsRef.current ||
+    selectedEquationId !== selectedEquationIdRef.current ||
+    mathParamValues !== mathParamValuesRef.current;
+
   const shaderStateChanged =
     themeChanged ||
     appMode !== appModeRef.current ||
@@ -702,11 +864,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     controlGridDensity !== controlGridDensityRef.current ||
     catastropheLayers !== catastropheLayersRef.current ||
     arrowheadStyles !== arrowheadStylesRef.current ||
+    viewProjChanged ||
     graph !== graphRef.current ||
     overlaps !== overlapsRef.current ||
     maxSteps !== stepsRef.current ||
     maxCrossings !== maxCrossingsRef.current ||
     diagnosticMode !== diagnosticModeRef.current ||
+    showSelfMarker !== showSelfMarkerRef.current ||
+    explorerShowTrails !== explorerShowTrailsRef.current ||
     quality !== qualityRef.current ||
     room !== roomRef.current;
 
@@ -733,6 +898,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     arrowheadStyles !== arrowheadStylesRef.current ||
     catastropheInteractionMode !== catastropheInteractionModeRef.current ||
     selectedGeneratorId !== selectedGeneratorIdRef.current ||
+    viewProjChanged ||
+    matrixEquationsChanged ||
     mathHudOpen !== mathHudOpenRef.current ||
     mathCursorSticky !== mathCursorStickyRef.current ||
     paintedCellCount !== lastPaintedCellCountRef.current ||
@@ -740,7 +907,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
   const mathTelemetryStateChanged =
     mathHudOpen !== mathHudOpenRef.current ||
-    mathCursorSticky !== mathCursorStickyRef.current;
+    mathCursorSticky !== mathCursorStickyRef.current ||
+    matrixEquationsChanged;
 
   const shouldRedrawForOverlay3d =
     overlay3dChanged &&
@@ -765,6 +933,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   arrowheadStylesRef.current = arrowheadStyles;
   catastropheInteractionModeRef.current = catastropheInteractionMode;
   selectedGeneratorIdRef.current = selectedGeneratorId;
+  viewProjectionRef.current = viewProjection;
+  compiledViewProjRef.current = compiledViewProjection;
+  evaluatedViewProjRef.current = evaluatedViewProjection;
+  mathParametersRef.current = mathParameters;
+  mathParamValuesRef.current = mathParamValues;
+  matrixEquationsRef.current = matrixEquations;
+  compiledEquationsRef.current = compiledEquationsMap;
+  selectedEquationIdRef.current = selectedEquationId;
+  particleForceSourceRef.current = particleForceSource;
   particlesRunningRef.current = particlesRunning;
   particleSpeedRef.current = particleSpeed;
   particleDampingRef.current = particleDamping;
@@ -777,6 +954,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   overlapsRef.current = overlaps;
   workspaceSelectionRef.current = workspaceSelection;
   showOverlay3dRef.current = showOverlay3d;
+  showSelfMarkerRef.current = showSelfMarker;
+  explorerParticlesRunningRef.current = explorerParticlesRunning;
+  explorerShowTrailsRef.current = explorerShowTrails;
+  explorerPlaceParticlesRef.current = explorerPlaceParticles;
+  explorerParticleAimModeRef.current = explorerParticleAimMode;
+  explorerThrowSpeedRef.current = explorerThrowSpeed;
+  explorerBallRadiusRef.current = explorerBallRadius;
+  explorerSimSpeedRef.current = explorerSimSpeed;
+  explorerParticleDampingRef.current = explorerParticleDamping;
   stepsRef.current = maxSteps;
   maxCrossingsRef.current = maxCrossings;
   diagnosticModeRef.current = diagnosticMode;
@@ -943,6 +1129,22 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       packedGraph.gridOverrideHeight
     );
 
+    let packedParticles = packWormholeParticlesToFloatBuffers(explorerParticlesRef.current);
+    const particleDataTex = createFloatTableTexture(
+      packedParticles.data,
+      PARTICLE_TEXELS_PER_ROW,
+      MAX_EXPLORER_PARTICLES
+    );
+    const particleUniRangeVecs = Array.from(
+      { length: MAX_PARTICLE_UNIVERSE_BUCKETS },
+      () => new THREE.Vector2(0, 0)
+    );
+    const particleUniBoundVecs = Array.from(
+      { length: MAX_PARTICLE_UNIVERSE_BUCKETS },
+      () => new THREE.Vector4(0, 0, 0, 0)
+    );
+    let lastPackedParticleCount = -1;
+
     const uniforms = {
       uResolution: { value: new THREE.Vector2(1, 1) },
       uCameraPos: { value: new THREE.Vector3() },
@@ -953,6 +1155,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uAppMode: { value: 0 },
       uOrthoScale: { value: 4.0 },
       uControlCenter: { value: new THREE.Vector2(0, 0) },
+      uViewProjInv: { value: new THREE.Matrix3() },
       uControlGridDensity: { value: 1.5 },
       uCatastropheLayers: { value: new THREE.Vector4(1, 1, 1, 1) },
       uArrowHeadStyles: {
@@ -976,6 +1179,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uSkyArray: { value: skyArrayManager.getTexture() },
       uThemePal: { value: createThemePalVecs() },
       uThemeIsDark: { value: activeThemeRef.current.isDark ? 1.0 : 0.0 },
+      uShowSelfMarker: { value: showSelfMarkerRef.current ? 1.0 : 0.0 },
+      uParticleCount: { value: 0 },
+      uParticleData: { value: particleDataTex },
+      uParticleUniRange: { value: particleUniRangeVecs },
+      uParticleUniBound: { value: particleUniBoundVecs },
     };
 
     const extractActiveShapeIds = (g: MultiverseGraph): number[] =>
@@ -1085,10 +1293,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     isoQuad.frustumCulled = false;
     isoScene.add(isoQuad);
 
-    // Optional translucent 3D wireframe placement overlay rendered over the quad
+    // Optional translucent 3D wireframe placement overlay + 3D rolling particle trails
     const overlayScene = new THREE.Scene();
     const overlayGroup = new THREE.Group();
     overlayScene.add(overlayGroup);
+    const particleTrailsHandle = createWormholeParticleTrailsHandle();
+    overlayScene.add(particleTrailsHandle.lines);
 
     const viewCamera = new THREE.PerspectiveCamera(60, 1, 0.01, 500);
     viewCamera.position.set(0, 0, -0.15);
@@ -1174,6 +1384,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       offsetY: number;
     } | null = null;
     let hoveredGeneratorId: string | null = null;
+    let equationDragState: {
+      pointerId: number;
+      equationId: string;
+      offsetX: number;
+      offsetY: number;
+    } | null = null;
+    let hoveredEquationId: string | null = null;
 
     const clientToControlWorld = (clientX: number, clientY: number): [number, number] | null => {
       const rect = container.getBoundingClientRect();
@@ -1187,12 +1404,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         lx = hit.x;
         ly = hit.yTop;
       }
-      const scale = orthoScaleRef.current;
-      const [cx, cy] = controlCenterRef.current;
-      return [
-        cx + ((lx - w * 0.5) / (h * 0.5)) * scale,
-        cy - ((ly - h * 0.5) / (h * 0.5)) * scale,
-      ];
+      return screenToControlProjected(
+        lx,
+        ly,
+        w,
+        h,
+        controlCenterRef.current,
+        orthoScaleRef.current,
+        evaluatedViewProjRef.current.inv
+      );
     };
 
     const hitTestGenerator = (clientX: number, clientY: number): WormholeEdge | null => {
@@ -1221,7 +1441,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const lx = clientX - rect.left;
       const ly = clientY - rect.top;
       const scale = orthoScaleRef.current;
-      const [cx, cy] = controlCenterRef.current;
+      const center = controlCenterRef.current;
+      const viewProj = evaluatedViewProjRef.current.mat;
       const pxPerUnit = (h * 0.5) / Math.max(scale, 1e-4);
 
       const gens = catastropheGraphRef.current.wormholes;
@@ -1230,8 +1451,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       for (let i = 0; i < gens.length; i++) {
         const gen = gens[i];
-        const gx = w * 0.5 + (gen.mouthA.position[0] - cx) * pxPerUnit;
-        const gy = h * 0.5 - (gen.mouthA.position[1] - cy) * pxPerUnit;
+        const pt = controlToScreenProjected(
+          gen.mouthA.position[0],
+          gen.mouthA.position[1],
+          w,
+          h,
+          center,
+          scale,
+          viewProj
+        );
+        if (!pt) continue;
+        const [gx, gy] = pt;
         const dPx = Math.hypot(lx - gx, ly - gy);
         const footprintR = gen.radius * Math.max(gen.scale[0], gen.scale[1]) * 0.52 * pxPerUnit;
         const hitR = Math.max(18, Math.min(40, footprintR));
@@ -1251,19 +1481,42 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       return bestGen;
     };
 
+    const hitTestEquation = (clientX: number, clientY: number): PlacedMatrixEquation | null => {
+      if (catastropheIsoRef.current || matrixEquationsRef.current.length === 0) return null;
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(rect.width, 1);
+      const h = Math.max(rect.height, 1);
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      return hitTestEquationOrigin(
+        lx,
+        ly,
+        matrixEquationsRef.current,
+        selectedEquationIdRef.current,
+        w,
+        h,
+        controlCenterRef.current,
+        orthoScaleRef.current,
+        evaluatedViewProjRef.current.mat,
+        17
+      );
+    };
+
     const getTelemetryHexScreenPos = (): [number, number] | null => {
       if (!mathHudOpenRef.current) return null;
       const w = Math.max(container.clientWidth, 1);
       const h = Math.max(container.clientHeight, 1);
       if (appModeRef.current === 'catastrophe') {
         if (catastropheIsoRef.current) return null;
-        const scale = Math.max(orthoScaleRef.current, 0.25);
-        const [cx, cy] = controlCenterRef.current;
-        const pxPerUnit = (h * 0.5) / scale;
-        return [
-          w * 0.5 + (telemetryWorldRef.current[0] - cx) * pxPerUnit,
-          h * 0.5 - (telemetryWorldRef.current[1] - cy) * pxPerUnit,
-        ];
+        return controlToScreenProjected(
+          telemetryWorldRef.current[0],
+          telemetryWorldRef.current[1],
+          w,
+          h,
+          controlCenterRef.current,
+          Math.max(orthoScaleRef.current, 0.25),
+          evaluatedViewProjRef.current.mat
+        );
       }
       return [
         (telemetryNdcRef.current[0] * 0.5 + 0.5) * w,
@@ -1293,23 +1546,61 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (!mathHudOpenRef.current) return;
       if (appModeRef.current === 'catastrophe') {
         const [wx, wy] = telemetryWorldRef.current;
-        if (metricStateRef.current.solverMode === 'metric') {
-          setMathTelemetry(
-            evalMetricTelemetry(metricStateRef.current, wx, wy, axisDomainsRef.current)
-          );
-        } else {
-          setMathTelemetry(
-            evalSdfJacobianTelemetry(
-              catastropheGraphRef.current,
-              wx,
-              wy,
-              orthoScaleRef.current,
-              axisDomainsRef.current,
-              Math.min(stepsRef.current, 96),
-              maxCrossingsRef.current
-            )
-          );
+        const baseSample: MathTelemetrySample =
+          metricStateRef.current.solverMode === 'metric'
+            ? evalMetricTelemetry(metricStateRef.current, wx, wy, axisDomainsRef.current)
+            : evalSdfJacobianTelemetry(
+                catastropheGraphRef.current,
+                wx,
+                wy,
+                orthoScaleRef.current,
+                axisDomainsRef.current,
+                Math.min(stepsRef.current, 96),
+                maxCrossingsRef.current
+              );
+
+        // Attach active/nearest visible placed 3×3 matrix equation sample if present
+        const visibleEqs = matrixEquationsRef.current.filter((e) => e.visible);
+        if (visibleEqs.length > 0) {
+          let activeEq =
+            visibleEqs.find((e) => e.id === selectedEquationIdRef.current) ?? null;
+          if (!activeEq) {
+            let bestDist = Infinity;
+            for (const eq of visibleEqs) {
+              const d = Math.hypot(wx - eq.origin[0], wy - eq.origin[1]);
+              if (d < bestDist) {
+                bestDist = d;
+                activeEq = eq;
+              }
+            }
+          }
+          if (activeEq) {
+            const compiled = compiledEquationsRef.current.get(activeEq.id);
+            if (compiled && !compiled.hasErrors) {
+              const lx = wx - activeEq.origin[0];
+              const ly = wy - activeEq.origin[1];
+              const eqSample = getAlgebraBackend(activeEq.algebra).evalSample(
+                compiled,
+                lx,
+                ly,
+                mathParamValuesRef.current,
+                activeEq.layers.warpStrength
+              );
+              baseSample.matrixEquation = {
+                name: activeEq.name,
+                color: activeEq.color,
+                localCoords: [lx, ly],
+                vector: [eqSample.vx, eqSample.vy],
+                homogeneousW: eqSample.w,
+                originDistance: eqSample.originDistance,
+                detJ: eqSample.detJ,
+                warpDetJ: eqSample.warpDetJ,
+              };
+            }
+          }
         }
+
+        setMathTelemetry(baseSample);
         return;
       }
       const rect = renderer.domElement.getBoundingClientRect();
@@ -1417,9 +1708,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (appModeRef.current !== 'catastrophe') {
-        // In 3D Explorer: record pointer-down so a quick non-orbit tap selects a 3D mouth cage
-        // (when 3D Guides are on) or repositions the pinned telemetry hex.
-        if ((mathHudOpenRef.current && mathCursorStickyRef.current) || showOverlay3dRef.current) {
+        // In 3D Explorer: record pointer-down so a quick non-orbit tap places a 3D rolling
+        // particle, selects a 3D mouth cage (when 3D Guides are on), or repositions the sticky hex.
+        if (
+          explorerPlaceParticlesRef.current ||
+          (mathHudOpenRef.current && mathCursorStickyRef.current) ||
+          showOverlay3dRef.current
+        ) {
           explorerClickStart = {
             pointerId: event.pointerId,
             x: event.clientX,
@@ -1432,6 +1727,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       const isSdfPipeline = metricStateRef.current.solverMode === 'sdf';
+
+      // Place Equation tool: click anywhere on the canvas to drop a new 3×3 matrix equation origin
+      if (catastropheInteractionModeRef.current === 'place-equation') {
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const wx = clamp(world[0], -14, 14);
+        const wy = clamp(world[1], -14, 14);
+        placeEquationAtRef.current(wx, wy);
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
 
       if (isSdfPipeline && catastropheInteractionModeRef.current === 'probe') {
         probePointerId = event.pointerId;
@@ -1481,6 +1787,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         renderer.domElement.setPointerCapture(event.pointerId);
         particleOverlayDirtyRef.current = true;
         return;
+      }
+
+      // In Pan mode (both SDF & Metric): clicking a placed matrix equation origin selects & drags it
+      if (catastropheInteractionModeRef.current === 'pan') {
+        const hitEq = hitTestEquation(event.clientX, event.clientY);
+        if (hitEq) {
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (!world) return;
+          const [wx, wy] = world;
+          selectedEquationIdRef.current = hitEq.id;
+          setSelectedEquationId(hitEq.id);
+          hoveredEquationId = hitEq.id;
+          equationDragState = {
+            pointerId: event.pointerId,
+            equationId: hitEq.id,
+            offsetX: hitEq.origin[0] - wx,
+            offsetY: hitEq.origin[1] - wy,
+          };
+          renderer.domElement.style.cursor = 'grabbing';
+          renderer.domElement.setPointerCapture(event.pointerId);
+          particleOverlayDirtyRef.current = true;
+          return;
+        }
       }
 
       // In SDF Pan mode: clicking a fold generator handle selects & drags it directly
@@ -1688,6 +2017,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         particleOverlayDirtyRef.current = true;
       }
 
+      if (equationDragState && event.pointerId === equationDragState.pointerId) {
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const nx = clamp(world[0] + equationDragState.offsetX, -14, 14);
+        const ny = clamp(world[1] + equationDragState.offsetY, -14, 14);
+        updateEquationOriginRef.current(equationDragState.equationId, nx, ny);
+        particleOverlayDirtyRef.current = true;
+        const now = performance.now();
+        sampleCatastropheMathTelemetry(nx, ny, now, false);
+        return;
+      }
+
       if (isSdfPipeline && generatorDragState && event.pointerId === generatorDragState.pointerId) {
         const world = clientToControlWorld(event.clientX, event.clientY);
         if (!world) return;
@@ -1762,7 +2103,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         }
         let dx = 0;
         let dy = 0;
-        if (catastropheIsoRef.current && panAnchorWorld) {
+        if ((catastropheIsoRef.current || !isIdentityMat3(evaluatedViewProjRef.current.mat)) && panAnchorWorld) {
           const world = clientToControlWorld(event.clientX, event.clientY);
           if (!world) return;
           dx = panAnchorWorld[0] - world[0];
@@ -1796,24 +2137,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (overHex) {
-        if (hoveredGeneratorId !== null) {
+        if (hoveredGeneratorId !== null || hoveredEquationId !== null) {
           hoveredGeneratorId = null;
+          hoveredEquationId = null;
           particleOverlayDirtyRef.current = true;
         }
         renderer.domElement.style.cursor = 'grab';
-      } else if (isSdfPipeline && catastropheInteractionModeRef.current === 'pan') {
-        const hitGen = hitTestGenerator(event.clientX, event.clientY);
-        const nextHoverId = hitGen?.id ?? null;
-        if (nextHoverId !== hoveredGeneratorId) {
-          hoveredGeneratorId = nextHoverId;
-          renderer.domElement.style.cursor = nextHoverId ? 'grab' : '';
+      } else if (catastropheInteractionModeRef.current === 'pan') {
+        const hitEq = hitTestEquation(event.clientX, event.clientY);
+        const nextEqHoverId = hitEq?.id ?? null;
+        const hitGen = !hitEq && isSdfPipeline ? hitTestGenerator(event.clientX, event.clientY) : null;
+        const nextGenHoverId = hitGen?.id ?? null;
+        if (nextEqHoverId !== hoveredEquationId || nextGenHoverId !== hoveredGeneratorId) {
+          hoveredEquationId = nextEqHoverId;
+          hoveredGeneratorId = nextGenHoverId;
+          renderer.domElement.style.cursor = nextEqHoverId || nextGenHoverId ? 'grab' : '';
           particleOverlayDirtyRef.current = true;
-        } else if (!nextHoverId && renderer.domElement.style.cursor === 'grab') {
+        } else if (!nextEqHoverId && !nextGenHoverId && renderer.domElement.style.cursor === 'grab') {
           renderer.domElement.style.cursor = '';
         }
       } else {
-        if (hoveredGeneratorId !== null) {
+        if (hoveredGeneratorId !== null || hoveredEquationId !== null) {
           hoveredGeneratorId = null;
+          hoveredEquationId = null;
           particleOverlayDirtyRef.current = true;
         }
         if (renderer.domElement.style.cursor === 'grab') {
@@ -1852,6 +2198,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         brushHoverWorld = null;
         particleOverlayDirtyRef.current = true;
       }
+      if (hoveredEquationId !== null && !equationDragState) {
+        hoveredEquationId = null;
+        renderer.domElement.style.cursor = '';
+        particleOverlayDirtyRef.current = true;
+      }
       if (hoveredGeneratorId !== null && !generatorDragState) {
         hoveredGeneratorId = null;
         renderer.domElement.style.cursor = '';
@@ -1884,6 +2235,40 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         explorerClickStart = null;
         if (dist < 6 && appModeRef.current !== 'catastrophe') {
           const ndc = clientToExplorerNdc(event.clientX, event.clientY);
+          if (ndc && explorerPlaceParticlesRef.current) {
+            const aspect = (container.clientWidth || 1) / Math.max(container.clientHeight || 1, 1);
+            const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(viewCamera.fov * 0.5));
+            const rayVec = new THREE.Vector3(ndc[0] * aspect * tanHalfFov, ndc[1] * tanHalfFov, -1)
+              .normalize()
+              .applyQuaternion(viewCamera.quaternion);
+            const g = graphRef.current;
+            const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
+            const ball = spawnExplorerParticle(
+              g,
+              safeU,
+              [viewCamera.position.x, viewCamera.position.y, viewCamera.position.z],
+              [
+                viewCamera.quaternion.x,
+                viewCamera.quaternion.y,
+                viewCamera.quaternion.z,
+                viewCamera.quaternion.w,
+              ],
+              {
+                speed: explorerThrowSpeedRef.current,
+                radius: explorerBallRadiusRef.current,
+                aimMode: explorerParticleAimModeRef.current,
+                rayDirWorld: [rayVec.x, rayVec.y, rayVec.z],
+              }
+            );
+            const list = explorerParticlesRef.current;
+            list.push(ball);
+            if (list.length > MAX_EXPLORER_PARTICLES) {
+              list.splice(0, list.length - MAX_EXPLORER_PARTICLES);
+            }
+            setExplorerParticleCount(list.length);
+            dirtyRef.current = true;
+            return;
+          }
           if (ndc && showOverlay3dRef.current) {
             const g = graphRef.current;
             const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
@@ -1910,6 +2295,19 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         if (renderer.domElement.hasPointerCapture(event.pointerId)) {
           renderer.domElement.releasePointerCapture(event.pointerId);
         }
+        return;
+      }
+
+      if (equationDragState && event.pointerId === equationDragState.pointerId) {
+        equationDragState = null;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        const stillHoverEq = hitTestEquation(event.clientX, event.clientY);
+        hoveredEquationId = stillHoverEq?.id ?? null;
+        renderer.domElement.style.cursor = stillHoverEq ? 'grab' : '';
+        evaluateMathTelemetryAtCurrentHex();
+        particleOverlayDirtyRef.current = true;
         return;
       }
 
@@ -2095,6 +2493,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      if (k === 'b' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        throwSingleParticleRef.current();
+        return;
+      }
+
       if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' ', 'space', 'pageup', 'pagedown'].includes(k)) {
         e.preventDefault();
       }
@@ -2265,6 +2668,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let staticCacheTargetStyle = -1;
     let staticCacheTargetVersion = -1;
     let staticCacheThemeId = '';
+    let staticCacheViewProjKey = '';
 
     const renderParticleOverlay = () => {
       const pCanvas = particleCanvasRef.current;
@@ -2287,10 +2691,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      if (
-        appModeRef.current !== 'catastrophe' ||
-        metricStateRef.current.solverMode === 'metric'
-      ) {
+      if (appModeRef.current !== 'catastrophe') {
         drawTelemetryHexagon(ctx, width, height);
         ctx.restore();
         return;
@@ -2298,10 +2699,70 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       const scale = Math.max(orthoScaleRef.current, 0.25);
       const [cx, cy] = controlCenterRef.current;
+      const activeViewProj = evaluatedViewProjRef.current.mat;
+      const activeViewProjInv = evaluatedViewProjRef.current.inv;
+      const projIsIdentity = isIdentityMat3(activeViewProj);
+      const activeThemeNow = activeThemeRef.current;
+
+      if (metricStateRef.current.solverMode === 'metric') {
+        if (matrixEquationsRef.current.length > 0) {
+          renderPlacedEquationsOverlay({
+            ctx,
+            width,
+            height,
+            controlCenter: [cx, cy],
+            orthoScale: scale,
+            viewProj: activeViewProj,
+            viewProjInv: activeViewProjInv,
+            equations: matrixEquationsRef.current,
+            compiledMap: compiledEquationsRef.current,
+            params: mathParamValuesRef.current,
+            selectedEquationId: selectedEquationIdRef.current,
+            isDark: activeThemeNow.isDark,
+            interactiveDrag: Boolean(equationDragState || isPanningCatastrophe),
+            cache: equationRenderCacheRef.current,
+          });
+        }
+        drawTelemetryHexagon(ctx, width, height);
+        ctx.restore();
+        return;
+      }
+
       const halfW = width * 0.5;
       const halfH = height * 0.5;
       const toPxX = (wx: number) => halfW + ((wx - cx) / scale) * halfH;
       const toPxY = (wy: number) => halfH - ((wy - cy) / scale) * halfH;
+      const projPt = (wx: number, wy: number): [number, number] | null =>
+        projIsIdentity
+          ? [toPxX(wx), toPxY(wy)]
+          : controlToScreenProjected(wx, wy, width, height, [cx, cy], scale, activeViewProj);
+      const projDir = (
+        wx: number,
+        wy: number,
+        dx: number,
+        dy: number
+      ): [number, number] | null => {
+        const mag = Math.hypot(dx, dy);
+        if (mag < 1e-8) return null;
+        if (projIsIdentity) return [dx / mag, -dy / mag];
+        const eps = Math.max(scale * 0.008, 0.015);
+        const p0 = controlToScreenProjected(wx, wy, width, height, [cx, cy], scale, activeViewProj);
+        const p1 = controlToScreenProjected(
+          wx + (dx / mag) * eps,
+          wy + (dy / mag) * eps,
+          width,
+          height,
+          [cx, cy],
+          scale,
+          activeViewProj
+        );
+        if (!p0 || !p1) return null;
+        const sdx = p1[0] - p0[0];
+        const sdy = p1[1] - p0[1];
+        const smag = Math.hypot(sdx, sdy);
+        if (smag < 1e-6) return null;
+        return [sdx / smag, sdy / smag];
+      };
       const pxPerUnit = halfH / scale;
       const dom = axisDomainsRef.current;
       const ahStyles = arrowheadStylesRef.current;
@@ -2310,7 +2771,6 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const activeForceGraph = catastropheGraphRef.current;
       const targetGridVersion = targetGridVersionRef.current;
 
-      const activeThemeNow = activeThemeRef.current;
       const o2d = activeThemeNow.catastrophe.overlay2d;
       const themeRegimeParticles = o2d.regimeParticles;
       const getThemedRegimeParticle = (universeIdx: number) =>
@@ -2319,8 +2779,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             themeRegimeParticles.length
         ];
 
+      const viewProjKey = projIsIdentity
+        ? 'I'
+        : activeViewProj.map((v) => v.toFixed(4)).join(',');
+
       const staticCacheDirty =
         staticCacheThemeId !== activeThemeNow.id ||
+        staticCacheViewProjKey !== viewProjKey ||
         staticCacheWidth !== targetW ||
         staticCacheHeight !== targetH ||
         staticCacheDpr !== dpr ||
@@ -2355,7 +2820,45 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           const boxW = boxRight - boxLeft;
           const boxH = boxBottom - boxTop;
 
-          if (
+          if (showCalcBoundary && !projIsIdentity) {
+            const pTL = projPt(WORLD_ANCHOR_MIN, WORLD_ANCHOR_MAX);
+            const pTR = projPt(WORLD_ANCHOR_MAX, WORLD_ANCHOR_MAX);
+            const pBR = projPt(WORLD_ANCHOR_MAX, WORLD_ANCHOR_MIN);
+            const pBL = projPt(WORLD_ANCHOR_MIN, WORLD_ANCHOR_MIN);
+            if (pTL && pTR && pBR && pBL) {
+              sctx.save();
+              sctx.strokeStyle = o2d.calcBorder;
+              sctx.lineWidth = 1.25;
+              sctx.setLineDash([6, 5]);
+              sctx.beginPath();
+              sctx.moveTo(pTL[0], pTL[1]);
+              sctx.lineTo(pTR[0], pTR[1]);
+              sctx.lineTo(pBR[0], pBR[1]);
+              sctx.lineTo(pBL[0], pBL[1]);
+              sctx.closePath();
+              sctx.stroke();
+
+              const oxL = projPt(WORLD_ANCHOR_MIN, 0);
+              const oxR = projPt(WORLD_ANCHOR_MAX, 0);
+              const oyB = projPt(0, WORLD_ANCHOR_MIN);
+              const oyT = projPt(0, WORLD_ANCHOR_MAX);
+              sctx.strokeStyle = o2d.calcOrigin;
+              sctx.lineWidth = 1;
+              sctx.setLineDash([3, 5]);
+              sctx.beginPath();
+              if (oxL && oxR) {
+                sctx.moveTo(oxL[0], oxL[1]);
+                sctx.lineTo(oxR[0], oxR[1]);
+              }
+              if (oyB && oyT) {
+                sctx.moveTo(oyB[0], oyB[1]);
+                sctx.lineTo(oyT[0], oyT[1]);
+              }
+              sctx.stroke();
+              sctx.setLineDash([]);
+              sctx.restore();
+            }
+          } else if (
             showCalcBoundary &&
             boxRight > -40 &&
             boxLeft < width + 40 &&
@@ -2498,10 +3001,39 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             if (cachedForceMouths.length > 0) {
               const forceCell = Math.max(scale / 5.2, 0.22);
               const halfWorldW = (width / Math.max(height, 1)) * scale;
-              const minWx = cx - halfWorldW - forceCell;
-              const maxWx = cx + halfWorldW + forceCell;
-              const minWy = cy - scale - forceCell;
-              const maxWy = cy + scale + forceCell;
+              let minWx = cx - halfWorldW - forceCell;
+              let maxWx = cx + halfWorldW + forceCell;
+              let minWy = cy - scale - forceCell;
+              let maxWy = cy + scale + forceCell;
+              if (!projIsIdentity) {
+                minWx = Infinity;
+                maxWx = -Infinity;
+                minWy = Infinity;
+                maxWy = -Infinity;
+                for (let syi = 0; syi <= 2; syi++) {
+                  for (let sxi = 0; sxi <= 2; sxi++) {
+                    const wp = screenToControlProjected(
+                      (sxi / 2) * width,
+                      (syi / 2) * height,
+                      width,
+                      height,
+                      [cx, cy],
+                      scale,
+                      activeViewProjInv
+                    );
+                    if (!wp) continue;
+                    if (wp[0] < minWx) minWx = wp[0];
+                    if (wp[0] > maxWx) maxWx = wp[0];
+                    if (wp[1] < minWy) minWy = wp[1];
+                    if (wp[1] > maxWy) maxWy = wp[1];
+                  }
+                }
+                const maxSpan = Math.max(scale * 4.5, 14);
+                minWx = Number.isFinite(minWx) ? Math.max(cx - maxSpan, minWx - forceCell) : cx - halfWorldW;
+                maxWx = Number.isFinite(maxWx) ? Math.min(cx + maxSpan, maxWx + forceCell) : cx + halfWorldW;
+                minWy = Number.isFinite(minWy) ? Math.max(cy - maxSpan, minWy - forceCell) : cy - scale;
+                maxWy = Number.isFinite(maxWy) ? Math.min(cy + maxSpan, maxWy + forceCell) : cy + scale;
+              }
               const ixStart = Math.floor(minWx / forceCell);
               const ixEnd = Math.ceil(maxWx / forceCell);
               const iyStart = Math.floor(minWy / forceCell);
@@ -2516,22 +3048,22 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
               for (let ix = ixStart; ix <= ixEnd; ix++) {
                 const wx = (ix + 0.5) * forceCell;
-                const px = toPxX(wx);
-                if (px < -24 || px > width + 24) continue;
-
                 for (let iy = iyStart; iy <= iyEnd; iy++) {
                   const wy = (iy + 0.5) * forceCell;
-                  const py = toPxY(wy);
-                  if (py < -24 || py > height + 24) continue;
+                  const pt = projPt(wx, wy);
+                  if (!pt) continue;
+                  const [px, py] = pt;
+                  if (px < -24 || px > width + 24 || py < -24 || py > height + 24) continue;
 
                   const sample = evalCompiledMouths2D(cachedForceMouths, wx, wy);
                   const mag = Math.hypot(sample.ax, sample.ay);
                   if (mag < 0.08) continue;
 
+                  const dir = projDir(wx, wy, sample.ax, sample.ay);
+                  if (!dir) continue;
+                  const [ux, uy] = dir;
                   const norm = Math.min(1, mag / (mag + 3.2));
                   const lenPx = 7 + norm * (maxForcePx - 7);
-                  const ux = sample.ax / mag;
-                  const uy = -sample.ay / mag;
                   const halfLen = lenPx * 0.5;
                   const x0 = px - ux * halfLen;
                   const y0 = py - uy * halfLen;
@@ -2587,8 +3119,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           for (const cell of targetGrid.cells.values()) {
             if (cell.weight < 0.02) continue;
 
-            const px = toPxX(cell.x);
-            const py = toPxY(cell.y);
+            const pt = projPt(cell.x, cell.y);
+            if (!pt) continue;
+            const [px, py] = pt;
             if (px < -28 || px > width + 28 || py < -28 || py > height + 28) continue;
 
             const tvx = cell.vx;
@@ -2596,8 +3129,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             const mag = Math.hypot(tvx, tvy);
             if (mag < 1e-4) continue;
 
-            const ux = tvx / mag;
-            const uy = -tvy / mag; // +Y world is -Y canvas
+            const dir = projDir(cell.x, cell.y, tvx, tvy);
+            if (!dir) continue;
+            const [ux, uy] = dir;
             const lenPx = Math.min(maxArrowPx, 7 + mag * 4.4);
             const halfLen = lenPx * 0.5;
             const x0 = px - ux * halfLen;
@@ -2666,11 +3200,32 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           staticCacheTargetStyle = ahStyles.paintedTarget;
           staticCacheTargetVersion = targetGridVersion;
           staticCacheThemeId = activeThemeNow.id;
+          staticCacheViewProjKey = viewProjKey;
         }
       }
 
       if (staticOverlayCanvas.width > 0 && staticOverlayCanvas.height > 0) {
         ctx.drawImage(staticOverlayCanvas, 0, 0, width, height);
+      }
+
+      // 2.25. Isolated Color-Coded 3×3 Matrix Equation Overlays (SDF-style modulus bands, warped grids, folds, zeros, vectors, origin handles)
+      if (matrixEquationsRef.current.length > 0) {
+        renderPlacedEquationsOverlay({
+          ctx,
+          width,
+          height,
+          controlCenter: [cx, cy],
+          orthoScale: scale,
+          viewProj: activeViewProj,
+          viewProjInv: activeViewProjInv,
+          equations: matrixEquationsRef.current,
+          compiledMap: compiledEquationsRef.current,
+          params: mathParamValuesRef.current,
+          selectedEquationId: selectedEquationIdRef.current,
+          isDark: activeThemeNow.isDark,
+          interactiveDrag: Boolean(equationDragState || isPanningCatastrophe),
+          cache: equationRenderCacheRef.current,
+        });
       }
 
       // 2.5. Interactive Fold Generator Handles & Name Tags
@@ -2683,8 +3238,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
         for (let i = 0; i < generators.length; i++) {
           const gen = generators[i];
-          const gx = toPxX(gen.mouthA.position[0]);
-          const gy = toPxY(gen.mouthA.position[1]);
+          const genPt = projPt(gen.mouthA.position[0], gen.mouthA.position[1]);
+          if (!genPt) continue;
+          const [gx, gy] = genPt;
           if (gx < -80 || gx > width + 80 || gy < -60 || gy > height + 60) continue;
 
           const ft = gen.fieldType ?? 0;
@@ -2781,16 +3337,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             const [r, g, b] = getThemedRegimeParticle(curr.universeIdx).trailRgb;
             ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
             ctx.lineWidth = 1.1 + t * 1.45;
-            ctx.beginPath();
-            ctx.moveTo(toPxX(prev.x), toPxY(prev.y));
-            ctx.lineTo(toPxX(curr.x), toPxY(curr.y));
-            ctx.stroke();
+            const prevPt = projPt(prev.x, prev.y);
+            const currPt = projPt(curr.x, curr.y);
+            if (prevPt && currPt) {
+              ctx.beginPath();
+              ctx.moveTo(prevPt[0], prevPt[1]);
+              ctx.lineTo(currPt[0], currPt[1]);
+              ctx.stroke();
+            }
           }
         }
 
         // Draw crisp glowing particle head
-        const hx = toPxX(p.x);
-        const hy = toPxY(p.y);
+        const headPt = projPt(p.x, p.y);
+        if (!headPt) continue;
+        const [hx, hy] = headPt;
         if (hx < -32 || hx > width + 32 || hy < -32 || hy > height + 32) continue;
 
         const colors = getThemedRegimeParticle(p.universeIdx);
@@ -2822,10 +3383,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       // Draw active slingshot launch vector when user is dragging in Fire mode
       if (slingshotState) {
-        const sx = toPxX(slingshotState.startWorldX);
-        const sy = toPxY(slingshotState.startWorldY);
-        const ex = toPxX(slingshotState.curWorldX);
-        const ey = toPxY(slingshotState.curWorldY);
+        const sPt = projPt(slingshotState.startWorldX, slingshotState.startWorldY);
+        const ePt = projPt(slingshotState.curWorldX, slingshotState.curWorldY);
+        if (sPt && ePt) {
+        const [sx, sy] = sPt;
+        const [ex, ey] = ePt;
         const dxPx = ex - sx;
         const dyPx = ey - sy;
         const distPx = Math.hypot(dxPx, dyPx);
@@ -2896,12 +3458,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             ey - 6
           );
         }
+        }
       }
 
       // 4. Live Brush Cursor Overlay with Falloff Gradient Preview when Brush Field tool is active
       if (catastropheInteractionModeRef.current === 'brush' && brushHoverWorld) {
-        const bx = toPxX(brushHoverWorld[0]);
-        const by = toPxY(brushHoverWorld[1]);
+        const bPt = projPt(brushHoverWorld[0], brushHoverWorld[1]);
+        if (bPt) {
+        const [bx, by] = bPt;
         const rPx = Math.max(10, brushRadiusRef.current * pxPerUnit);
         const falloff = brushFalloffRef.current;
         const strength = brushStrengthRef.current;
@@ -2974,11 +3538,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ctx.fillText(badgeText, tagX, tagY);
 
         ctx.restore();
+        }
       }
 
       if (catastropheInteractionModeRef.current === 'probe' && probeWorld && probeSample) {
-        const px = toPxX(probeWorld[0]);
-        const py = toPxY(probeWorld[1]);
+        const pPt = projPt(probeWorld[0], probeWorld[1]);
+        if (pPt) {
+        const [px, py] = pPt;
         ctx.save();
         ctx.strokeStyle = o2d.probeStroke;
         ctx.lineWidth = 1.25;
@@ -3015,6 +3581,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           drawCanvasArrowhead(ctx, ex, ey, ux, uy, head, wing, probeStyle, colStr, lw);
         }
         ctx.restore();
+        }
       }
 
       drawTelemetryHexagon(ctx, width, height);
@@ -3286,11 +3853,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uniforms.uMaxSteps.value = clamp(Math.round(stepsRef.current), 20, 150);
       uniforms.uMaxCrossings.value = clamp(Math.round(maxCrossingsRef.current), 1, 16);
       uniforms.uDiagnosticMode.value = diagnosticModeRef.current;
+      uniforms.uShowSelfMarker.value = showSelfMarkerRef.current ? 1.0 : 0.0;
       uniforms.uAppMode.value = isCatastrophe ? 1 : 0;
       uniforms.uOrthoScale.value = orthoScaleRef.current;
       uniforms.uControlCenter.value.set(
         controlCenterRef.current[0],
         controlCenterRef.current[1]
+      );
+      const vpInv = evaluatedViewProjRef.current.inv;
+      uniforms.uViewProjInv.value.set(
+        vpInv[0],
+        vpInv[1],
+        vpInv[2],
+        vpInv[3],
+        vpInv[4],
+        vpInv[5],
+        vpInv[6],
+        vpInv[7],
+        vpInv[8]
       );
       uniforms.uControlGridDensity.value = controlGridDensityRef.current;
       const layersState = catastropheLayersRef.current;
@@ -3382,6 +3962,96 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uniforms.uUniverseCount.value = packedGraph.universeCount;
       uniforms.uMouthCount.value = packedGraph.mouthCount;
       uniforms.uSkyArray.value = skyArrayManager.getTexture();
+
+      // Pack active 3D rolling particles for Wormhole Explorer raymarching
+      const activeBalls = isCatastrophe ? [] : explorerParticlesRef.current;
+      if (activeBalls.length > 0 || lastPackedParticleCount !== 0) {
+        packedParticles = packWormholeParticlesToFloatBuffers(activeBalls, {
+          data: packedParticles.data,
+          universeRanges: packedParticles.universeRanges,
+          universeBounds: packedParticles.universeBounds,
+        });
+        uniforms.uParticleCount.value = packedParticles.count;
+        for (let u = 0; u < MAX_PARTICLE_UNIVERSE_BUCKETS; u++) {
+          particleUniRangeVecs[u].set(
+            packedParticles.universeRanges[u * 2],
+            packedParticles.universeRanges[u * 2 + 1]
+          );
+          particleUniBoundVecs[u].set(
+            packedParticles.universeBounds[u * 4 + 0],
+            packedParticles.universeBounds[u * 4 + 1],
+            packedParticles.universeBounds[u * 4 + 2],
+            packedParticles.universeBounds[u * 4 + 3]
+          );
+        }
+        if (packedParticles.count > 0) {
+          particleDataTex.needsUpdate = true;
+        }
+        lastPackedParticleCount = packedParticles.count;
+      }
+    };
+
+    throwSingleParticleRef.current = () => {
+      const g = graphRef.current;
+      const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
+      const ball = spawnExplorerParticle(
+        g,
+        safeU,
+        [viewCamera.position.x, viewCamera.position.y, viewCamera.position.z],
+        [
+          viewCamera.quaternion.x,
+          viewCamera.quaternion.y,
+          viewCamera.quaternion.z,
+          viewCamera.quaternion.w,
+        ],
+        {
+          speed: explorerThrowSpeedRef.current,
+          radius: explorerBallRadiusRef.current,
+          aimMode: explorerParticleAimModeRef.current,
+        }
+      );
+      const list = explorerParticlesRef.current;
+      list.push(ball);
+      if (list.length > MAX_EXPLORER_PARTICLES) {
+        list.splice(0, list.length - MAX_EXPLORER_PARTICLES);
+      }
+      setExplorerParticleCount(list.length);
+      dirtyRef.current = true;
+    };
+
+    throwVolleyParticlesRef.current = () => {
+      const g = graphRef.current;
+      const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
+      const volley = spawnExplorerParticleVolley(
+        g,
+        safeU,
+        [viewCamera.position.x, viewCamera.position.y, viewCamera.position.z],
+        [
+          viewCamera.quaternion.x,
+          viewCamera.quaternion.y,
+          viewCamera.quaternion.z,
+          viewCamera.quaternion.w,
+        ],
+        {
+          speed: explorerThrowSpeedRef.current,
+          radius: explorerBallRadiusRef.current,
+          aimMode: explorerParticleAimModeRef.current,
+        },
+        8
+      );
+      const list = explorerParticlesRef.current;
+      list.push(...volley);
+      if (list.length > MAX_EXPLORER_PARTICLES) {
+        list.splice(0, list.length - MAX_EXPLORER_PARTICLES);
+      }
+      setExplorerParticleCount(list.length);
+      dirtyRef.current = true;
+    };
+
+    clearExplorerParticlesRef.current = () => {
+      explorerParticlesRef.current = [];
+      setExplorerParticleCount(0);
+      dirtyRef.current = true;
     };
 
     const captureCurrentKeyframe = (): CameraKeyframe => {
@@ -3455,15 +4125,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
       renderer.clear();
       renderer.render(useIso ? isoScene : quadScene, quadCamera);
-      if (
-        includeOverlay &&
-        showOverlay3dRef.current &&
-        appModeRef.current === 'explorer'
-      ) {
-        if (overlayDirtyRef.current) {
+      if (includeOverlay && appModeRef.current === 'explorer') {
+        const g = graphRef.current;
+        const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
+        const showGuides = showOverlay3dRef.current;
+        overlayGroup.visible = showGuides;
+
+        if (showGuides && overlayDirtyRef.current) {
           const sel = workspaceSelectionRef.current;
-          const g = graphRef.current;
-          const safeU = clamp(roomRef.current, 0, Math.max(0, g.universes.length - 1));
           const tl = timelineRef.current;
           const cameraPathPolylines =
             tl.segments.length > 0 ? sampleTimelinePathInUniverse(tl, safeU, 24) : undefined;
@@ -3496,7 +4165,23 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           });
           overlayDirtyRef.current = false;
         }
-        renderer.render(overlayScene, viewCamera);
+
+        let hasParticleTrails = false;
+        if (explorerShowTrailsRef.current && explorerParticlesRef.current.length > 0) {
+          const vertCount = syncWormholeParticleTrails(
+            particleTrailsHandle,
+            explorerParticlesRef.current,
+            safeU,
+            activeThemeRef.current.isDark
+          );
+          hasParticleTrails = vertCount > 0;
+        } else {
+          particleTrailsHandle.lines.visible = false;
+        }
+
+        if (showGuides || hasParticleTrails) {
+          renderer.render(overlayScene, viewCamera);
+        }
       }
     };
 
@@ -3669,15 +4354,79 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           dirtyRef.current = true;
         }
 
+        // Step animated Desmos-style math parameters (for 3×3 View Projection & placed equations)
+        const currentMathParams = mathParametersRef.current;
+        if (currentMathParams.some((p) => p.animated)) {
+          let anyParamUpdated = false;
+          const nextParams = currentMathParams.map((p) => {
+            if (!p.animated) return p;
+            const span = Math.max(p.max - p.min, 1e-4);
+            const isFullCircle = span >= 6.15 && p.min <= -3.0 && p.max >= 3.0;
+            let dir: 1 | -1 = mathParamAnimDirRef.current[p.name] ?? 1;
+            let nextVal = p.value + dir * p.speed * deltaSeconds;
+            if (isFullCircle) {
+              if (nextVal > p.max) nextVal = p.min + ((nextVal - p.min) % span);
+              else if (nextVal < p.min) nextVal = p.max - ((p.min - nextVal) % span);
+            } else {
+              if (nextVal >= p.max) {
+                nextVal = p.max;
+                dir = -1;
+              } else if (nextVal <= p.min) {
+                nextVal = p.min;
+                dir = 1;
+              }
+              mathParamAnimDirRef.current[p.name] = dir;
+            }
+            anyParamUpdated = true;
+            return { ...p, value: nextVal };
+          });
+          if (anyParamUpdated) {
+            mathParametersRef.current = nextParams;
+            const nextValMap = parameterValuesMap(nextParams);
+            mathParamValuesRef.current = nextValMap;
+            const nextEval = evaluateViewProjection(
+              compiledViewProjRef.current,
+              nextValMap,
+              lastValidViewProjRef.current.mat,
+              lastValidViewProjRef.current.inv
+            );
+            if (!nextEval.hasErrors && !nextEval.isSingular) {
+              lastValidViewProjRef.current = { mat: nextEval.mat, inv: nextEval.inv };
+            }
+            evaluatedViewProjRef.current = nextEval;
+            dirtyRef.current = true;
+            particleOverlayDirtyRef.current = true;
+            telemetryDirtyRef.current = true;
+            if (time - lastSolverUiSync >= 45) {
+              lastSolverUiSync = time;
+              setMathParameters(nextParams);
+            }
+          }
+        }
+
         // Step lightweight CPU particles & redraw 2D trail overlay independently of shader dirty state
         const list = particlesRef.current;
         let particlesMoved = false;
         if (particlesRunningRef.current && list.length > 0) {
           const prevCount = list.length;
+          const forceSrc = particleForceSourceRef.current;
+          const useEqForce =
+            forceSrc !== 'sdf-only' && matrixEquationsRef.current.length > 0;
           stepCatastropheParticles(list, catastropheGraphRef.current, {
             dtSeconds: deltaSeconds,
             speedScale: particleSpeedRef.current,
             damping: particleDampingRef.current,
+            includeSdfField: forceSrc !== 'equations-only',
+            extraFieldAt: useEqForce
+              ? (px, py) =>
+                  evalMatrixEquationsField2D(
+                    matrixEquationsRef.current,
+                    compiledEquationsRef.current,
+                    mathParamValuesRef.current,
+                    px,
+                    py
+                  )
+              : undefined,
           });
           if (list.length !== prevCount) {
             setParticleCount(list.length);
@@ -3744,8 +4493,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const kbMoved = handleKeyboardInput(deltaSeconds);
         const moved = controls.update();
         transitIfInside();
+
+        let explorerBallsMoved = false;
+        const ballList = explorerParticlesRef.current;
+        if (explorerParticlesRunningRef.current && ballList.length > 0) {
+          const prevBallCount = ballList.length;
+          stepWormholeParticles3D(ballList, graphRef.current, {
+            dtSeconds: deltaSeconds,
+            speedScale: explorerSimSpeedRef.current,
+            damping: explorerParticleDampingRef.current,
+          });
+          if (ballList.length !== prevBallCount) {
+            setExplorerParticleCount(ballList.length);
+          }
+          explorerBallsMoved = true;
+        }
+
         const needsStartupProbe = perfMonitorRef.current.needsStartupProbeFrame();
-        if (!moved && !kbMoved && !dirtyRef.current && !needsStartupProbe) {
+        if (!moved && !kbMoved && !explorerBallsMoved && !dirtyRef.current && !needsStartupProbe) {
           if (mathHudOpenRef.current && telemetryDirtyRef.current) {
             lastMathHudUpdate = time;
             telemetryDirtyRef.current = false;
@@ -4002,9 +4767,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       isoTarget.dispose();
       quad.geometry.dispose();
       disposeOverlayGroup(overlayGroup);
+      particleTrailsHandle.dispose();
       universeDataTex.dispose();
       mouthDataTex.dispose();
       gridOverrideTex.dispose();
+      particleDataTex.dispose();
       skyArrayManager.dispose();
       for (const url of objectUrls.values()) {
         URL.revokeObjectURL(url);
@@ -4115,6 +4882,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setQuality(DEFAULT_QUALITY);
     roomRef.current = 0;
     setRoom(0);
+    clearExplorerParticlesRef.current();
+    setExplorerPlaceParticles(false);
     overlayDirtyRef.current = true;
     centerDirectRef.current();
   };
@@ -4522,8 +5291,190 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setCatastropheReadout(null);
     setSolverFitError(null);
     setSolverEvaluations(0);
+    setViewProjection(createDefaultViewProjectionState());
+    setMatrixEquations([]);
+    setSelectedEquationId(null);
+    setMathParameters([]);
+    setParticleForceSource('combined');
     particleOverlayDirtyRef.current = true;
     dirtyRef.current = true;
+  };
+
+  // Spatial 3×3 Matrix Equation & View Projection handlers
+  const handleChangeViewProjection = (next: ViewProjectionState) => {
+    setViewProjection(next);
+    dirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleSelectViewProjectionPreset = (preset: Exclude<ViewProjectionPresetId, 'custom'>) => {
+    const meta = VIEW_PROJECTION_PRESETS.find((p) => p.id === preset);
+    if (!meta) return;
+    setViewProjection({
+      preset: meta.id,
+      entries: cloneMatrix3x3Exprs(meta.entries),
+    });
+    if (meta.defaultParams) {
+      const defaults = meta.defaultParams;
+      setMathParameters((prev) => {
+        const compiled = compileViewProjection(meta.entries);
+        const discovered = new Set<string>(compiled.symbols);
+        for (const c of compiledEquationsRef.current.values()) {
+          for (const s of c.symbols) discovered.add(s);
+        }
+        return syncMathParameters(prev, Array.from(discovered), defaults).map((p) =>
+          p.name in defaults ? { ...p, value: defaults[p.name] } : p
+        );
+      });
+    }
+    dirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleChangeMathParameter = (name: string, patch: Partial<MathParameterDef>) => {
+    setMathParameters((prev) =>
+      prev.map((p) => (p.name === name ? { ...p, ...patch } : p))
+    );
+    dirtyRef.current = true;
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleAddEquationAt = (
+    presetId: MatrixEquationPresetId = 'vortex',
+    origin?: readonly [number, number]
+  ) => {
+    const presetMeta = MATRIX_EQUATION_PRESETS.find((p) => p.id === presetId);
+    const o = origin ?? controlCenterRef.current;
+    const created = createPlacedMatrixEquation(
+      matrixEquationsRef.current.length,
+      [o[0], o[1]],
+      presetId
+    );
+    setMatrixEquations((prev) => {
+      const next = [...prev, created];
+      matrixEquationsRef.current = next;
+      return next;
+    });
+    selectedEquationIdRef.current = created.id;
+    setSelectedEquationId(created.id);
+    if (presetMeta?.defaultParams) {
+      const defaults = presetMeta.defaultParams;
+      setMathParameters((prev) => {
+        const compiled = getAlgebraBackend(created.algebra).compileMatrix3x3(created.matrix);
+        const discovered = new Set<string>(compiledViewProjRef.current.symbols);
+        for (const c of compiledEquationsRef.current.values()) {
+          for (const s of c.symbols) discovered.add(s);
+        }
+        for (const s of compiled.symbols) discovered.add(s);
+        return syncMathParameters(prev, Array.from(discovered), defaults);
+      });
+    }
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  placeEquationAtRef.current = (wx: number, wy: number) => {
+    handleAddEquationAt('vortex', [wx, wy]);
+  };
+
+  updateEquationOriginRef.current = (id: string, ox: number, oy: number) => {
+    setMatrixEquations((prev) => {
+      const next = prev.map((eq) =>
+        eq.id === id ? { ...eq, origin: [ox, oy] as [number, number] } : eq
+      );
+      matrixEquationsRef.current = next;
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleDuplicateEquation = (id: string) => {
+    const src = matrixEquationsRef.current.find((e) => e.id === id);
+    if (!src) return;
+    const base = createPlacedMatrixEquation(
+      matrixEquationsRef.current.length,
+      [clamp(src.origin[0] + 0.85, -14, 14), clamp(src.origin[1] - 0.55, -14, 14)],
+      'vortex'
+    );
+    const dup: PlacedMatrixEquation = {
+      ...base,
+      name: `${src.name} Copy`,
+      algebra: src.algebra,
+      matrix: cloneMatrix3x3Exprs(src.matrix),
+      layers: { ...src.layers },
+    };
+    setMatrixEquations((prev) => {
+      const next = [...prev, dup];
+      matrixEquationsRef.current = next;
+      return next;
+    });
+    selectedEquationIdRef.current = dup.id;
+    setSelectedEquationId(dup.id);
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleUpdateEquation = (
+    id: string,
+    updater: (eq: PlacedMatrixEquation) => PlacedMatrixEquation
+  ) => {
+    setMatrixEquations((prev) => {
+      const next = prev.map((eq) => (eq.id === id ? updater(eq) : eq));
+      matrixEquationsRef.current = next;
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleDeleteEquation = (id: string) => {
+    setMatrixEquations((prev) => {
+      const next = prev.filter((eq) => eq.id !== id);
+      matrixEquationsRef.current = next;
+      if (selectedEquationIdRef.current === id) {
+        const fallback = next[0]?.id ?? null;
+        selectedEquationIdRef.current = fallback;
+        setSelectedEquationId(fallback);
+      }
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
+  };
+
+  const handleApplyEquationPreset = (id: string, presetId: MatrixEquationPresetId) => {
+    const presetMeta = MATRIX_EQUATION_PRESETS.find((p) => p.id === presetId);
+    if (!presetMeta) return;
+    setMatrixEquations((prev) => {
+      const next = prev.map((eq) =>
+        eq.id === id
+          ? {
+              ...eq,
+              matrix: cloneMatrix3x3Exprs(presetMeta.matrix),
+            }
+          : eq
+      );
+      matrixEquationsRef.current = next;
+      return next;
+    });
+    if (presetMeta.defaultParams) {
+      const defaults = presetMeta.defaultParams;
+      setMathParameters((prev) => {
+        const compiled = getAlgebraBackend('real-homogeneous-2d').compileMatrix3x3(presetMeta.matrix);
+        const discovered = new Set<string>(compiledViewProjRef.current.symbols);
+        for (const c of compiledEquationsRef.current.values()) {
+          for (const s of c.symbols) discovered.add(s);
+        }
+        for (const s of compiled.symbols) discovered.add(s);
+        return syncMathParameters(prev, Array.from(discovered), defaults);
+      });
+    }
+    particleOverlayDirtyRef.current = true;
+    telemetryDirtyRef.current = true;
   };
 
   const handleChangeCatastropheGraph = (nextGraph: MultiverseGraph) => {
@@ -4637,6 +5588,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       generatorOutlines: true,
       paintedField: paintedCellCount > 0,
       particles: particleCount > 0,
+      matrixEquations: matrixEquations.length > 0,
       axisRulers: true,
     }),
     [
@@ -4644,6 +5596,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       metricState.showDistanceRings,
       paintedCellCount,
       particleCount,
+      matrixEquations.length,
     ]
   );
 
@@ -4654,8 +5607,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       throatSilhouettes: true,
       wireframeCages: showOverlay3d,
       animationPath: keyframes.length >= 2,
+      selfReflection: showSelfMarker,
     }),
-    [diagnosticMode, showOverlay3d, keyframes.length]
+    [diagnosticMode, showOverlay3d, showSelfMarker, keyframes.length]
   );
 
   useEffect(() => {
@@ -4709,6 +5663,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         cursorSimCoords: telemetryWorldRef.current,
         sample: mathTelemetry,
       },
+      viewProjection: viewProjectionRef.current,
+      mathParameters: mathParametersRef.current,
+      matrixEquations: matrixEquationsRef.current,
+      selectedEquationId: selectedEquationIdRef.current,
+      particleForceSource: particleForceSourceRef.current,
     });
 
   const applyCatastropheSceneJson = (jsonText: string) => {
@@ -4783,6 +5742,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setMathCursorSticky(parsed.telemetry.stickyCursor);
     telemetryWorldRef.current = parsed.telemetry.cursorSimCoords;
 
+    viewProjectionRef.current = parsed.viewProjection;
+    setViewProjection(parsed.viewProjection);
+    mathParametersRef.current = parsed.mathParameters;
+    mathParamValuesRef.current = parameterValuesMap(parsed.mathParameters);
+    setMathParameters(parsed.mathParameters);
+    matrixEquationsRef.current = parsed.matrixEquations;
+    setMatrixEquations(parsed.matrixEquations);
+    selectedEquationIdRef.current = parsed.selectedEquationId;
+    setSelectedEquationId(parsed.selectedEquationId);
+    particleForceSourceRef.current = parsed.particleForceSource;
+    setParticleForceSource(parsed.particleForceSource);
+
     setCatastropheProbe(null);
     setCatastropheReadout(null);
     telemetryDirtyRef.current = true;
@@ -4844,6 +5815,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         diagnosticMode,
         quality,
         showOverlay3d,
+        showSelfMarker,
       },
       skyFileLabelsByUniverseId: skyFileLabels,
       overlaps,
@@ -4895,6 +5867,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (parsed.rendering.quality !== undefined) setQuality(parsed.rendering.quality);
       if (parsed.rendering.showOverlay3d !== undefined) {
         setShowOverlay3d(parsed.rendering.showOverlay3d);
+      }
+      if (parsed.rendering.showSelfMarker !== undefined) {
+        setShowSelfMarker(parsed.rendering.showSelfMarker);
       }
     }
 
@@ -5037,6 +6012,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onAddWormhole={handleQuickAddWormhole}
           showOverlay3d={showOverlay3d}
           onToggleOverlay3d={() => setShowOverlay3d((prev) => !prev)}
+          showSelfMarker={showSelfMarker}
+          onToggleSelfMarker={() => setShowSelfMarker((prev) => !prev)}
           overlaps={overlaps}
           onFixFirstOverlap={() => {
             if (overlaps.length === 0) return;
@@ -5103,6 +6080,40 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             setQuality(value);
           }}
           onResetAll={resetAll}
+        />
+      ),
+    },
+    {
+      id: 'particles',
+      label: 'Particles',
+      icon: <CircleDot className="h-4 w-4" />,
+      badge: explorerParticleCount > 0 ? explorerParticleCount : undefined,
+      indicatorActive:
+        explorerPlaceParticles || (explorerParticlesRunning && explorerParticleCount > 0),
+      content: (
+        <ParticlesDockPanel
+          particleCount={explorerParticleCount}
+          maxParticles={MAX_EXPLORER_PARTICLES}
+          wormholeCount={graph.wormholes.length}
+          running={explorerParticlesRunning}
+          onToggleRunning={() => setExplorerParticlesRunning((prev) => !prev)}
+          showTrails={explorerShowTrails}
+          onToggleTrails={() => setExplorerShowTrails((prev) => !prev)}
+          placeOnClick={explorerPlaceParticles}
+          onTogglePlaceOnClick={() => setExplorerPlaceParticles((prev) => !prev)}
+          aimMode={explorerParticleAimMode}
+          onChangeAimMode={setExplorerParticleAimMode}
+          throwSpeed={explorerThrowSpeed}
+          onChangeThrowSpeed={setExplorerThrowSpeed}
+          ballRadius={explorerBallRadius}
+          onChangeBallRadius={setExplorerBallRadius}
+          simSpeed={explorerSimSpeed}
+          onChangeSimSpeed={setExplorerSimSpeed}
+          damping={explorerParticleDamping}
+          onChangeDamping={setExplorerParticleDamping}
+          onThrowSingle={() => throwSingleParticleRef.current()}
+          onThrowVolley={() => throwVolleyParticlesRef.current()}
+          onClearAll={() => clearExplorerParticlesRef.current()}
         />
       ),
     },
@@ -5245,10 +6256,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           isCatastropheMode
             ? catastropheInteractionMode === 'brush' ||
               catastropheInteractionMode === 'fire' ||
-              catastropheInteractionMode === 'probe'
+              catastropheInteractionMode === 'probe' ||
+              catastropheInteractionMode === 'place-equation'
               ? 'cursor-crosshair'
               : 'cursor-grab active:cursor-grabbing'
-            : ''
+            : explorerPlaceParticles
+              ? 'cursor-crosshair'
+              : ''
         }`}
       />
 
@@ -5300,6 +6314,25 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onChangeParticleSpeed={setParticleSpeed}
           particleDamping={particleDamping}
           onChangeParticleDamping={setParticleDamping}
+          particleForceSource={particleForceSource}
+          onChangeParticleForceSource={setParticleForceSource}
+          equationsProps={{
+            viewProjection,
+            evaluatedViewProjection,
+            onChangeViewProjection: handleChangeViewProjection,
+            onSelectViewProjectionPreset: handleSelectViewProjectionPreset,
+            mathParameters,
+            onChangeMathParameter: handleChangeMathParameter,
+            equations: matrixEquations,
+            compiledEquations: compiledEquationsMap,
+            selectedEquationId,
+            onSelectEquation: setSelectedEquationId,
+            onAddEquation: (presetId) => handleAddEquationAt(presetId),
+            onDuplicateEquation: handleDuplicateEquation,
+            onUpdateEquation: handleUpdateEquation,
+            onDeleteEquation: handleDeleteEquation,
+            onApplyEquationPreset: handleApplyEquationPreset,
+          }}
           brushRadius={brushRadius}
           onChangeBrushRadius={setBrushRadius}
           brushStrength={brushStrength}
@@ -5497,6 +6530,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               metricState: metricStateRef.current,
               targetGrid: targetGridRef.current,
               particles: particlesRef.current,
+              viewProj: evaluatedViewProjRef.current.mat,
+              viewProjInv: evaluatedViewProjRef.current.inv,
+              matrixEquations: matrixEquationsRef.current,
+              mathParameterValues: mathParamValuesRef.current,
               maxSteps,
               maxCrossings,
               layers: opts.catastropheLayers,
@@ -5566,6 +6603,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                 : diagnosticMode === 2
                   ? 'RGBA Float'
                   : undefined,
+            particles:
+              explorerParticleCount > 0 ? `${explorerParticleCount} active` : '3D rolling balls',
           }}
           aboveDockSlot={
             !isCatastropheMode && activePopover === 'animate' ? (

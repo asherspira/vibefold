@@ -1,0 +1,829 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  EyeOff,
+  MapPin,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
+import {
+  ALGEBRA_REGISTRY,
+  EQUATION_COLOR_PALETTE,
+  IDENTITY_MATRIX_EXPRS,
+  MATRIX_EQUATION_PRESETS,
+  VIEW_PROJECTION_PRESETS,
+  cloneMatrix3x3Exprs,
+  type CompiledMatrix3x3,
+  type EvaluatedViewProjection,
+  type MathParameterDef,
+  type Matrix3x3Exprs,
+  type MatrixEquationPresetId,
+  type PlacedMatrixEquation,
+  type ViewProjectionPresetId,
+  type ViewProjectionState,
+} from '../utils/catastropheEquations';
+import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
+
+interface Matrix3x3GridEditorProps {
+  matrix: Matrix3x3Exprs;
+  errors?: (string | null)[];
+  ariaPrefix: string;
+  onChangeCell: (row: 0 | 1 | 2, col: 0 | 1 | 2, value: string) => void;
+  vectorCue?: readonly [string, string, string];
+}
+
+const Matrix3x3GridEditor: React.FC<Matrix3x3GridEditorProps> = ({
+  matrix,
+  errors,
+  ariaPrefix,
+  onChangeCell,
+  vectorCue = ['x', 'y', '1'],
+}) => {
+  const firstError = errors?.find((e) => e !== null) ?? null;
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-1.5">
+        {/* Bracketed 3×3 homogeneous matrix */}
+        <div className="relative flex-1 rounded-sm border-x-2 border-slate-600/80 px-1.5 py-1">
+          <div className="pointer-events-none absolute top-0 left-0 h-[1.5px] w-1.5 bg-slate-600/80" />
+          <div className="pointer-events-none absolute bottom-0 left-0 h-[1.5px] w-1.5 bg-slate-600/80" />
+          <div className="pointer-events-none absolute top-0 right-0 h-[1.5px] w-1.5 bg-slate-600/80" />
+          <div className="pointer-events-none absolute right-0 bottom-0 h-[1.5px] w-1.5 bg-slate-600/80" />
+
+          <div className="grid grid-cols-3 gap-1">
+            {([0, 1, 2] as const).map((r) =>
+              ([0, 1, 2] as const).map((c) => {
+                const idx = r * 3 + c;
+                const cellErr = errors?.[idx] ?? null;
+                const isHomogRow = r === 2;
+                return (
+                  <input
+                    key={`${r}-${c}`}
+                    type="text"
+                    spellCheck={false}
+                    aria-label={`${ariaPrefix} row ${r + 1} col ${c + 1}`}
+                    value={matrix[r][c]}
+                    onChange={(e) => onChangeCell(r, c, e.target.value)}
+                    title={cellErr ?? `Entry (${r + 1}, ${c + 1})`}
+                    className={`min-w-0 rounded border px-1.5 py-0.5 text-center font-mono text-[10px] tabular-nums outline-none transition ${
+                      cellErr
+                        ? 'border-rose-500/90 bg-rose-950/40 text-rose-200'
+                        : isHomogRow
+                          ? 'border-slate-800/70 bg-slate-950/50 text-slate-400 focus:border-cyan-500/70 focus:text-slate-100'
+                          : 'border-slate-800 bg-slate-950 text-slate-100 focus:border-cyan-500/70'
+                    }`}
+                  />
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Homogeneous column vector multiplier cue × [x, y, 1]^T */}
+        <div className="flex shrink-0 items-center gap-1 font-mono text-[9.5px] text-slate-500 select-none">
+          <span>×</span>
+          <div className="flex flex-col items-center rounded-sm border-x border-slate-700/80 px-1 py-0.5 leading-[1.35] text-slate-400">
+            <span>{vectorCue[0]}</span>
+            <span>{vectorCue[1]}</span>
+            <span className="text-slate-500">{vectorCue[2]}</span>
+          </div>
+        </div>
+      </div>
+
+      {firstError && (
+        <div className="flex items-center gap-1 font-mono text-[9px] text-rose-400">
+          <AlertTriangle className="h-3 w-3 shrink-0" />
+          <span className="truncate">{firstError}</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export interface CatastropheEquationsSectionProps {
+  viewProjection: ViewProjectionState;
+  evaluatedViewProjection: EvaluatedViewProjection;
+  onChangeViewProjection: (next: ViewProjectionState) => void;
+  onSelectViewProjectionPreset: (preset: Exclude<ViewProjectionPresetId, 'custom'>) => void;
+  mathParameters: readonly MathParameterDef[];
+  onChangeMathParameter: (name: string, patch: Partial<MathParameterDef>) => void;
+  equations: readonly PlacedMatrixEquation[];
+  compiledEquations: ReadonlyMap<string, CompiledMatrix3x3>;
+  selectedEquationId: string | null;
+  onSelectEquation: (id: string | null) => void;
+  onAddEquation: (presetId?: MatrixEquationPresetId) => void;
+  onDuplicateEquation: (id: string) => void;
+  onUpdateEquation: (id: string, updater: (eq: PlacedMatrixEquation) => PlacedMatrixEquation) => void;
+  onDeleteEquation: (id: string) => void;
+  onApplyEquationPreset: (id: string, presetId: MatrixEquationPresetId) => void;
+  controlCenter: readonly [number, number];
+  interactionMode: CatastropheInteractionMode;
+  onChangeInteractionMode: (mode: CatastropheInteractionMode) => void;
+}
+
+export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionProps> = ({
+  viewProjection,
+  evaluatedViewProjection,
+  onChangeViewProjection,
+  onSelectViewProjectionPreset,
+  mathParameters,
+  onChangeMathParameter,
+  equations,
+  compiledEquations,
+  selectedEquationId,
+  onSelectEquation,
+  onAddEquation,
+  onDuplicateEquation,
+  onUpdateEquation,
+  onDeleteEquation,
+  onApplyEquationPreset,
+  controlCenter,
+  interactionMode,
+  onChangeInteractionMode,
+}) => {
+  const [openProjection, setOpenProjection] = useState<boolean>(true);
+  const [openEquations, setOpenEquations] = useState<boolean>(true);
+
+  const selectedEquation =
+    equations.find((e) => e.id === selectedEquationId) ?? equations[0] ?? null;
+  const selectedCompiled = selectedEquation
+    ? compiledEquations.get(selectedEquation.id)
+    : undefined;
+
+  const handleProjectionCellChange = (r: 0 | 1 | 2, c: 0 | 1 | 2, value: string) => {
+    const nextEntries = cloneMatrix3x3Exprs(viewProjection.entries);
+    nextEntries[r][c] = value;
+    onChangeViewProjection({ preset: 'custom', entries: nextEntries });
+  };
+
+  const handleEquationCellChange = (
+    eq: PlacedMatrixEquation,
+    r: 0 | 1 | 2,
+    c: 0 | 1 | 2,
+    value: string
+  ) => {
+    onUpdateEquation(eq.id, (prev) => {
+      const nextMat = cloneMatrix3x3Exprs(prev.matrix);
+      nextMat[r][c] = value;
+      return { ...prev, matrix: nextMat };
+    });
+  };
+
+  const visibleEqCount = equations.filter((e) => e.visible).length;
+
+  return (
+    <div className="flex flex-col gap-2.5 border-t border-slate-800/90 pt-2.5">
+      {/* ===================================================================== */}
+      {/* 1. Independent 3×3 View Projection Matrix (Canvas Transform)          */}
+      {/* ===================================================================== */}
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-1">
+          <button
+            type="button"
+            onClick={() => setOpenProjection((v) => !v)}
+            className="flex min-w-0 items-center gap-1 text-left text-[10px] font-semibold uppercase tracking-wider text-slate-300 hover:text-slate-100"
+          >
+            {openProjection ? (
+              <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+            ) : (
+              <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+            )}
+            <span className="truncate">View Projection (3×3)</span>
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[9.5px] tabular-nums">
+            {evaluatedViewProjection.isSingular ? (
+              <span className="flex items-center gap-0.5 text-amber-400" title="Determinant near zero; holding last invertible transform">
+                <AlertTriangle className="h-2.5 w-2.5" />
+                <span>Singular</span>
+              </span>
+            ) : (
+              <span className="text-slate-400">
+                det {evaluatedViewProjection.det.toFixed(2)}
+              </span>
+            )}
+            {!evaluatedViewProjection.isIdentity && (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeViewProjection({
+                    preset: 'identity',
+                    entries: cloneMatrix3x3Exprs(IDENTITY_MATRIX_EXPRS),
+                  })
+                }
+                className="rounded border border-slate-800 bg-slate-900/70 p-0.5 text-slate-400 transition hover:border-slate-700 hover:text-cyan-200"
+                title="Reset View Projection Matrix to Identity"
+                aria-label="Reset View Projection Matrix"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {openProjection && (
+          <div className="flex flex-col gap-1.5 rounded border border-slate-800/80 bg-slate-950/45 p-2">
+            <div className="grid grid-cols-3 gap-1">
+              {VIEW_PROJECTION_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => onSelectViewProjectionPreset(preset.id)}
+                  title={preset.description}
+                  className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                    viewProjection.preset === preset.id
+                      ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
+                      : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  {preset.shortLabel}
+                </button>
+              ))}
+            </div>
+
+            <Matrix3x3GridEditor
+              matrix={viewProjection.entries}
+              errors={evaluatedViewProjection.errors}
+              ariaPrefix="View Projection"
+              onChangeCell={handleProjectionCellChange}
+              vectorCue={['wx', 'wy', '1']}
+            />
+
+            <p className="font-mono text-[8.5px] leading-snug text-slate-500">
+              Transforms 2D view · Supports cos(a), sin(a), affine shift (col 3), projective tilt (row 3)
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* ===================================================================== */}
+      {/* 2. Auto-Detected Shared Parameter Sliders (e.g. a, k, sx, sy, t)      */}
+      {/* ===================================================================== */}
+      {mathParameters.length > 0 && (
+        <div className="flex flex-col gap-1.5 rounded border border-slate-800/80 bg-slate-950/45 p-2">
+          <div className="flex items-center justify-between text-[9.5px]">
+            <span className="font-semibold uppercase tracking-wider text-slate-400">
+              Parameters
+            </span>
+            <span className="font-mono text-slate-500 tabular-nums">
+              {mathParameters.length} active
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            {mathParameters.map((param) => (
+              <div key={param.name} className="flex flex-col gap-0.5">
+                <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeMathParameter(param.name, { animated: !param.animated })
+                      }
+                      className={`rounded border p-0.5 transition ${
+                        param.animated
+                          ? 'border-amber-500/80 bg-amber-950/60 text-amber-200'
+                          : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                      }`}
+                      title={param.animated ? `Pause ${param.name}` : `Animate ${param.name}`}
+                      aria-label={param.animated ? `Pause ${param.name}` : `Animate ${param.name}`}
+                    >
+                      {param.animated ? (
+                        <Pause className="h-2.5 w-2.5" />
+                      ) : (
+                        <Play className="h-2.5 w-2.5" />
+                      )}
+                    </button>
+                    <span className="font-mono font-semibold text-slate-200">
+                      {param.name}
+                    </span>
+                  </div>
+                  <span className="font-mono text-cyan-300 tabular-nums">
+                    {param.value.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={param.min}
+                  max={param.max}
+                  step={param.step}
+                  value={param.value}
+                  aria-label={`Parameter ${param.name}`}
+                  onChange={(e) =>
+                    onChangeMathParameter(param.name, {
+                      value: parseFloat(e.target.value),
+                    })
+                  }
+                  className="h-1.5 w-full cursor-pointer accent-cyan-400"
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 3. Placed 3×3 Matrix Equations (Isolated, Color-Coded, Own Origin)    */}
+      {/* ===================================================================== */}
+      <div className="flex flex-col gap-1.5 border-t border-slate-800/80 pt-2">
+        <div className="flex items-center justify-between gap-1">
+          <button
+            type="button"
+            onClick={() => setOpenEquations((v) => !v)}
+            className="flex min-w-0 items-center gap-1 text-left text-[10px] font-semibold uppercase tracking-wider text-slate-300 hover:text-slate-100"
+          >
+            {openEquations ? (
+              <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+            ) : (
+              <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+            )}
+            <span className="truncate">Matrix Equations (3×3)</span>
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <span className="font-mono text-[9.5px] text-slate-500 tabular-nums">
+              {visibleEqCount}/{equations.length}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                onChangeInteractionMode(
+                  interactionMode === 'place-equation' ? 'pan' : 'place-equation'
+                )
+              }
+              className={`flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                interactionMode === 'place-equation'
+                  ? 'border-emerald-400/90 bg-emerald-950/60 text-emerald-100'
+                  : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+              }`}
+              title="Click anywhere on the canvas to place a new 3×3 matrix equation at that origin"
+            >
+              <MapPin className="h-2.5 w-2.5 shrink-0" />
+              <span>Place</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onAddEquation()}
+              className="flex items-center gap-0.5 whitespace-nowrap rounded border border-cyan-500/60 bg-cyan-950/50 px-1.5 py-0.5 text-[9.5px] font-medium text-cyan-100 transition hover:border-cyan-400"
+              title="Add a new 3×3 matrix equation at the current view center"
+            >
+              <Plus className="h-2.5 w-2.5 shrink-0" />
+              <span>Add</span>
+            </button>
+          </div>
+        </div>
+
+        {openEquations && (
+          <div className="flex flex-col gap-2">
+            {equations.length === 0 ? (
+              <div className="rounded border border-slate-800/80 bg-slate-950/40 px-2.5 py-2 text-[10px] leading-relaxed text-slate-400">
+                No matrix equations placed yet. Click <span className="font-medium text-cyan-300">Add</span> or{' '}
+                <span className="font-medium text-emerald-300">Place</span> to drop an isolated color-coded{' '}
+                <span className="font-mono text-slate-200">3×3</span> equation anywhere on the canvas alongside SDF shapes.
+              </div>
+            ) : (
+              <>
+                {/* Placed Equations List */}
+                <div className="flex flex-col gap-1">
+                  {equations.map((eq) => {
+                    const isSelected = selectedEquation?.id === eq.id;
+                    const comp = compiledEquations.get(eq.id);
+                    return (
+                      <div
+                        key={eq.id}
+                        className={`flex items-center justify-between gap-1 rounded border px-1.5 py-1 transition ${
+                          isSelected
+                            ? 'border-cyan-500/70 bg-slate-900/90'
+                            : 'border-slate-800/80 bg-slate-950/50 hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectEquation(eq.id)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/25"
+                            style={{ backgroundColor: eq.color }}
+                          />
+                          <span className="truncate text-[10px] font-medium text-slate-200">
+                            {eq.name}
+                          </span>
+                          <span className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums">
+                            ({eq.origin[0].toFixed(1)}, {eq.origin[1].toFixed(1)})
+                          </span>
+                          {comp?.hasErrors && (
+                            <AlertTriangle className="h-3 w-3 shrink-0 text-rose-400" />
+                          )}
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateEquation(eq.id, (prev) => ({
+                                ...prev,
+                                visible: !prev.visible,
+                              }))
+                            }
+                            className={`rounded p-0.5 transition ${
+                              eq.visible
+                                ? 'text-slate-300 hover:text-cyan-200'
+                                : 'text-slate-600 hover:text-slate-400'
+                            }`}
+                            title={eq.visible ? 'Hide equation' : 'Show equation'}
+                            aria-label={eq.visible ? `Hide ${eq.name}` : `Show ${eq.name}`}
+                          >
+                            {eq.visible ? (
+                              <Eye className="h-3 w-3" />
+                            ) : (
+                              <EyeOff className="h-3 w-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDuplicateEquation(eq.id)}
+                            className="rounded p-0.5 text-slate-500 transition hover:text-slate-200"
+                            title="Duplicate equation"
+                            aria-label={`Duplicate ${eq.name}`}
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteEquation(eq.id)}
+                            className="rounded p-0.5 text-slate-500 transition hover:text-rose-400"
+                            title="Remove equation"
+                            aria-label={`Delete ${eq.name}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Selected Equation Inspector */}
+                {selectedEquation && (
+                  <div className="flex flex-col gap-2 rounded border border-slate-800/90 bg-slate-950/60 p-2">
+                    {/* Name + Color Swatches */}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <input
+                        type="text"
+                        value={selectedEquation.name}
+                        maxLength={28}
+                        aria-label="Equation Name"
+                        onChange={(e) =>
+                          onUpdateEquation(selectedEquation.id, (prev) => ({
+                            ...prev,
+                            name: e.target.value,
+                          }))
+                        }
+                        className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 text-[10px] font-medium text-slate-100 outline-none focus:border-cyan-500/70"
+                      />
+                      <div className="flex shrink-0 items-center gap-1">
+                        {EQUATION_COLOR_PALETTE.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() =>
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                color: hex,
+                              }))
+                            }
+                            aria-label={`Set color ${hex}`}
+                            className={`h-3.5 w-3.5 rounded-sm border transition ${
+                              selectedEquation.color === hex
+                                ? 'scale-110 border-white'
+                                : 'border-white/20 opacity-70 hover:opacity-100'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Equation Presets */}
+                    <div className="grid grid-cols-3 gap-1">
+                      {MATRIX_EQUATION_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => onApplyEquationPreset(selectedEquation.id, preset.id)}
+                          title={preset.description}
+                          className="whitespace-nowrap rounded border border-slate-800 bg-slate-900/70 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-300 transition hover:border-cyan-500/70 hover:text-cyan-100"
+                        >
+                          {preset.shortLabel}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* 3×3 Homogeneous Equation Matrix */}
+                    <Matrix3x3GridEditor
+                      matrix={selectedEquation.matrix}
+                      errors={selectedCompiled?.errors}
+                      ariaPrefix="Equation Matrix"
+                      onChangeCell={(r, c, val) =>
+                        handleEquationCellChange(selectedEquation, r, c, val)
+                      }
+                      vectorCue={['x', 'y', '1']}
+                    />
+
+                    {/* Local Origin (ox, oy) & Algebra Metadata */}
+                    <div className="grid grid-cols-[1fr_1fr_auto] items-center gap-1">
+                      <label className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 focus-within:border-cyan-500/70">
+                        <span className="font-mono text-[9px] text-slate-500">ox</span>
+                        <input
+                          type="number"
+                          step={0.1}
+                          value={selectedEquation.origin[0]}
+                          aria-label="Equation Origin X"
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (Number.isFinite(v)) {
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                origin: [v, prev.origin[1]],
+                              }));
+                            }
+                          }}
+                          className="w-14 min-w-0 bg-transparent text-right font-mono text-[10px] text-slate-100 tabular-nums outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 focus-within:border-cyan-500/70">
+                        <span className="font-mono text-[9px] text-slate-500">oy</span>
+                        <input
+                          type="number"
+                          step={0.1}
+                          value={selectedEquation.origin[1]}
+                          aria-label="Equation Origin Y"
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (Number.isFinite(v)) {
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                origin: [prev.origin[0], v],
+                              }));
+                            }
+                          }}
+                          className="w-14 min-w-0 bg-transparent text-right font-mono text-[10px] text-slate-100 tabular-nums outline-none"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateEquation(selectedEquation.id, (prev) => ({
+                            ...prev,
+                            origin: [
+                              Math.round(controlCenter[0] * 100) / 100,
+                              Math.round(controlCenter[1] * 100) / 100,
+                            ],
+                          }))
+                        }
+                        className="whitespace-nowrap rounded border border-slate-800 bg-slate-900/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300 transition hover:border-slate-700 hover:text-cyan-200"
+                        title="Move origin to viewport center (or drag its crosshair directly on the canvas)"
+                      >
+                        Center
+                      </button>
+                    </div>
+
+                    {/* Isolated SDF-Style Modulus Bands & Overlay Shading */}
+                    <div className="flex flex-col gap-1.5 border-t border-slate-800/70 pt-1.5">
+                      <div className="flex items-center justify-between text-[9.5px]">
+                        <span className="font-semibold uppercase tracking-wider text-slate-400">
+                          Modulus Bands & Shading
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                shading: { ...prev.shading, bandMode: 'origin-distance' },
+                              }))
+                            }
+                            className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[9px] transition ${
+                              selectedEquation.shading.bandMode === 'origin-distance'
+                                ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
+                                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
+                            }`}
+                            title="Modulus bands by distance r from equation origin (classic SDF style)"
+                          >
+                            Origin r
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                shading: { ...prev.shading, bandMode: 'field-magnitude' },
+                              }))
+                            }
+                            className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[9px] transition ${
+                              selectedEquation.shading.bandMode === 'field-magnitude'
+                                ? 'border-cyan-500/80 bg-cyan-950/60 text-cyan-100'
+                                : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200'
+                            }`}
+                            title="Modulus bands by vector magnitude |F(x, y)|"
+                          >
+                            |F|
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center justify-between text-[9.5px]">
+                            <span className="text-slate-400">Band Mod</span>
+                            <span className="font-mono text-cyan-300 tabular-nums">
+                              {selectedEquation.shading.bandSpacing.toFixed(2)}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.12}
+                            max={2.0}
+                            step={0.04}
+                            value={selectedEquation.shading.bandSpacing}
+                            aria-label="Modulus Band Spacing"
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                shading: { ...prev.shading, bandSpacing: v },
+                              }));
+                            }}
+                            className="h-1.5 w-full cursor-pointer accent-cyan-400"
+                          />
+                        </div>
+
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center justify-between text-[9.5px]">
+                            <span className="text-slate-400">Opacity</span>
+                            <span className="font-mono text-amber-300 tabular-nums">
+                              {Math.round(selectedEquation.shading.opacity * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.05}
+                            max={0.85}
+                            step={0.05}
+                            value={selectedEquation.shading.opacity}
+                            aria-label="Shading Opacity"
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                shading: { ...prev.shading, opacity: v },
+                              }));
+                            }}
+                            className="h-1.5 w-full cursor-pointer accent-amber-400"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center justify-between text-[9.5px]">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateEquation(selectedEquation.id, (prev) => ({
+                                  ...prev,
+                                  clipRadius: prev.clipRadius === null ? 3.2 : null,
+                                }))
+                              }
+                              className="text-slate-400 underline decoration-slate-700 underline-offset-2 hover:text-slate-200"
+                              title="Toggle circular isolation radius around this equation's origin"
+                            >
+                              {selectedEquation.clipRadius === null ? 'Radius (Full)' : 'Clip Radius'}
+                            </button>
+                            <span className="font-mono text-cyan-300 tabular-nums">
+                              {selectedEquation.clipRadius === null
+                                ? '∞'
+                                : selectedEquation.clipRadius.toFixed(1)}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.8}
+                            max={8.0}
+                            step={0.2}
+                            disabled={selectedEquation.clipRadius === null}
+                            value={selectedEquation.clipRadius ?? 3.2}
+                            aria-label="Clip Radius"
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                clipRadius: v,
+                              }));
+                            }}
+                            className="h-1.5 w-full cursor-pointer accent-cyan-400 disabled:opacity-35"
+                          />
+                        </div>
+
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center justify-between text-[9.5px]">
+                            <span className="text-slate-400">Grid Warp</span>
+                            <span className="font-mono text-amber-300 tabular-nums">
+                              {selectedEquation.layers.warpStrength.toFixed(2)}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.02}
+                            max={0.6}
+                            step={0.02}
+                            value={selectedEquation.layers.warpStrength}
+                            aria-label="Equation Grid Warp Strength"
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                layers: { ...prev.layers, warpStrength: v },
+                              }));
+                            }}
+                            className="h-1.5 w-full cursor-pointer accent-amber-400"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Per-Equation Visualization Layer Toggles */}
+                    <div className="grid grid-cols-5 gap-1 pt-0.5">
+                      {(
+                        [
+                          { key: 'bands', label: 'Bands' },
+                          { key: 'vectors', label: 'Vectors' },
+                          { key: 'warpedGrid', label: 'Grid' },
+                          { key: 'folds', label: 'Folds' },
+                          { key: 'zeroCurves', label: 'Zeros' },
+                        ] as const
+                      ).map((item) => {
+                        const active = selectedEquation.layers[item.key];
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() =>
+                              onUpdateEquation(selectedEquation.id, (prev) => ({
+                                ...prev,
+                                layers: { ...prev.layers, [item.key]: !prev.layers[item.key] },
+                              }))
+                            }
+                            className={`whitespace-nowrap rounded border px-1 py-0.5 text-[9px] font-medium transition ${
+                              active
+                                ? 'border-cyan-500/70 bg-cyan-950/60 text-cyan-100'
+                                : 'border-slate-800 bg-slate-900/60 text-slate-500 hover:text-slate-300'
+                            }`}
+                          >
+                            {item.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Algebra Backend Selector (Real 3×3 active, Complex & PGA reserved) */}
+                    <div className="flex items-center justify-between gap-2 border-t border-slate-800/70 pt-1.5 text-[9px]">
+                      <span className="font-mono text-slate-500">Algebra</span>
+                      <select
+                        value={selectedEquation.algebra}
+                        aria-label="Equation Algebra Backend"
+                        onChange={(e) =>
+                          onUpdateEquation(selectedEquation.id, (prev) => ({
+                            ...prev,
+                            algebra: e.target.value as PlacedMatrixEquation['algebra'],
+                          }))
+                        }
+                        className="rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-300 outline-none focus:border-cyan-500/70"
+                      >
+                        {ALGEBRA_REGISTRY.map((alg) => (
+                          <option key={alg.kind} value={alg.kind} disabled={!alg.supported}>
+                            {alg.shortLabel}
+                            {alg.supported ? '' : ' (Planned)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

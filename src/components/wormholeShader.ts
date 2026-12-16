@@ -411,6 +411,7 @@ uniform int uDiagnosticMode; // 0 = normal, 1 = diagnostic view, 2 = raw RGBA fl
 uniform int uAppMode;        // 0 = Wormhole Explorer, 1 = Catastrophe Lab
 uniform float uOrthoScale;   // Catastrophe Lab half-height in control-plane units
 uniform vec2 uControlCenter; // Catastrophe Lab 2D control-plane pan center
+uniform mat3 uViewProjInv;   // Catastrophe Lab inverse 3x3 homogeneous view projection matrix P^-1
 uniform float uControlGridDensity; // Catastrophe Lab Cartesian grid lines per unit
 uniform vec4 uCatastropheLayers;   // (cartesianGrid, displacementVectors, bifurcationFolds, phaseRegimes)
 uniform vec4 uArrowHeadStyles;     // (baseFlat, baseFolded, baseOtherWorld, reserved) STIXGeneral style IDs 0..13
@@ -427,12 +428,19 @@ uniform highp sampler2D uGridLineOverrides; // width = 112, height = max(1, uUni
 uniform highp sampler2DArray uSkyArray;     // RGBA16F equirectangular sky layers (bottom-up v=0..1)
 uniform vec3 uThemePal[36];                 // Active palette RGB01 table (sky, sheets, regimes, arrows, folds, metric, diag)
 uniform float uThemeIsDark;                 // 1.0 = dark theme, 0.0 = light theme
+uniform float uShowSelfMarker;              // 1.0 = render 3D observer self-reflection square marker after crossing >= 1 throat
+uniform int uParticleCount;                 // Number of active 3D rolling particles (0..48)
+uniform highp sampler2D uParticleData;      // width = 3, height = 48, RGBA32F (pos+r, quat, meta)
+uniform vec2 uParticleUniRange[16];         // (offset, count) per universe bucket
+uniform vec4 uParticleUniBound[16];         // (cx, cy, cz, radius) bounding sphere per universe bucket
 
 const float PI = 3.14159265359;
 const float PI2 = 6.28318530718;
 const float LIGHT_SPEED = 0.3;
 const float TAN_HALF_FOV = 0.57735026919; // 60 degree vertical field of view
 const int MAX_MOUTHS_PER_UNIVERSE = 32;
+const int MAX_EXPLORER_PARTICLES = 48;
+const int MAX_PARTICLE_UNIVERSE_BUCKETS = 16;
 const int GRID_OVERRIDE_MAX_LON = 72;
 const int GRID_OVERRIDE_MAX_LAT = 37;
 const int GRID_OVERRIDE_LAT_OFFSET = 72;
@@ -472,6 +480,388 @@ vec3 quatRotate(vec4 quat, vec3 dir) {
 vec3 quatRotateInv(vec4 quat, vec3 dir) {
   vec4 inv = vec4(-quat.xyz, quat.w);
   return dir + 2.0 * cross(inv.xyz, cross(inv.xyz, dir) + inv.w * dir);
+}
+
+// ---------------------------------------------------------------------------
+// 3D Observer Self-Reflection Marker (hollow square frame + +Y up-notch + -Z gaze arrow)
+// Tested analytically against continuous Verlet ray segments in camera-local space
+// strictly after crossing >= 1 wormhole throat and returning to uStartUniverse.
+// ---------------------------------------------------------------------------
+const float SELF_MARKER_BOUND_R2 = 0.2916; // 0.54^2 strictly encloses frame + notch + forward cone
+
+bool intersectSegmentBox(
+  vec3 p0,
+  vec3 d,
+  vec3 bMin,
+  vec3 bMax,
+  out float hitT,
+  out vec3 hitNormal
+) {
+  float tMin = 0.0;
+  float tMax = 1.0;
+  vec3 nMin = vec3(0.0, 0.0, 1.0);
+
+  if (abs(d.x) < 1e-7) {
+    if (p0.x < bMin.x || p0.x > bMax.x) return false;
+  } else {
+    float inv = 1.0 / d.x;
+    float t1 = (bMin.x - p0.x) * inv;
+    float t2 = (bMax.x - p0.x) * inv;
+    float s = -1.0;
+    if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; s = 1.0; }
+    if (t1 > tMin) { tMin = t1; nMin = vec3(s, 0.0, 0.0); }
+    tMax = min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  if (abs(d.y) < 1e-7) {
+    if (p0.y < bMin.y || p0.y > bMax.y) return false;
+  } else {
+    float inv = 1.0 / d.y;
+    float t1 = (bMin.y - p0.y) * inv;
+    float t2 = (bMax.y - p0.y) * inv;
+    float s = -1.0;
+    if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; s = 1.0; }
+    if (t1 > tMin) { tMin = t1; nMin = vec3(0.0, s, 0.0); }
+    tMax = min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  if (abs(d.z) < 1e-7) {
+    if (p0.z < bMin.z || p0.z > bMax.z) return false;
+  } else {
+    float inv = 1.0 / d.z;
+    float t1 = (bMin.z - p0.z) * inv;
+    float t2 = (bMax.z - p0.z) * inv;
+    float s = -1.0;
+    if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; s = 1.0; }
+    if (t1 > tMin) { tMin = t1; nMin = vec3(0.0, 0.0, s); }
+    tMax = min(tMax, t2);
+    if (tMin > tMax) return false;
+  }
+
+  hitT = tMin;
+  hitNormal = nMin;
+  return true;
+}
+
+bool intersectSegmentForwardCone(
+  vec3 p0,
+  vec3 d,
+  out float hitT,
+  out vec3 hitNormal
+) {
+  const float apexZ = -0.49;
+  const float baseZ = -0.31;
+  const float h = baseZ - apexZ;
+  const float rBase = 0.082;
+  const float k = rBase / h;
+  const float k2 = k * k;
+
+  bool hit = false;
+  float bestT = 2.0;
+  vec3 bestN = vec3(0.0, 0.0, -1.0);
+
+  float oz = p0.z - apexZ;
+  float a = d.x * d.x + d.y * d.y - k2 * d.z * d.z;
+  float b = 2.0 * (p0.x * d.x + p0.y * d.y - k2 * oz * d.z);
+  float c = p0.x * p0.x + p0.y * p0.y - k2 * oz * oz;
+
+  if (abs(a) > 1e-8) {
+    float disc = b * b - 4.0 * a * c;
+    if (disc >= 0.0) {
+      float sq = sqrt(disc);
+      float inv2a = 0.5 / a;
+      for (int s = 0; s < 2; s++) {
+        float t = (s == 0) ? (-b - sq) * inv2a : (-b + sq) * inv2a;
+        if (t >= 0.0 && t <= 1.0 && t < bestT) {
+          vec3 q = p0 + d * t;
+          float qz = q.z - apexZ;
+          if (qz >= 0.0 && qz <= h) {
+            bestT = t;
+            bestN = normalize(vec3(q.x, q.y, -k2 * qz));
+            hit = true;
+          }
+        }
+      }
+    }
+  } else if (abs(b) > 1e-8) {
+    float t = -c / b;
+    if (t >= 0.0 && t <= 1.0 && t < bestT) {
+      vec3 q = p0 + d * t;
+      float qz = q.z - apexZ;
+      if (qz >= 0.0 && qz <= h) {
+        bestT = t;
+        bestN = normalize(vec3(q.x, q.y, -k2 * qz));
+        hit = true;
+      }
+    }
+  }
+
+  if (abs(d.z) > 1e-7) {
+    float tCap = (baseZ - p0.z) / d.z;
+    if (tCap >= 0.0 && tCap <= 1.0 && tCap < bestT) {
+      vec3 q = p0 + d * tCap;
+      if (q.x * q.x + q.y * q.y <= rBase * rBase) {
+        bestT = tCap;
+        bestN = vec3(0.0, 0.0, 1.0);
+        hit = true;
+      }
+    }
+  }
+
+  hitT = bestT;
+  hitNormal = bestN;
+  return hit;
+}
+
+// Returns part ID: 0 = miss, 1 = square frame, 2 = forward gaze arrow/dot, 3 = top +Y up-notch
+int testSelfMarkerWorldSegment(
+  vec3 worldA,
+  vec3 worldB,
+  vec4 camQuat,
+  out vec3 hitLocalPos,
+  out vec3 hitLocalNormal
+) {
+  hitLocalPos = vec3(0.0);
+  hitLocalNormal = vec3(0.0, 0.0, 1.0);
+
+  vec3 segA = worldA - uCameraPos;
+  vec3 segB = worldB - uCameraPos;
+  vec3 segAB = segB - segA;
+  float abLen2 = dot(segAB, segAB);
+  float tClosest = abLen2 > 1e-10 ? clamp(-dot(segA, segAB) / abLen2, 0.0, 1.0) : 0.0;
+  vec3 closestPt = segA + segAB * tClosest;
+  if (dot(closestPt, closestPt) > SELF_MARKER_BOUND_R2) {
+    return 0;
+  }
+
+  vec3 p0 = quatRotateInv(camQuat, segA);
+  vec3 p1 = quatRotateInv(camQuat, segB);
+  vec3 d = p1 - p0;
+
+  const float S = 0.28;
+  const float T = 0.042;
+  const float Sin = S - T;
+  const float D = 0.026;
+
+  int bestPart = 0;
+  float bestT = 2.0;
+  vec3 bestN = vec3(0.0, 0.0, 1.0);
+
+  float tHit;
+  vec3 nHit;
+
+  // 1. Hollow 3D square frame (4 perimeter rails)
+  if (intersectSegmentBox(p0, d, vec3(-S, Sin, -D), vec3(S, S, D), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 1;
+  }
+  if (intersectSegmentBox(p0, d, vec3(-S, -S, -D), vec3(S, -Sin, D), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 1;
+  }
+  if (intersectSegmentBox(p0, d, vec3(-S, -Sin, -D), vec3(-Sin, Sin, D), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 1;
+  }
+  if (intersectSegmentBox(p0, d, vec3(Sin, -Sin, -D), vec3(S, Sin, D), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 1;
+  }
+
+  // 2. Top +Y orientation notch (immediately signals upside-down flips)
+  if (intersectSegmentBox(p0, d, vec3(-0.032, S, -D), vec3(0.032, S + 0.092, D), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 3;
+  }
+
+  // 3. Center reticle dot + forward gaze indicator shaft along -Z
+  if (intersectSegmentBox(p0, d, vec3(-0.028, -0.028, -0.028), vec3(0.028, 0.028, 0.028), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 2;
+  }
+  if (intersectSegmentBox(p0, d, vec3(-0.02, -0.02, -0.34), vec3(0.02, 0.02, -0.028), tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 2;
+  }
+
+  // 4. Forward gaze conical tip pointing along -Z
+  if (intersectSegmentForwardCone(p0, d, tHit, nHit) && tHit < bestT) {
+    bestT = tHit; bestN = nHit; bestPart = 2;
+  }
+
+  if (bestPart > 0) {
+    hitLocalPos = p0 + d * bestT;
+    hitLocalNormal = bestN;
+  }
+  return bestPart;
+}
+
+vec3 shadeSelfMarker(int part, vec3 localPos, vec3 localNormal, vec3 localRayDir) {
+  vec3 haloCol = uThemeIsDark > 0.5 ? vec3(0.04, 0.06, 0.1) : vec3(0.96, 0.97, 0.99);
+  vec3 keyLight = normalize(vec3(0.45, 0.72, -0.52));
+  float ndl = 0.5 + 0.5 * dot(localNormal, keyLight);
+  float viewAlign = abs(dot(localNormal, normalize(localRayDir)));
+  float shade = mix(0.68, 1.08, ndl);
+
+  if (part == 2) {
+    // Forward gaze indicator (-Z arrow & center dot): high-contrast warm/secondary accent
+    vec3 base = mix(uThemePal[19], uThemePal[20], 0.35);
+    vec3 col = clamp(base * shade, 0.0, 1.0);
+    float rim = 1.0 - smoothstep(0.18, 0.42, viewAlign);
+    return mix(col, haloCol, rim * 0.42);
+  }
+
+  if (part == 3) {
+    // Top +Y orientation notch: bright crisp indicator
+    vec3 base = mix(uThemePal[14], uThemePal[35], 0.38);
+    vec3 col = clamp(base * shade, 0.0, 1.0);
+    float rim = 1.0 - smoothstep(0.16, 0.38, viewAlign);
+    return mix(col, haloCol, rim * 0.4);
+  }
+
+  // Square frame: subtle front (-Z facing) vs back (+Z facing) tint + crisp edge hairline
+  bool isFrontFace = localNormal.z < -0.5;
+  bool isBackFace = localNormal.z > 0.5;
+  vec3 frontCol = mix(uThemePal[13], uThemePal[14], 0.45);
+  vec3 backCol = mix(uThemePal[13], uThemePal[21], 0.35);
+  vec3 sideCol = mix(uThemePal[13], uThemePal[35], 0.15);
+  vec3 base = isFrontFace ? frontCol : (isBackFace ? backCol : sideCol);
+  vec3 col = clamp(base * shade, 0.0, 1.0);
+
+  // Subtle dark/light contrasting border along the outer & inner perimeter of the square
+  const float S = 0.28;
+  const float Sin = S - 0.042;
+  float maxXY = max(abs(localPos.x), abs(localPos.y));
+  float edgeDist = min(abs(S - maxXY), abs(maxXY - Sin));
+  float borderMask = 1.0 - smoothstep(0.004, 0.011, edgeDist);
+  return mix(col, haloCol, borderMask * 0.55);
+}
+
+// ---------------------------------------------------------------------------
+// 3D Rolling Explorer Particles (raymarched spheres visible across all wormholes)
+// ---------------------------------------------------------------------------
+vec3 particleBaseColor(int colorIdx) {
+  int idx = colorIdx - (colorIdx / 6) * 6;
+  if (idx < 0) idx += 6;
+  if (idx == 0) return vec3(0.22, 0.74, 0.97); // sky cyan
+  if (idx == 1) return vec3(0.98, 0.75, 0.14); // warm amber
+  if (idx == 2) return vec3(0.20, 0.83, 0.60); // emerald
+  if (idx == 3) return vec3(0.98, 0.44, 0.52); // coral rose
+  if (idx == 4) return vec3(0.75, 0.52, 0.99); // violet
+  return vec3(0.98, 0.45, 0.09);               // solar orange
+}
+
+bool testParticlesWorldSegment(
+  vec3 worldA,
+  vec3 worldB,
+  int uIdx,
+  out float bestHitT,
+  out vec3 hitNormal,
+  out vec4 hitQuat,
+  out vec3 hitMeta
+) {
+  bestHitT = 2.0;
+  hitNormal = vec3(0.0, 1.0, 0.0);
+  hitQuat = vec4(0.0, 0.0, 0.0, 1.0);
+  hitMeta = vec3(0.0);
+
+  if (uParticleCount <= 0 || uIdx < 0 || uIdx >= MAX_PARTICLE_UNIVERSE_BUCKETS) return false;
+  vec2 range = uParticleUniRange[uIdx];
+  int count = int(floor(range.y + 0.5));
+  if (count <= 0) return false;
+  int offset = int(floor(range.x + 0.5));
+
+  // O(1) per-universe bounding-sphere reject on continuous segment A -> B
+  vec4 bound = uParticleUniBound[uIdx];
+  vec3 ab = worldB - worldA;
+  float abLen2 = dot(ab, ab);
+  vec3 aToBound = worldA - bound.xyz;
+  float tClosest = abLen2 > 1e-10 ? clamp(-dot(aToBound, ab) / abLen2, 0.0, 1.0) : 0.0;
+  vec3 closest = aToBound + ab * tClosest;
+  if (dot(closest, closest) > bound.w * bound.w) return false;
+
+  bool hitAny = false;
+  for (int k = 0; k < MAX_EXPLORER_PARTICLES; k++) {
+    if (k >= count) break;
+    int row = offset + k;
+    vec4 t0 = texelFetch(uParticleData, ivec2(0, row), 0);
+    vec3 center = t0.xyz;
+    float r = max(t0.w, 0.02);
+
+    vec3 oc = worldA - center;
+    float b = dot(oc, ab);
+    float c = dot(oc, oc) - r * r;
+    if (c <= 0.0) {
+      // Segment starts inside sphere; ignore self-occluding interior unless heading out
+      continue;
+    }
+    if (b >= 0.0) continue;
+    float disc = b * b - abLen2 * c;
+    if (disc < 0.0) continue;
+
+    float t = (-b - sqrt(disc)) / max(abLen2, 1e-10);
+    if (t >= 0.0 && t <= 1.0 && t < bestHitT) {
+      bestHitT = t;
+      vec3 hitPos = worldA + ab * t;
+      hitNormal = normalize(hitPos - center);
+      hitQuat = texelFetch(uParticleData, ivec2(1, row), 0);
+      vec4 t2 = texelFetch(uParticleData, ivec2(2, row), 0);
+      hitMeta = t2.yzw; // (colorIndex, speedNorm, crossings)
+      hitAny = true;
+    }
+  }
+  return hitAny;
+}
+
+vec3 shadeParticleBall(
+  vec3 worldNormal,
+  vec3 worldRayDir,
+  vec4 rollQuat,
+  vec3 meta
+) {
+  int colorIdx = int(floor(meta.x + 0.5));
+  float speedNorm = clamp(meta.y, 0.0, 1.0);
+  float crossings = meta.z;
+
+  vec3 baseCol = particleBaseColor(colorIdx);
+  vec3 viewDir = normalize(-worldRayDir);
+
+  // Rotate surface normal into the ball's live rolling frame to reveal 3D spin
+  vec3 localN = quatRotateInv(normalize(rollQuat), worldNormal);
+
+  // Crisp precision-sphere markings: equatorial band, orthogonal meridian seams, polar pips
+  float eqBand = 1.0 - smoothstep(0.11, 0.16, abs(localN.y));
+  float merX = 1.0 - smoothstep(0.055, 0.095, abs(localN.x));
+  float merZ = 1.0 - smoothstep(0.055, 0.095, abs(localN.z));
+  float polarPip = smoothstep(0.89, 0.94, abs(localN.y));
+  float hemisphereTint = smoothstep(-0.04, 0.04, localN.y);
+
+  vec3 darkShell = baseCol * 0.62;
+  vec3 lightShell = mix(baseCol, vec3(1.0), 0.16);
+  vec3 albedo = mix(darkShell, lightShell, hemisphereTint);
+
+  // High-contrast equatorial stripe + crisp meridian grooves
+  vec3 stripeCol = uThemeIsDark > 0.5 ? vec3(0.95, 0.97, 1.0) : vec3(0.09, 0.12, 0.18);
+  vec3 grooveCol = mix(baseCol * 0.25, vec3(0.05, 0.07, 0.11), 0.55);
+  albedo = mix(albedo, grooveCol, max(merX, merZ) * 0.55);
+  albedo = mix(albedo, stripeCol, eqBand * 0.88);
+  albedo = mix(albedo, stripeCol, polarPip * 0.72);
+
+  // 3-point studio shading: warm key, cool hemisphere fill, crisp specular + Fresnel rim
+  vec3 keyDir = normalize(vec3(0.55, 0.76, 0.34));
+  vec3 fillDir = normalize(vec3(-0.65, -0.32, -0.68));
+  float diffKey = max(dot(worldNormal, keyDir), 0.0);
+  float diffFill = max(dot(worldNormal, fillDir), 0.0);
+  float hemi = 0.5 + 0.5 * worldNormal.y;
+
+  vec3 halfVec = normalize(keyDir + viewDir);
+  float spec = pow(max(dot(worldNormal, halfVec), 0.0), 42.0);
+  float fresnel = pow(1.0 - max(dot(worldNormal, viewDir), 0.0), 3.0);
+
+  vec3 ambient = mix(vec3(0.14, 0.18, 0.24), vec3(0.28, 0.32, 0.38), hemi);
+  vec3 lit = albedo * (ambient + diffKey * vec3(1.04, 1.0, 0.94) + diffFill * vec3(0.22, 0.28, 0.36));
+  lit += vec3(1.0, 0.99, 0.96) * spec * 0.58;
+
+  // Subtle rim highlight (slightly brighter after throat crossings or at high velocity)
+  vec3 rimTint = crossings >= 1.0 ? mix(baseCol, vec3(1.0), 0.55) : mix(baseCol, vec3(0.92, 0.97, 1.0), 0.45);
+  lit += rimTint * fresnel * (0.48 + 0.22 * speedNorm);
+
+  return clamp(lit, 0.0, 1.0);
 }
 
 UniverseParams fetchUniverse(int uIdx) {
@@ -1073,9 +1463,14 @@ void main() {
   vec3 position;
   vec3 startPos;
 
+  bool behindProjHorizon = false;
+
   if (uAppMode == 1) {
-    // Catastrophe Lab: orthographic parallel rays mapping screen (X, Y) linearly to control plane
-    startPos = vec3(p.x * orthoScale + uControlCenter.x, p.y * orthoScale + uControlCenter.y, ORTHO_START_Z);
+    // Catastrophe Lab: map screen coordinates through inverse 3x3 View Projection Matrix P^-1
+    vec3 projWorld = uViewProjInv * vec3(p * orthoScale, 1.0);
+    behindProjHorizon = projWorld.z <= 1e-4;
+    float safeProjW = behindProjHorizon ? 1e-4 : projWorld.z;
+    startPos = vec3(projWorld.xy / safeProjW + uControlCenter, ORTHO_START_Z);
     position = startPos;
     ray = vec3(0.0, 0.0, -1.0);
 
@@ -1083,7 +1478,14 @@ void main() {
     if (uSolverMode == 1) {
       vec2 dStartX = dFdx(startPos.xy);
       vec2 dStartY = dFdy(startPos.xy);
-      float pixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
+      float basePixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
+      float pixelWorld = max(0.5 * (length(dStartX) + length(dStartY)), basePixelWorld * 0.25);
+
+      if (behindProjHorizon) {
+        vec3 hCol = uThemePal[1] * (uThemeIsDark > 0.5 ? 0.72 : 0.94);
+        fragColor = vec4(hCol, 1.0);
+        return;
+      }
 
       vec3 metricBase = uThemePal[1];
       vec3 col = metricBase;
@@ -1149,6 +1551,16 @@ void main() {
   int exitGuardSteps = 0;
   bool hitOrthoPlane = false;
   vec3 finalPos = position;
+  vec4 normCamQuat = normalize(uCameraQuat);
+  int selfMarkerPart = 0;
+  vec3 selfMarkerLocalPos = vec3(0.0);
+  vec3 selfMarkerLocalNormal = vec3(0.0, 0.0, 1.0);
+  vec3 selfMarkerLocalRay = vec3(0.0, 0.0, -1.0);
+  bool hitParticleBall = false;
+  vec3 particleHitNormal = vec3(0.0, 1.0, 0.0);
+  vec3 particleHitRay = vec3(0.0, 0.0, -1.0);
+  vec4 particleHitQuat = vec4(0.0, 0.0, 0.0, 1.0);
+  vec3 particleHitMeta = vec3(0.0);
 
   // Velocity Verlet FSAL (First Same As Last) cache:
   // When Pass 2 sees no mouth within hitEps, reuse its exact acceleration & safe dt
@@ -1301,6 +1713,54 @@ void main() {
       vec3 velocity = ray * LIGHT_SPEED + 0.5 * accel1 * dt;
       position += velocity * dt;
 
+      if (uAppMode == 0) {
+        bool segHitSelf = false;
+        vec3 mLocalPos = vec3(0.0);
+        vec3 mLocalN = vec3(0.0, 0.0, 1.0);
+        int mPart = 0;
+        if (
+          uShowSelfMarker > 0.5 &&
+          crossings >= 1 &&
+          currentUniverse == uStartUniverse
+        ) {
+          mPart = testSelfMarkerWorldSegment(prevPos, position, normCamQuat, mLocalPos, mLocalN);
+          segHitSelf = (mPart > 0);
+        }
+
+        bool segHitBall = false;
+        float ballHitT = 2.0;
+        vec3 ballN = vec3(0.0, 1.0, 0.0);
+        vec4 ballQ = vec4(0.0, 0.0, 0.0, 1.0);
+        vec3 ballMeta = vec3(0.0);
+        if (uParticleCount > 0) {
+          segHitBall = testParticlesWorldSegment(
+            prevPos,
+            position,
+            currentUniverse,
+            ballHitT,
+            ballN,
+            ballQ,
+            ballMeta
+          );
+        }
+
+        if (segHitBall && (!segHitSelf || ballHitT < 0.99)) {
+          hitParticleBall = true;
+          particleHitNormal = ballN;
+          particleHitRay = ray;
+          particleHitQuat = ballQ;
+          particleHitMeta = ballMeta;
+          break;
+        }
+        if (segHitSelf) {
+          selfMarkerPart = mPart;
+          selfMarkerLocalPos = mLocalPos;
+          selfMarkerLocalNormal = mLocalN;
+          selfMarkerLocalRay = quatRotateInv(normCamQuat, ray);
+          break;
+        }
+      }
+
       if (uAppMode == 1 && position.z <= ORTHO_END_Z) {
         float dz = position.z - prevPos.z;
         float tHit = abs(dz) > 1e-6 ? clamp((ORTHO_END_Z - prevPos.z) / dz, 0.0, 1.0) : 1.0;
@@ -1391,13 +1851,26 @@ void main() {
     }
 
     // Evaluate all screen-space derivatives unconditionally in uniform control flow
+    vec2 dStartX = dFdx(startPos.xy);
+    vec2 dStartY = dFdy(startPos.xy);
+    float startDet2d = dStartX.x * dStartY.y - dStartY.x * dStartX.y;
+
     vec2 dFinalX = dFdx(finalPos.xy);
     vec2 dFinalY = dFdy(finalPos.xy);
     float detJ2d = dFinalX.x * dFinalY.y - dFinalY.x * dFinalX.y;
 
-    float pixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
-    float baselineDet2d = pixelWorld * pixelWorld;
-    float signedRatio2d = detJ2d / max(baselineDet2d, 1e-12);
+    float basePixelWorld = (2.0 * orthoScale) / max(uResolution.y, 1.0);
+    float pixelWorld = max(0.5 * (length(dStartX) + length(dStartY)), basePixelWorld * 0.25);
+    float baselineDet2d = basePixelWorld * basePixelWorld;
+    float signedRatio2d = abs(startDet2d) > 1e-12
+      ? (detJ2d / startDet2d)
+      : (detJ2d / max(baselineDet2d, 1e-12));
+
+    if (behindProjHorizon) {
+      vec3 hCol = uThemePal[1] * (uThemeIsDark > 0.5 ? 0.72 : 0.94);
+      fragColor = vec4(hCol, 1.0);
+      return;
+    }
 
     float absRatio2d = abs(signedRatio2d);
     float foldMetric2d = clamp(absRatio2d / (absRatio2d + 0.22), 0.0, 1.0);
@@ -1444,7 +1917,77 @@ void main() {
   }
 
   // Wormhole Explorer (uAppMode == 0): exact existing perspective pipeline
+  // Also test the straight escape ray in case cluster escape broke early (or universe has 0 mouths).
+  if (!hitParticleBall && selfMarkerPart == 0 && !hitBounceCap) {
+    vec3 escapeEnd = position + ray * 80.0;
+    if (uParticleCount > 0) {
+      float escBallT;
+      vec3 escBallN;
+      vec4 escBallQ;
+      vec3 escBallMeta;
+      if (
+        testParticlesWorldSegment(
+          position,
+          escapeEnd,
+          currentUniverse,
+          escBallT,
+          escBallN,
+          escBallQ,
+          escBallMeta
+        )
+      ) {
+        hitParticleBall = true;
+        particleHitNormal = escBallN;
+        particleHitRay = ray;
+        particleHitQuat = escBallQ;
+        particleHitMeta = escBallMeta;
+      }
+    }
+    if (
+      !hitParticleBall &&
+      uShowSelfMarker > 0.5 &&
+      crossings >= 1 &&
+      currentUniverse == uStartUniverse
+    ) {
+      vec3 mLocalPos;
+      vec3 mLocalN;
+      int mPart = testSelfMarkerWorldSegment(
+        position,
+        escapeEnd,
+        normCamQuat,
+        mLocalPos,
+        mLocalN
+      );
+      if (mPart > 0) {
+        selfMarkerPart = mPart;
+        selfMarkerLocalPos = mLocalPos;
+        selfMarkerLocalNormal = mLocalN;
+        selfMarkerLocalRay = quatRotateInv(normCamQuat, ray);
+      }
+    }
+  }
+
   if (uDiagnosticMode == 0) {
+    if (hitParticleBall) {
+      vec3 ballCol = shadeParticleBall(
+        particleHitNormal,
+        particleHitRay,
+        particleHitQuat,
+        particleHitMeta
+      );
+      fragColor = vec4(ballCol, 1.0);
+      return;
+    }
+    if (selfMarkerPart > 0) {
+      vec3 markerCol = shadeSelfMarker(
+        selfMarkerPart,
+        selfMarkerLocalPos,
+        selfMarkerLocalNormal,
+        selfMarkerLocalRay
+      );
+      fragColor = vec4(markerCol, 1.0);
+      return;
+    }
     vec3 color = sampleUniverse(ray, currentUniverse);
     if (hitBounceCap) {
       color = mix(color, uThemePal[27], 0.86);
@@ -1521,6 +2064,24 @@ void main() {
   }
   diagCol = mix(diagCol, uThemePal[34], foldGlow * 0.85);
   diagCol = mix(diagCol, uThemePal[35], foldCore);
+
+  if (hitParticleBall) {
+    vec3 ballCol = shadeParticleBall(
+      particleHitNormal,
+      particleHitRay,
+      particleHitQuat,
+      particleHitMeta
+    );
+    diagCol = mix(diagCol, ballCol, 0.94);
+  } else if (selfMarkerPart > 0) {
+    vec3 markerCol = shadeSelfMarker(
+      selfMarkerPart,
+      selfMarkerLocalPos,
+      selfMarkerLocalNormal,
+      selfMarkerLocalRay
+    );
+    diagCol = mix(diagCol, markerCol, 0.92);
+  }
 
   fragColor = vec4(diagCol, 1.0);
 }

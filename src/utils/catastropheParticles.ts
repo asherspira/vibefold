@@ -9,7 +9,7 @@ import {
   type MultiverseGraph,
 } from './wormholeMultiverse.ts';
 
-export type CatastropheInteractionMode = 'pan' | 'fire' | 'brush' | 'probe';
+export type CatastropheInteractionMode = 'pan' | 'fire' | 'brush' | 'probe' | 'place-equation';
 
 export interface ParticleTrailSample {
   x: number;
@@ -37,6 +37,10 @@ export interface ParticleStepParams {
   damping: number;
   maxTrailLength?: number;
   maxExtent?: number;
+  /** Whether to include SDF wormhole generator fields (defaults to true). */
+  includeSdfField?: boolean;
+  /** Optional additional 2D vector field (e.g. placed 3×3 matrix equations). */
+  extraFieldAt?: (x: number, y: number) => [number, number];
 }
 
 export interface RegimeParticleColors {
@@ -447,26 +451,35 @@ export function stepCatastropheParticles(
       const safeU = Math.max(0, Math.min(mouthsByUniverse.length - 1, p.universeIdx));
       const mouths = mouthsByUniverse[safeU];
 
+      const includeSdf = params.includeSdfField !== false;
       let ax = 0;
       let ay = 0;
       let hitMouth: CompiledMouth | null = null;
       let hitGap = Infinity;
       let stillInsideTrackedMouth = false;
 
-      for (let mIdx = 0; mIdx < mouths.length; mIdx++) {
-        const m = mouths[mIdx];
-        evalCompiledMouthInto(m, p.x, p.y);
-        ax += _mouthScratch.ax;
-        ay += _mouthScratch.ay;
+      if (includeSdf) {
+        for (let mIdx = 0; mIdx < mouths.length; mIdx++) {
+          const m = mouths[mIdx];
+          evalCompiledMouthInto(m, p.x, p.y);
+          ax += _mouthScratch.ax;
+          ay += _mouthScratch.ay;
 
-        const hitEps = Math.max(m.effectiveR * 0.03, 0.015);
-        if (p.insideMouthKey === m.wormholeId && _mouthScratch.gap < hitEps * 3.5) {
-          stillInsideTrackedMouth = true;
+          const hitEps = Math.max(m.effectiveR * 0.03, 0.015);
+          if (p.insideMouthKey === m.wormholeId && _mouthScratch.gap < hitEps * 3.5) {
+            stillInsideTrackedMouth = true;
+          }
+          if (_mouthScratch.gap < hitEps && _mouthScratch.gap < hitGap) {
+            hitGap = _mouthScratch.gap;
+            hitMouth = m;
+          }
         }
-        if (_mouthScratch.gap < hitEps && _mouthScratch.gap < hitGap) {
-          hitGap = _mouthScratch.gap;
-          hitMouth = m;
-        }
+      }
+
+      if (params.extraFieldAt) {
+        const [ex, ey] = params.extraFieldAt(p.x, p.y);
+        ax += ex;
+        ay += ey;
       }
 
       if (p.insideMouthKey !== null && !stillInsideTrackedMouth) {

@@ -858,3 +858,140 @@ export function extractUniverseWireframeSegments(
 
   return items;
 }
+
+export interface ExplorerParticleTrailLike {
+  colorIndex: number;
+  trail: readonly { x: number; y: number; z: number; universeIdx: number }[];
+}
+
+const TRAIL_COLORS_RGB01: readonly [number, number, number][] = [
+  [0.22, 0.74, 0.97],
+  [0.98, 0.75, 0.14],
+  [0.20, 0.83, 0.60],
+  [0.98, 0.44, 0.52],
+  [0.75, 0.52, 0.99],
+  [0.98, 0.45, 0.09],
+];
+
+const MAX_TRAIL_SEGMENTS = 48 * 72;
+
+export interface ExplorerParticleTrailsHandle {
+  lines: THREE.LineSegments;
+  positions: Float32Array;
+  colors: Float32Array;
+  dispose: () => void;
+}
+
+/**
+ * Pre-allocates a reusable vertex-colored LineSegments object for 3D particle trajectory
+ * trails in the observer's current universe (zero per-frame GPU/JS allocation).
+ */
+export function createWormholeParticleTrailsHandle(): ExplorerParticleTrailsHandle {
+  const maxVerts = MAX_TRAIL_SEGMENTS * 2;
+  const positions = new Float32Array(maxVerts * 3);
+  const colors = new Float32Array(maxVerts * 3);
+  const geometry = new THREE.BufferGeometry();
+  const posAttr = new THREE.BufferAttribute(positions, 3);
+  posAttr.setUsage(THREE.DynamicDrawUsage);
+  const colAttr = new THREE.BufferAttribute(colors, 3);
+  colAttr.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute('position', posAttr);
+  geometry.setAttribute('color', colAttr);
+  geometry.setDrawRange(0, 0);
+
+  const material = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.72,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const lines = new THREE.LineSegments(geometry, material);
+  lines.frustumCulled = false;
+  lines.renderOrder = 2;
+
+  return {
+    lines,
+    positions,
+    colors,
+    dispose: () => {
+      geometry.dispose();
+      material.dispose();
+    },
+  };
+}
+
+/**
+ * Updates the pre-allocated 3D trail buffers for all particles currently in
+ * `activeUniverseIndex`, breaking cleanly across wormhole portal jumps.
+ */
+export function syncWormholeParticleTrails(
+  handle: ExplorerParticleTrailsHandle,
+  particles: readonly ExplorerParticleTrailLike[],
+  activeUniverseIndex: number,
+  isDarkTheme: boolean
+): number {
+  const { positions, colors, lines } = handle;
+  const mat = lines.material as THREE.LineBasicMaterial;
+  const desiredBlending = isDarkTheme ? THREE.AdditiveBlending : THREE.NormalBlending;
+  if (mat.blending !== desiredBlending) {
+    mat.blending = desiredBlending;
+    mat.opacity = isDarkTheme ? 0.72 : 0.65;
+    mat.needsUpdate = true;
+  }
+
+  let vertCount = 0;
+  const maxVerts = MAX_TRAIL_SEGMENTS * 2;
+
+  for (let pIdx = 0; pIdx < particles.length; pIdx++) {
+    const p = particles[pIdx];
+    const trail = p.trail;
+    const len = trail.length;
+    if (len < 2) continue;
+
+    const paletteIdx =
+      ((Math.floor(p.colorIndex) % TRAIL_COLORS_RGB01.length) + TRAIL_COLORS_RGB01.length) %
+      TRAIL_COLORS_RGB01.length;
+    const [baseR, baseG, baseB] = TRAIL_COLORS_RGB01[paletteIdx];
+
+    for (let i = 1; i < len; i++) {
+      if (vertCount + 2 > maxVerts) break;
+      const a = trail[i - 1];
+      const b = trail[i];
+      if (a.universeIdx !== activeUniverseIndex || b.universeIdx !== activeUniverseIndex) continue;
+
+      const t0 = (i - 1) / (len - 1);
+      const t1 = i / (len - 1);
+      const f0 = isDarkTheme ? t0 * t0 * 0.85 : 0.25 + t0 * 0.75;
+      const f1 = isDarkTheme ? t1 * t1 * 0.95 : 0.25 + t1 * 0.75;
+
+      const pOff = vertCount * 3;
+      positions[pOff + 0] = a.x;
+      positions[pOff + 1] = a.y;
+      positions[pOff + 2] = a.z;
+      positions[pOff + 3] = b.x;
+      positions[pOff + 4] = b.y;
+      positions[pOff + 5] = b.z;
+
+      colors[pOff + 0] = baseR * f0;
+      colors[pOff + 1] = baseG * f0;
+      colors[pOff + 2] = baseB * f0;
+      colors[pOff + 3] = baseR * f1;
+      colors[pOff + 4] = baseG * f1;
+      colors[pOff + 5] = baseB * f1;
+
+      vertCount += 2;
+    }
+  }
+
+  const posAttr = lines.geometry.getAttribute('position') as THREE.BufferAttribute;
+  const colAttr = lines.geometry.getAttribute('color') as THREE.BufferAttribute;
+  posAttr.needsUpdate = true;
+  colAttr.needsUpdate = true;
+  lines.geometry.setDrawRange(0, vertCount);
+  lines.visible = vertCount > 0;
+  return vertCount;
+}
+

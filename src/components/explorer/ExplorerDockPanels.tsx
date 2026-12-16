@@ -13,9 +13,15 @@ import {
   Gamepad2,
   GitBranch,
   Layers,
+  MousePointerClick,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
+  Scan,
+  Send,
   Sigma,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -37,6 +43,7 @@ import { TouchNumberField } from '../ui/TouchNumberField';
 import { MultiversePresetBar } from './MultiversePresetBar';
 import { ThroatPanel } from './ThroatPanel';
 import { SkyPanel, type UniverseSkyMeta } from './SkyPanel';
+import type { ExplorerParticleAimMode } from '../../utils/wormholeParticles3d';
 
 // ---------------------------------------------------------------------------
 // 1. Navigate Panel
@@ -291,6 +298,8 @@ export interface MultiverseDockPanelProps {
   onAddWormhole: () => void;
   showOverlay3d: boolean;
   onToggleOverlay3d: () => void;
+  showSelfMarker: boolean;
+  onToggleSelfMarker: () => void;
   overlaps: readonly MouthOverlapWarning[];
   onFixFirstOverlap: () => void;
   architectOpen: boolean;
@@ -312,6 +321,8 @@ export const MultiverseDockPanel: React.FC<MultiverseDockPanelProps> = ({
   onAddWormhole,
   showOverlay3d,
   onToggleOverlay3d,
+  showSelfMarker,
+  onToggleSelfMarker,
   overlaps,
   onFixFirstOverlap,
   architectOpen,
@@ -409,24 +420,44 @@ export const MultiverseDockPanel: React.FC<MultiverseDockPanelProps> = ({
         </button>
       </div>
 
-      {/* Single 3D Guides toggle (removed from Architect header per spec) */}
-      <button
-        type="button"
-        aria-pressed={showOverlay3d}
-        onClick={onToggleOverlay3d}
-        title="Toggle translucent 3D wireframe placement cages in the viewport (tap a cage to select its mouth)"
-        className={`flex min-h-[36px] items-center justify-between rounded border px-2.5 py-1.5 text-[11px] font-semibold transition ${
-          showOverlay3d
-            ? 'border-sky-400 bg-sky-950/85 text-sky-100'
-            : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white'
-        }`}
-      >
-        <span className="flex items-center gap-2">
-          <Box className="h-3.5 w-3.5" />
-          <span>3D Guides</span>
-        </span>
-        <span className="font-mono text-[10px]">{showOverlay3d ? 'On' : 'Off'}</span>
-      </button>
+      {/* 3D Guides & Observer Self-Reflection toggles */}
+      <div className="flex flex-col gap-1.5">
+        <button
+          type="button"
+          aria-pressed={showOverlay3d}
+          onClick={onToggleOverlay3d}
+          title="Toggle translucent 3D wireframe placement cages in the viewport (tap a cage to select its mouth)"
+          className={`flex min-h-[36px] items-center justify-between rounded border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+            showOverlay3d
+              ? 'border-sky-400 bg-sky-950/85 text-sky-100'
+              : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Box className="h-3.5 w-3.5" />
+            <span>3D Guides</span>
+          </span>
+          <span className="font-mono text-[10px] tabular-nums">{showOverlay3d ? 'On' : 'Off'}</span>
+        </button>
+
+        <button
+          type="button"
+          aria-pressed={showSelfMarker}
+          onClick={onToggleSelfMarker}
+          title="Show a 3D square marker with forward indicator at your camera pose when seen through wormhole loops"
+          className={`flex min-h-[36px] items-center justify-between rounded border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+            showSelfMarker
+              ? 'border-cyan-400/80 bg-cyan-950/80 text-cyan-100'
+              : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Scan className="h-3.5 w-3.5" />
+            <span>Self Reflection</span>
+          </span>
+          <span className="font-mono text-[10px] tabular-nums">{showSelfMarker ? 'On' : 'Off'}</span>
+        </button>
+      </div>
 
       {overlaps.length > 0 && (
         <button
@@ -831,3 +862,272 @@ export const RenderDockPanel: React.FC<RenderDockPanelProps> = ({
     </div>
   );
 };
+
+// ---------------------------------------------------------------------------
+// 7. Particles Dock Panel (3D Rolling Wormhole Balls)
+// ---------------------------------------------------------------------------
+
+const THROW_SPEED_PRESETS = [
+  { label: '1.5', value: 1.5 },
+  { label: '3.6', value: 3.6 },
+  { label: '6.5', value: 6.5 },
+  { label: '10', value: 10 },
+];
+
+const BALL_RADIUS_PRESETS = [
+  { label: '0.10', value: 0.1 },
+  { label: '0.16', value: 0.16 },
+  { label: '0.24', value: 0.24 },
+];
+
+const SIM_SPEED_PRESETS = [
+  { label: '0.5×', value: 0.5 },
+  { label: '1.0×', value: 1.0 },
+  { label: '2.0×', value: 2.0 },
+];
+
+const DAMPING_PRESETS = [
+  { label: '0', value: 0 },
+  { label: '0.15', value: 0.15 },
+  { label: '0.5', value: 0.5 },
+];
+
+export interface ParticlesDockPanelProps {
+  particleCount: number;
+  maxParticles: number;
+  wormholeCount: number;
+  running: boolean;
+  onToggleRunning: () => void;
+  showTrails: boolean;
+  onToggleTrails: () => void;
+  placeOnClick: boolean;
+  onTogglePlaceOnClick: () => void;
+  aimMode: ExplorerParticleAimMode;
+  onChangeAimMode: (mode: ExplorerParticleAimMode) => void;
+  throwSpeed: number;
+  onChangeThrowSpeed: (speed: number) => void;
+  ballRadius: number;
+  onChangeBallRadius: (radius: number) => void;
+  simSpeed: number;
+  onChangeSimSpeed: (speed: number) => void;
+  damping: number;
+  onChangeDamping: (damping: number) => void;
+  onThrowSingle: () => void;
+  onThrowVolley: () => void;
+  onClearAll: () => void;
+}
+
+export const ParticlesDockPanel: React.FC<ParticlesDockPanelProps> = ({
+  particleCount,
+  maxParticles,
+  wormholeCount,
+  running,
+  onToggleRunning,
+  showTrails,
+  onToggleTrails,
+  placeOnClick,
+  onTogglePlaceOnClick,
+  aimMode,
+  onChangeAimMode,
+  throwSpeed,
+  onChangeThrowSpeed,
+  ballRadius,
+  onChangeBallRadius,
+  simSpeed,
+  onChangeSimSpeed,
+  damping,
+  onChangeDamping,
+  onThrowSingle,
+  onThrowVolley,
+  onClearAll,
+}) => (
+  <div className="flex flex-col gap-2.5">
+    {/* Primary Throw Actions */}
+    <div className="flex flex-col gap-1.5">
+      <div className="grid grid-cols-[1fr_auto] gap-1.5">
+        <button
+          type="button"
+          onClick={onThrowSingle}
+          title="Spawn a rolling 3D ball nearby and throw it toward the nearest wormhole (Hotkey: B)"
+          className="flex min-h-[38px] items-center justify-center gap-2 rounded border border-fuchsia-400/80 bg-fuchsia-950/80 px-3 py-1.5 text-xs font-semibold text-fuchsia-100 transition hover:border-fuchsia-300 hover:bg-fuchsia-900/80"
+        >
+          <Send className="h-3.5 w-3.5 text-fuchsia-300" />
+          <span>{wormholeCount > 0 ? 'Throw at Wormhole' : 'Throw Ball'}</span>
+          <kbd className="ml-auto rounded border border-fuchsia-500/40 bg-slate-950 px-1.5 py-0.5 font-mono text-[9.5px] text-fuchsia-200">
+            B
+          </kbd>
+        </button>
+
+        <button
+          type="button"
+          onClick={onThrowVolley}
+          title="Launch a ring of 8 rolling balls toward the nearest wormhole"
+          className="flex min-h-[38px] items-center justify-center rounded border border-cyan-400/70 bg-cyan-950/75 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-900/80 whitespace-nowrap"
+        >
+          Ring (8)
+        </button>
+      </div>
+
+      {/* Click-in-3D-Space Placement Toggle */}
+      <button
+        type="button"
+        aria-pressed={placeOnClick}
+        onClick={onTogglePlaceOnClick}
+        title="Click anywhere in the 3D viewport to place a rolling ball nearby and cast it (drag to orbit still works)"
+        className={`flex min-h-[36px] w-full items-center justify-between rounded border px-2.5 py-1.5 text-[11px] font-semibold transition ${
+          placeOnClick
+            ? 'border-cyan-400/85 bg-cyan-950/80 text-cyan-100'
+            : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white'
+        }`}
+      >
+        <span className="flex items-center gap-2">
+          <MousePointerClick className="h-3.5 w-3.5" />
+          <span>Click Viewport to Throw</span>
+        </span>
+        <span className="font-mono text-[10px]">{placeOnClick ? 'On' : 'Off'}</span>
+      </button>
+
+      {placeOnClick && (
+        <p className="text-[10px] leading-snug text-cyan-200/80">
+          Tap the 3D view to place and cast a ball near you. Dragging still orbits normally.
+        </p>
+      )}
+    </div>
+
+    {/* Launch Direction Mode */}
+    <div className="flex flex-col gap-1 border-t border-slate-800/90 pt-2">
+      <span className="text-[10px] font-medium text-slate-400">Launch Target</span>
+      <div className="grid grid-cols-3 gap-1">
+        {(
+          [
+            {
+              id: 'nearest-mouth' as const,
+              label: 'Wormhole',
+              title: 'Aim directly at the center of the nearest wormhole mouth',
+            },
+            {
+              id: 'ray' as const,
+              label: 'View Ray',
+              title: 'Throw straight along camera or clicked viewport direction',
+            },
+            {
+              id: 'drop' as const,
+              label: 'Drop',
+              title: 'Place stationary near you and let local gravity pull it in',
+            },
+          ] as const
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            aria-pressed={aimMode === item.id}
+            title={item.title}
+            onClick={() => onChangeAimMode(item.id)}
+            className={`min-h-[32px] rounded border px-1.5 py-1 text-[10.5px] font-semibold transition whitespace-nowrap ${
+              aimMode === item.id
+                ? 'border-fuchsia-400/85 bg-fuchsia-950/85 text-fuchsia-100'
+                : 'border-slate-700 bg-slate-900 text-slate-400 hover:border-slate-500 hover:text-slate-100'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+    </div>
+
+    {/* Playback, Trails, Clear */}
+    <div className="grid grid-cols-3 gap-1.5 border-t border-slate-800/90 pt-2">
+      <button
+        type="button"
+        aria-pressed={running}
+        onClick={onToggleRunning}
+        className={`flex min-h-[34px] items-center justify-center gap-1.5 rounded border px-2 py-1 text-[11px] font-semibold transition ${
+          running
+            ? 'border-emerald-400/70 bg-emerald-950/70 text-emerald-100'
+            : 'border-amber-400/70 bg-amber-950/70 text-amber-100'
+        }`}
+      >
+        {running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+        <span>{running ? 'Pause' : 'Resume'}</span>
+      </button>
+
+      <button
+        type="button"
+        aria-pressed={showTrails}
+        onClick={onToggleTrails}
+        className={`flex min-h-[34px] items-center justify-center rounded border px-2 py-1 text-[11px] font-semibold transition ${
+          showTrails
+            ? 'border-cyan-400/75 bg-cyan-950/75 text-cyan-100'
+            : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white'
+        }`}
+      >
+        <span>Trails {showTrails ? 'On' : 'Off'}</span>
+      </button>
+
+      <button
+        type="button"
+        disabled={particleCount === 0}
+        onClick={onClearAll}
+        className="flex min-h-[34px] items-center justify-center gap-1 rounded border border-rose-500/45 bg-rose-950/40 px-2 py-1 text-[11px] font-semibold text-rose-200 transition hover:border-rose-400 hover:bg-rose-950/75 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+        <span>Clear</span>
+      </button>
+    </div>
+
+    {/* Physics Sliders */}
+    <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2">
+      <TouchNumberField
+        label="Throw speed"
+        min={0.5}
+        max={12}
+        step={0.1}
+        value={throwSpeed}
+        display={throwSpeed.toFixed(1)}
+        presets={THROW_SPEED_PRESETS}
+        onChange={onChangeThrowSpeed}
+      />
+
+      <TouchNumberField
+        label="Ball size"
+        min={0.06}
+        max={0.35}
+        step={0.01}
+        value={ballRadius}
+        display={ballRadius.toFixed(2)}
+        presets={BALL_RADIUS_PRESETS}
+        onChange={onChangeBallRadius}
+      />
+
+      <TouchNumberField
+        label="Sim speed"
+        min={0.1}
+        max={3}
+        step={0.05}
+        value={simSpeed}
+        display={`${simSpeed.toFixed(2)}×`}
+        presets={SIM_SPEED_PRESETS}
+        onChange={onChangeSimSpeed}
+      />
+
+      <TouchNumberField
+        label="Damping"
+        min={0}
+        max={1.2}
+        step={0.05}
+        value={damping}
+        display={damping.toFixed(2)}
+        presets={DAMPING_PRESETS}
+        onChange={onChangeDamping}
+      />
+    </div>
+
+    <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono tabular-nums">
+      <span>Rolling 3D spheres · throat-traversable</span>
+      <span>
+        {particleCount} / {maxParticles}
+      </span>
+    </div>
+  </div>
+);
+

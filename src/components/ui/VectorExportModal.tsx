@@ -100,6 +100,11 @@ const CATASTROPHE_SDF_LAYERS: readonly LayerToggleItem[] = [
     hint: 'Active live probe trajectories',
   },
   {
+    key: 'matrixEquations',
+    label: 'Placed 3×3 Matrix Equations',
+    hint: 'Isolated modulus bands, folds, zero curves & origin reticles',
+  },
+  {
     key: 'axisRulers',
     label: 'Axis Rulers & Labels',
     hint: 'Calibrated X/Y domain labels & ticks',
@@ -123,6 +128,11 @@ const CATASTROPHE_METRIC_LAYERS: readonly LayerToggleItem[] = [
     hint: 'Calibration domain box',
   },
   {
+    key: 'matrixEquations',
+    label: 'Placed 3×3 Matrix Equations',
+    hint: 'Isolated modulus bands, folds, zero curves & origin reticles',
+  },
+  {
     key: 'axisRulers',
     label: 'Axis Rulers & Labels',
     hint: 'Calibrated X/Y domain labels & ticks',
@@ -144,6 +154,11 @@ const EXPLORER_LAYERS: readonly LayerToggleItem[] = [
     key: 'wireframeCages',
     label: '3D Wireframe Cages',
     hint: 'Projected 3D mouth placement cages & orientation axes',
+  },
+  {
+    key: 'selfReflection',
+    label: 'Observer Self-Reflection',
+    hint: 'Ray-traced 3D square marker & forward indicator seen through wormhole loops',
   },
   {
     key: 'diagnosticRegions',
@@ -330,6 +345,7 @@ export const VectorExportModal: React.FC<VectorExportModalProps> = ({
         throatSilhouettes: enabled,
         wireframeCages: enabled,
         animationPath: enabled,
+        selfReflection: enabled,
       });
     } else {
       setCatLayers((prev) => {

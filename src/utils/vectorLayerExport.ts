@@ -48,6 +48,15 @@ import {
 } from './wormholeMultiverse.ts';
 import { extractUniverseWireframeSegments } from './wormholeOverlay3d.ts';
 import { wormholeSdf } from './wormholeSdf.ts';
+import {
+  IDENTITY_MAT3,
+  controlToScreenProjected,
+  extractEquationContours,
+  getAlgebraBackend,
+  screenToControlProjected,
+  type Mat3RowMajor,
+  type PlacedMatrixEquation,
+} from './catastropheEquations.ts';
 
 export type VectorDetailLevel = 'fast' | 'standard' | 'fine';
 export type VectorColorMode = 'theme' | 'ink-dark' | 'ink-light';
@@ -63,6 +72,7 @@ export interface CatastropheVectorLayerFlags {
   generatorOutlines: boolean;
   paintedField: boolean;
   particles: boolean;
+  matrixEquations?: boolean;
   axisRulers: boolean;
 }
 
@@ -72,6 +82,7 @@ export interface ExplorerVectorLayerFlags {
   throatSilhouettes: boolean;
   wireframeCages: boolean;
   animationPath: boolean;
+  selfReflection?: boolean;
 }
 
 export interface VectorExportCommonOptions {
@@ -96,6 +107,10 @@ export interface CatastropheVectorExportInput extends VectorExportCommonOptions 
   maxSteps: number;
   maxCrossings: number;
   layers: CatastropheVectorLayerFlags;
+  viewProj?: Mat3RowMajor;
+  viewProjInv?: Mat3RowMajor;
+  matrixEquations?: readonly PlacedMatrixEquation[];
+  mathParameterValues?: Readonly<Record<string, number>>;
 }
 
 export interface ExplorerVectorExportInput extends VectorExportCommonOptions {
@@ -475,10 +490,20 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
   const strokeScale = Math.max(0.25, Math.min(4, input.strokeScale));
   const { theme, colorMode, layers } = input;
 
-  const worldToSvg = (wx: number, wy: number): [number, number] => [
-    ((wx - (cx - halfW)) / (2 * halfW)) * width,
-    ((cy + halfH - wy) / (2 * halfH)) * height,
-  ];
+  const viewProj = input.viewProj ?? IDENTITY_MAT3;
+  const viewProjInv = input.viewProjInv ?? IDENTITY_MAT3;
+  const worldToSvg = (wx: number, wy: number): [number, number] => {
+    const pt = controlToScreenProjected(
+      wx,
+      wy,
+      width,
+      height,
+      input.controlCenter,
+      orthoScale,
+      viewProj
+    );
+    return pt ?? [-10000, -10000];
+  };
   const pxPerWorld = height / (2 * halfH);
 
   const svgGroups: string[] = [];
@@ -538,10 +563,21 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
     const maxCrossings = Math.max(input.maxCrossings, 1);
 
     for (let j = 0; j <= ny; j++) {
-      const wy = cy + halfH - (j / ny) * (2 * halfH);
+      const sy = (j / ny) * height;
       for (let i = 0; i <= nx; i++) {
-        const wx = cx - halfW + (i / nx) * (2 * halfW);
+        const sx = (i / nx) * width;
         const idx = j * stride + i;
+        const projected = screenToControlProjected(
+          sx,
+          sy,
+          width,
+          height,
+          input.controlCenter,
+          orthoScale,
+          viewProjInv
+        );
+        const wx = projected ? projected[0] : cx - halfW + (i / nx) * (2 * halfW);
+        const wy = projected ? projected[1] : cy + halfH - (j / ny) * (2 * halfH);
         const res = traceCpuRay(
           mv,
           [wx, wy, ORTHO_START_Z],
@@ -1277,6 +1313,185 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
     pushLayer('particles', 'Particle Probes & Trails', items.join('\n'));
   }
 
+  // 11b. Placed 3×3 Matrix Equations (Modulus Bands, Warped Grid, Folds, Zeros, Vectors, Origins)
+  if (
+    layers.matrixEquations !== false &&
+    input.matrixEquations &&
+    input.matrixEquations.length > 0
+  ) {
+    const paramVals = input.mathParameterValues ?? {};
+    const eqItems: string[] = [];
+    const bounds = {
+      minX: cx - halfW * 1.4,
+      maxX: cx + halfW * 1.4,
+      minY: cy - halfH * 1.4,
+      maxY: cy + halfH * 1.4,
+    };
+
+    for (const eq of input.matrixEquations) {
+      if (!eq.visible) continue;
+      const backend = getAlgebraBackend(eq.algebra);
+      const compiled = backend.compileMatrix3x3(eq.matrix);
+      if (compiled.hasErrors) continue;
+
+      const eqCol = resolveColor(eq.color, colorMode, 'accent');
+      const [ox, oy] = eq.origin;
+      const maxR = eq.clipRadius !== null && eq.clipRadius > 0 ? eq.clipRadius : Math.max(halfW, halfH) * 1.2;
+
+      // Modulus distance rings (origin-centered isolines)
+      if (eq.layers.bands && eq.shading.enabled) {
+        const spacing = Math.max(0.1, eq.shading.bandSpacing);
+        let ringD = '';
+        for (let r = spacing; r <= maxR + 1e-4; r += spacing) {
+          const segs = 64;
+          let started = false;
+          for (let s = 0; s <= segs; s++) {
+            const ang = (s / segs) * PI2;
+            const pt = controlToScreenProjected(
+              ox + Math.cos(ang) * r,
+              oy + Math.sin(ang) * r,
+              width,
+              height,
+              input.controlCenter,
+              orthoScale,
+              viewProj
+            );
+            if (!pt) {
+              started = false;
+              continue;
+            }
+            ringD += `${started ? 'L' : 'M'}${fmt(pt[0])} ${fmt(pt[1])}`;
+            started = true;
+          }
+        }
+        if (ringD) {
+          eqItems.push(
+            `    <path d="${ringD}" fill="none" stroke="${eqCol}" stroke-width="${fmt(
+              0.9 * strokeScale
+            )}" stroke-opacity="${fmt(Math.min(0.85, eq.shading.opacity * 1.15))}" />`
+          );
+          pathCount += 1;
+        }
+      }
+
+      // Fold & Zero contours via marching squares
+      if (eq.layers.folds || eq.layers.zeroCurves) {
+        const contours = extractEquationContours(eq, compiled, paramVals, bounds, 40, 40);
+        const segsToD = (segs: readonly { x0: number; y0: number; x1: number; y1: number }[]) => {
+          let d = '';
+          for (const s of segs) {
+            const p0 = controlToScreenProjected(
+              s.x0,
+              s.y0,
+              width,
+              height,
+              input.controlCenter,
+              orthoScale,
+              viewProj
+            );
+            const p1 = controlToScreenProjected(
+              s.x1,
+              s.y1,
+              width,
+              height,
+              input.controlCenter,
+              orthoScale,
+              viewProj
+            );
+            if (!p0 || !p1) continue;
+            d += `M${fmt(p0[0])} ${fmt(p0[1])}L${fmt(p1[0])} ${fmt(p1[1])}`;
+          }
+          return d;
+        };
+
+        if (eq.layers.folds && contours.foldSegments.length > 0) {
+          const d = segsToD(contours.foldSegments);
+          if (d) {
+            eqItems.push(
+              `    <path d="${d}" fill="none" stroke="${resolveColor(
+                '#fbbf24',
+                colorMode,
+                'primary'
+              )}" stroke-width="${fmt(1.8 * strokeScale)}" stroke-linecap="round" />`
+            );
+            pathCount += 1;
+          }
+        }
+
+        if (eq.layers.zeroCurves) {
+          const dxD = segsToD(contours.zeroXSegments);
+          if (dxD) {
+            eqItems.push(
+              `    <path d="${dxD}" fill="none" stroke="${eqCol}" stroke-width="${fmt(
+                1.2 * strokeScale
+              )}" stroke-dasharray="5 4" stroke-opacity="0.82" />`
+            );
+            pathCount += 1;
+          }
+          const dyD = segsToD(contours.zeroYSegments);
+          if (dyD) {
+            eqItems.push(
+              `    <path d="${dyD}" fill="none" stroke="${resolveColor(
+                '#e2e8f0',
+                colorMode,
+                'secondary'
+              )}" stroke-width="${fmt(1.1 * strokeScale)}" stroke-dasharray="2 4" stroke-opacity="0.72" />`
+            );
+            pathCount += 1;
+          }
+          for (const [ex, ey] of contours.equilibria) {
+            const pt = controlToScreenProjected(
+              ex,
+              ey,
+              width,
+              height,
+              input.controlCenter,
+              orthoScale,
+              viewProj
+            );
+            if (!pt) continue;
+            eqItems.push(
+              `    <circle cx="${fmt(pt[0])}" cy="${fmt(pt[1])}" r="${fmt(
+                4 * strokeScale
+              )}" fill="none" stroke="${eqCol}" stroke-width="${fmt(1.6 * strokeScale)}" />`
+            );
+            pathCount += 1;
+          }
+        }
+      }
+
+      // Origin Crosshair Marker
+      const oPt = controlToScreenProjected(
+        ox,
+        oy,
+        width,
+        height,
+        input.controlCenter,
+        orthoScale,
+        viewProj
+      );
+      if (oPt) {
+        eqItems.push(
+          `    <circle cx="${fmt(oPt[0])}" cy="${fmt(oPt[1])}" r="${fmt(
+            6.5 * strokeScale
+          )}" fill="none" stroke="${eqCol}" stroke-width="${fmt(1.6 * strokeScale)}" />`
+        );
+        eqItems.push(
+          `    <path d="M${fmt(oPt[0] - 10)} ${fmt(oPt[1])}L${fmt(oPt[0] + 10)} ${fmt(
+            oPt[1]
+          )}M${fmt(oPt[0])} ${fmt(oPt[1] - 10)}L${fmt(oPt[0])} ${fmt(
+            oPt[1] + 10
+          )}" fill="none" stroke="${eqCol}" stroke-width="${fmt(1.2 * strokeScale)}" />`
+        );
+        pathCount += 2;
+      }
+    }
+
+    if (eqItems.length > 0) {
+      pushLayer('matrix-equations', 'Placed 3×3 Matrix Equations', eqItems.join('\n'));
+    }
+  }
+
   // 12. Calibrated Axis Rulers & Ticks
   if (layers.axisRulers) {
     const tickCol = resolveColor(rgb01ToHex(theme.catastrophe.gridAxis), colorMode, 'secondary');
@@ -1414,8 +1629,12 @@ export function exportWormholeExplorerSvg(input: ExplorerVectorExportInput): Vec
   }
 
   // Raymarch the 3D screen lattice if any ray-traced layer is active
+  const includeSelfReflection = Boolean(layers.selfReflection);
   const needRayGrid =
-    layers.diagnosticRegions || layers.skyGrid || layers.throatSilhouettes;
+    layers.diagnosticRegions ||
+    layers.skyGrid ||
+    layers.throatSilhouettes ||
+    includeSelfReflection;
   const nx = getDetailGridCols(input.detail);
   const ny = Math.max(32, Math.round(nx / aspect));
   const stride = nx + 1;
@@ -1431,6 +1650,7 @@ export function exportWormholeExplorerSvg(input: ExplorerVectorExportInput): Vec
   const universeIds = new Int32Array(vertCount);
   const crossingArr = new Int32Array(vertCount);
   const regionKey = new Int32Array(vertCount);
+  const selfMarkerArr = new Int32Array(vertCount);
 
   if (needRayGrid) {
     const mv = compileCpuMultiverse(graph);
@@ -1452,12 +1672,21 @@ export function exportWormholeExplorerSvg(input: ExplorerVectorExportInput): Vec
           startUniverse,
           false,
           maxSteps,
-          maxCrossings
+          maxCrossings,
+          includeSelfReflection
+            ? {
+                enabled: true,
+                cameraPosition: input.cameraPosition,
+                cameraQuaternion: safeQuat,
+                stopOnHit: false,
+              }
+            : undefined
         );
         const idx = j * stride + i;
         universeIds[idx] = res.universeIdx;
         crossingArr[idx] = res.hitBounceCap ? 99 : res.crossings;
         regionKey[idx] = res.hitBounceCap ? -1 : res.universeIdx * 64 + res.crossings;
+        selfMarkerArr[idx] = res.selfMarkerPart;
         const rot = mv.universeRots[res.universeIdx] ?? [0, 0];
         const [u, v] = directionToEquirectUv(res.finalRay, rot);
         uvU[idx] = u;
@@ -1834,6 +2063,106 @@ export function exportWormholeExplorerSvg(input: ExplorerVectorExportInput): Vec
     });
 
     pushLayer('animation-path', 'Camera Animation Path', items.join('\n'));
+  }
+
+  // 7. Observer Self-Reflection 3D Square Marker Layer (frame + top up-notch + -Z forward gaze arrow)
+  if (includeSelfReflection) {
+    const cw = width / nx;
+    const ch = height / ny;
+    const frameFills: string[] = [];
+    const forwardFills: string[] = [];
+
+    for (let j = 0; j < ny; j++) {
+      const y = ys[j];
+      let runStart = -1;
+      let runKind = 0; // 1 = frame/notch, 2 = forward arrow
+
+      const flush = (endIdx: number) => {
+        if (runStart < 0 || runKind === 0) return;
+        const rx = xs[runStart];
+        const rw = (endIdx - runStart) * cw + 0.35;
+        const rectPath = `M${fmt(rx)} ${fmt(y)}h${fmt(rw)}v${fmt(ch + 0.35)}h${fmt(-rw)}Z`;
+        if (runKind === 2) forwardFills.push(rectPath);
+        else frameFills.push(rectPath);
+        runStart = -1;
+        runKind = 0;
+      };
+
+      for (let i = 0; i < nx; i++) {
+        const part = selfMarkerArr[j * stride + i];
+        const kind = part === 2 ? 2 : part > 0 ? 1 : 0;
+        if (kind !== runKind) {
+          flush(i);
+          if (kind !== 0) {
+            runStart = i;
+            runKind = kind;
+          }
+        }
+      }
+      flush(nx);
+    }
+
+    const frameEdges = extractLabelBoundarySegments(
+      nx,
+      ny,
+      xs,
+      ys,
+      selfMarkerArr,
+      (a, b) => (a === 1 || a === 3) !== (b === 1 || b === 3)
+    );
+    const forwardEdges = extractLabelBoundarySegments(
+      nx,
+      ny,
+      xs,
+      ys,
+      selfMarkerArr,
+      (a, b) => (a === 2) !== (b === 2)
+    );
+
+    const frameCol = resolveColor(
+      rgb01ToHex(theme.catastrophe.arrowFlat),
+      colorMode,
+      'primary'
+    );
+    const forwardCol = resolveColor(
+      rgb01ToHex(theme.catastrophe.foldGlow),
+      colorMode,
+      'accent'
+    );
+
+    const items: string[] = [];
+    if (frameFills.length > 0) {
+      items.push(
+        `    <path id="self-reflection-frame-fill" d="${frameFills.join('')}" fill="${frameCol}" fill-opacity="0.32" />`
+      );
+      pathCount += 1;
+    }
+    const dFrame = segmentsToPathD(frameEdges);
+    if (dFrame) {
+      items.push(
+        `    <path id="self-reflection-frame" d="${dFrame}" fill="none" stroke="${frameCol}" stroke-width="${fmt(
+          1.45 * strokeScale
+        )}" stroke-linecap="round" stroke-linejoin="round" />`
+      );
+      pathCount += 1;
+    }
+    if (forwardFills.length > 0) {
+      items.push(
+        `    <path id="self-reflection-forward-fill" d="${forwardFills.join('')}" fill="${forwardCol}" fill-opacity="0.45" />`
+      );
+      pathCount += 1;
+    }
+    const dForward = segmentsToPathD(forwardEdges);
+    if (dForward) {
+      items.push(
+        `    <path id="self-reflection-forward" d="${dForward}" fill="none" stroke="${forwardCol}" stroke-width="${fmt(
+          1.55 * strokeScale
+        )}" stroke-linecap="round" stroke-linejoin="round" />`
+      );
+      pathCount += 1;
+    }
+
+    pushLayer('self-reflection', 'Observer Self-Reflection', items.join('\n'));
   }
 
   const svg = [

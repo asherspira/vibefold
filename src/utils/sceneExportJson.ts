@@ -71,6 +71,21 @@ import {
   parseWormholeShape,
   wormholeShapeIdToName,
 } from './wormholeSdf.ts';
+import {
+  EQUATION_COLOR_PALETTE,
+  IDENTITY_MATRIX_EXPRS,
+  cloneMatrix3x3Exprs,
+  createDefaultMathParameter,
+  createDefaultViewProjectionState,
+  type AlgebraKind,
+  type EquationBandMode,
+  type MathParameterDef,
+  type Matrix3x3Exprs,
+  type ParticleForceSource,
+  type PlacedMatrixEquation,
+  type ViewProjectionPresetId,
+  type ViewProjectionState,
+} from './catastropheEquations.ts';
 
 export interface SceneExportThemeInfo {
   paletteId: string;
@@ -128,6 +143,11 @@ export interface CatastropheSceneExportInput {
     cursorSimCoords: readonly [number, number];
     sample: MathTelemetrySample | null;
   };
+  viewProjection?: ViewProjectionState;
+  mathParameters?: readonly MathParameterDef[];
+  matrixEquations?: readonly PlacedMatrixEquation[];
+  selectedEquationId?: string | null;
+  particleForceSource?: ParticleForceSource;
 }
 
 export interface WormholeExplorerSceneExportInput {
@@ -148,6 +168,7 @@ export interface WormholeExplorerSceneExportInput {
     diagnosticMode: 0 | 1 | 2;
     quality: number;
     showOverlay3d: boolean;
+    showSelfMarker?: boolean;
   };
   skyFileLabelsByUniverseId?: Readonly<Record<string, string | null | undefined>>;
   overlaps?: readonly MouthOverlapWarning[];
@@ -500,6 +521,45 @@ export function serializeCatastropheLabScene(input: CatastropheSceneExportInput)
       ] as [number, number],
       sample: input.telemetry.sample,
     },
+    graphingCalculator: {
+      viewProjection: input.viewProjection ?? createDefaultViewProjectionState(),
+      parameters: (input.mathParameters ?? []).map((p) => ({
+        name: p.name,
+        value: roundNum(p.value),
+        min: roundNum(p.min),
+        max: roundNum(p.max),
+        step: roundNum(p.step),
+        animated: p.animated,
+        speed: roundNum(p.speed),
+      })),
+      selectedEquationId: input.selectedEquationId ?? null,
+      particleForceSource: input.particleForceSource ?? 'combined',
+      equations: (input.matrixEquations ?? []).map((eq) => ({
+        id: eq.id,
+        name: eq.name,
+        visible: eq.visible,
+        algebra: eq.algebra,
+        color: eq.color,
+        origin: [roundNum(eq.origin[0]), roundNum(eq.origin[1])] as [number, number],
+        matrix: cloneMatrix3x3Exprs(eq.matrix),
+        clipRadius: eq.clipRadius !== null ? roundNum(eq.clipRadius) : null,
+        shading: {
+          enabled: eq.shading.enabled,
+          opacity: roundNum(eq.shading.opacity),
+          bandSpacing: roundNum(eq.shading.bandSpacing),
+          bandMode: eq.shading.bandMode,
+          bandContrast: roundNum(eq.shading.bandContrast),
+        },
+        layers: {
+          bands: eq.layers.bands,
+          vectors: eq.layers.vectors,
+          warpedGrid: eq.layers.warpedGrid,
+          folds: eq.layers.folds,
+          zeroCurves: eq.layers.zeroCurves,
+          warpStrength: roundNum(eq.layers.warpStrength),
+        },
+      })),
+    },
   };
 
   return JSON.stringify(payload, null, 2);
@@ -582,6 +642,7 @@ export function serializeWormholeExplorerScene(input: WormholeExplorerSceneExpor
       diagnosticModeName,
       quality: roundNum(input.rendering.quality),
       showOverlay3d: input.rendering.showOverlay3d,
+      showSelfMarker: input.rendering.showSelfMarker ?? true,
     },
     universes: input.graph.universes.map((u, index) => {
       const { textureLayer, ...rest } = u;
@@ -758,6 +819,11 @@ export interface ParsedCatastropheLabScene {
     stickyCursor: boolean;
     cursorSimCoords: [number, number];
   };
+  viewProjection: ViewProjectionState;
+  mathParameters: MathParameterDef[];
+  matrixEquations: PlacedMatrixEquation[];
+  selectedEquationId: string | null;
+  particleForceSource: ParticleForceSource;
   warnings: string[];
 }
 
@@ -781,6 +847,7 @@ export interface ParsedWormholeExplorerScene {
     diagnosticMode?: 0 | 1 | 2;
     quality?: number;
     showOverlay3d?: boolean;
+    showSelfMarker?: boolean;
   };
   animation?: {
     interpolation?: InterpolationMode;
@@ -870,6 +937,7 @@ const VALID_INTERACTION_MODES = new Set<CatastropheInteractionMode>([
   'fire',
   'brush',
   'probe',
+  'place-equation',
 ]);
 
 const VALID_BRUSH_FALLOFFS = new Set<BrushFalloffProfile>([
@@ -1334,6 +1402,121 @@ export function parseCatastropheLabSceneJson(json: string): ParsedCatastropheLab
     cursorSimCoords: parseVec2(telemetryObj?.cursorSimCoords, [0, 0]),
   };
 
+  // Graphing Calculator (3×3 View Projection, Shared Parameters & Placed 3×3 Matrix Equations)
+  const parseMatrix3x3Exprs = (rawMat: unknown, fallback: Matrix3x3Exprs): Matrix3x3Exprs => {
+    if (!Array.isArray(rawMat) || rawMat.length !== 3) return cloneMatrix3x3Exprs(fallback);
+    const out: Matrix3x3Exprs = cloneMatrix3x3Exprs(fallback);
+    for (let r = 0; r < 3; r++) {
+      const row = rawMat[r];
+      if (!Array.isArray(row) || row.length !== 3) return cloneMatrix3x3Exprs(fallback);
+      for (let c = 0; c < 3; c++) {
+        out[r][c] = typeof row[c] === 'string' ? row[c] : String(row[c] ?? fallback[r][c]);
+      }
+    }
+    return out;
+  };
+
+  const graphCalcObj = asRecord(root.graphingCalculator);
+  const rawProjObj = asRecord(graphCalcObj?.viewProjection);
+  const validProjPresets = new Set<ViewProjectionPresetId>([
+    'identity',
+    'rotate',
+    'affine-skew',
+    'scale',
+    'projective-tilt',
+    'reflect',
+    'custom',
+  ]);
+  const viewProjection: ViewProjectionState = {
+    preset:
+      typeof rawProjObj?.preset === 'string' &&
+      validProjPresets.has(rawProjObj.preset as ViewProjectionPresetId)
+        ? (rawProjObj.preset as ViewProjectionPresetId)
+        : 'identity',
+    entries: parseMatrix3x3Exprs(rawProjObj?.entries, IDENTITY_MATRIX_EXPRS),
+  };
+
+  const rawParams = Array.isArray(graphCalcObj?.parameters) ? graphCalcObj.parameters : [];
+  const mathParameters: MathParameterDef[] = [];
+  for (const item of rawParams) {
+    const rec = asRecord(item);
+    if (!rec || typeof rec.name !== 'string' || !rec.name.trim()) continue;
+    const base = createDefaultMathParameter(rec.name.trim());
+    mathParameters.push({
+      name: rec.name.trim(),
+      value: finiteOr(rec.value, base.value),
+      min: finiteOr(rec.min, base.min),
+      max: finiteOr(rec.max, base.max),
+      step: Math.max(0.005, finiteOr(rec.step, base.step)),
+      animated: typeof rec.animated === 'boolean' ? rec.animated : false,
+      speed: clampRange(finiteOr(rec.speed, base.speed), 0.1, 4.0),
+    });
+  }
+
+  const rawEqs = Array.isArray(graphCalcObj?.equations) ? graphCalcObj.equations : [];
+  const matrixEquations: PlacedMatrixEquation[] = [];
+  for (let i = 0; i < rawEqs.length; i++) {
+    const rec = asRecord(rawEqs[i]);
+    if (!rec) continue;
+    const shadingRec = asRecord(rec.shading);
+    const layersRec = asRecord(rec.layers);
+    const rawAlg = rec.algebra;
+    const algebra: AlgebraKind =
+      rawAlg === 'complex-2d' || rawAlg === 'pga-2d' ? rawAlg : 'real-homogeneous-2d';
+    const rawBandMode = shadingRec?.bandMode;
+    const bandMode: EquationBandMode =
+      rawBandMode === 'field-magnitude' ? 'field-magnitude' : 'origin-distance';
+    const rawClip = rec.clipRadius;
+    const clipRadius =
+      rawClip === null
+        ? null
+        : typeof rawClip === 'number' && Number.isFinite(rawClip) && rawClip > 0
+          ? clampRange(rawClip, 0.5, 16)
+          : 3.2;
+
+    matrixEquations.push({
+      id: typeof rec.id === 'string' && rec.id.trim() ? rec.id : `eq-import-${i + 1}`,
+      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name : `Eq ${i + 1}`,
+      visible: typeof rec.visible === 'boolean' ? rec.visible : true,
+      algebra,
+      color:
+        typeof rec.color === 'string' && /^#[0-9a-fA-F]{3,6}$/.test(rec.color)
+          ? rec.color
+          : EQUATION_COLOR_PALETTE[i % EQUATION_COLOR_PALETTE.length],
+      origin: parseVec2(rec.origin, [0, 0]),
+      matrix: parseMatrix3x3Exprs(rec.matrix, IDENTITY_MATRIX_EXPRS),
+      clipRadius,
+      shading: {
+        enabled: typeof shadingRec?.enabled === 'boolean' ? shadingRec.enabled : true,
+        opacity: clampRange(finiteOr(shadingRec?.opacity, 0.42), 0.05, 0.85),
+        bandSpacing: clampRange(finiteOr(shadingRec?.bandSpacing, 0.5), 0.1, 4.0),
+        bandMode,
+        bandContrast: clampRange(finiteOr(shadingRec?.bandContrast, 0.72), 0.15, 1.0),
+      },
+      layers: {
+        bands: typeof layersRec?.bands === 'boolean' ? layersRec.bands : true,
+        vectors: typeof layersRec?.vectors === 'boolean' ? layersRec.vectors : true,
+        warpedGrid: typeof layersRec?.warpedGrid === 'boolean' ? layersRec.warpedGrid : true,
+        folds: typeof layersRec?.folds === 'boolean' ? layersRec.folds : true,
+        zeroCurves: typeof layersRec?.zeroCurves === 'boolean' ? layersRec.zeroCurves : true,
+        warpStrength: clampRange(finiteOr(layersRec?.warpStrength, 0.24), 0.02, 0.6),
+      },
+    });
+  }
+
+  const rawSelEqId =
+    typeof graphCalcObj?.selectedEquationId === 'string' ? graphCalcObj.selectedEquationId : null;
+  const selectedEquationId =
+    rawSelEqId && matrixEquations.some((e) => e.id === rawSelEqId)
+      ? rawSelEqId
+      : matrixEquations[0]?.id ?? null;
+
+  const rawForceSource = graphCalcObj?.particleForceSource;
+  const particleForceSource: ParticleForceSource =
+    rawForceSource === 'sdf-only' || rawForceSource === 'equations-only'
+      ? rawForceSource
+      : 'combined';
+
   return {
     themePaletteId,
     activePreset,
@@ -1354,6 +1537,11 @@ export function parseCatastropheLabSceneJson(json: string): ParsedCatastropheLab
     targetGrid,
     particles,
     telemetry,
+    viewProjection,
+    mathParameters,
+    matrixEquations,
+    selectedEquationId,
+    particleForceSource,
     warnings,
   };
 }
@@ -1444,6 +1632,9 @@ export function parseWormholeExplorerSceneJson(json: string): ParsedWormholeExpl
         : {}),
       ...(typeof renderingObj.showOverlay3d === 'boolean'
         ? { showOverlay3d: renderingObj.showOverlay3d }
+        : {}),
+      ...(typeof renderingObj.showSelfMarker === 'boolean'
+        ? { showSelfMarker: renderingObj.showSelfMarker }
         : {}),
     };
   }

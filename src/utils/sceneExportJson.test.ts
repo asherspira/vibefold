@@ -220,6 +220,7 @@ test('serializeWormholeExplorerScene captures complete Explorer scene and stays 
       diagnosticMode: 1,
       quality: 0.85,
       showOverlay3d: true,
+      showSelfMarker: false,
     },
     keyframes: [
       {
@@ -244,6 +245,9 @@ test('serializeWormholeExplorerScene captures complete Explorer scene and stays 
   assert.equal(parsed.observer.activeUniverseId, 'B');
   assert.equal(parsed.rendering.diagnosticModeName, 'diagnostic');
   assert.equal(parsed.rendering.showOverlay3d, true);
+  assert.equal(parsed.rendering.showSelfMarker, false);
+  const restoredExplorer = parseWormholeExplorerSceneJson(json);
+  assert.equal(restoredExplorer.rendering?.showSelfMarker, false);
   assert.deepEqual(parsed.universes[0].associations.connectedWormholeIds, [
     'wh-ab-sphere',
     'wh-ac-torus',

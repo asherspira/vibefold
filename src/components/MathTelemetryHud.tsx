@@ -334,6 +334,49 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
               </div>
             )}
 
+            {sample.matrixEquation && (
+              <div className="flex flex-col gap-0.5 border-t border-slate-800/80 pt-1 text-[9px]">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="flex items-center gap-1 truncate text-slate-300">
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-sm"
+                      style={{ backgroundColor: sample.matrixEquation.color }}
+                    />
+                    <span className="truncate">{sample.matrixEquation.name}</span>
+                  </span>
+                  <span className="shrink-0 text-slate-400">
+                    r = {fmtNum(sample.matrixEquation.originDistance, 2)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Local (x, y)</span>
+                  <span className="text-slate-200">
+                    ({fmtSigned(sample.matrixEquation.localCoords[0], 2)},{' '}
+                    {fmtSigned(sample.matrixEquation.localCoords[1], 2)})
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">M·[x,y,1]ᵀ</span>
+                  <span className="text-cyan-200">
+                    ({fmtSigned(sample.matrixEquation.vector[0], 2)},{' '}
+                    {fmtSigned(sample.matrixEquation.vector[1], 2)})
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">
+                    det(J_warp){Math.abs(sample.matrixEquation.homogeneousW - 1) > 1e-3 ? ` · w=${fmtNum(sample.matrixEquation.homogeneousW, 2)}` : ''}
+                  </span>
+                  <span
+                    className={
+                      sample.matrixEquation.warpDetJ < 0 ? 'text-fuchsia-300' : 'text-emerald-300'
+                    }
+                  >
+                    {fmtSigned(sample.matrixEquation.warpDetJ, 3)}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {sample.mode === 'explorer-3d' && sample.rayDir && (
               <div className="flex items-center justify-between border-t border-slate-800/80 pt-1 text-[9px]">
                 <span className="text-slate-400">Ray dir d̂</span>

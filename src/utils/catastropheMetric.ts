@@ -129,6 +129,17 @@ export interface MathTelemetrySample {
   finalRayDir?: readonly [number, number, number];
   skyLonDeg?: number;
   skyLatDeg?: number;
+  /** Optional active placed 3×3 matrix equation readout at cursor (Catastrophe Lab). */
+  matrixEquation?: {
+    name: string;
+    color: string;
+    localCoords: readonly [number, number];
+    vector: readonly [number, number];
+    homogeneousW: number;
+    originDistance: number;
+    detJ: number;
+    warpDetJ: number;
+  };
 }
 
 /**
@@ -322,12 +333,247 @@ function evalShaderMouthAccel(
   return [-outwardN[0] * accelMag, -outwardN[1] * accelMag, -outwardN[2] * accelMag];
 }
 
+/**
+ * Observer self-reflection marker hit part:
+ *   0 = miss
+ *   1 = hollow 3D square frame
+ *   2 = forward gaze indicator (-Z shaft / cone tip / center dot)
+ *   3 = top +Y orientation notch
+ */
+export type SelfMarkerHitPart = 0 | 1 | 2 | 3;
+
+export interface SelfMarkerOptions {
+  enabled: boolean;
+  cameraPosition: readonly [number, number, number];
+  cameraQuaternion: readonly [number, number, number, number];
+  /** If false, records the first hit while letting the ray continue to the sky (ideal for separate raw SVG layers). Defaults to true. */
+  stopOnHit?: boolean;
+}
+
+const SELF_MARKER_BOUND_R2 = 0.2916; // 0.54^2 strictly encloses frame + notch + forward cone
+
+function intersectSegmentBoxCpu(
+  p0x: number,
+  p0y: number,
+  p0z: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number
+): number {
+  let tMin = 0.0;
+  let tMax = 1.0;
+
+  if (Math.abs(dx) < 1e-7) {
+    if (p0x < minX || p0x > maxX) return -1;
+  } else {
+    const inv = 1.0 / dx;
+    let t1 = (minX - p0x) * inv;
+    let t2 = (maxX - p0x) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+
+  if (Math.abs(dy) < 1e-7) {
+    if (p0y < minY || p0y > maxY) return -1;
+  } else {
+    const inv = 1.0 / dy;
+    let t1 = (minY - p0y) * inv;
+    let t2 = (maxY - p0y) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+
+  if (Math.abs(dz) < 1e-7) {
+    if (p0z < minZ || p0z > maxZ) return -1;
+  } else {
+    const inv = 1.0 / dz;
+    let t1 = (minZ - p0z) * inv;
+    let t2 = (maxZ - p0z) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+
+  return tMin;
+}
+
+function intersectSegmentForwardConeCpu(
+  p0x: number,
+  p0y: number,
+  p0z: number,
+  dx: number,
+  dy: number,
+  dz: number
+): number {
+  const apexZ = -0.49;
+  const baseZ = -0.31;
+  const h = baseZ - apexZ;
+  const rBase = 0.082;
+  const k = rBase / h;
+  const k2 = k * k;
+
+  let bestT = 2.0;
+  const oz = p0z - apexZ;
+  const a = dx * dx + dy * dy - k2 * dz * dz;
+  const b = 2.0 * (p0x * dx + p0y * dy - k2 * oz * dz);
+  const c = p0x * p0x + p0y * p0y - k2 * oz * oz;
+
+  if (Math.abs(a) > 1e-8) {
+    const disc = b * b - 4.0 * a * c;
+    if (disc >= 0.0) {
+      const sq = Math.sqrt(disc);
+      const inv2a = 0.5 / a;
+      for (let s = 0; s < 2; s++) {
+        const t = s === 0 ? (-b - sq) * inv2a : (-b + sq) * inv2a;
+        if (t >= 0.0 && t <= 1.0 && t < bestT) {
+          const qz = p0z + dz * t - apexZ;
+          if (qz >= 0.0 && qz <= h) {
+            bestT = t;
+          }
+        }
+      }
+    }
+  } else if (Math.abs(b) > 1e-8) {
+    const t = -c / b;
+    if (t >= 0.0 && t <= 1.0 && t < bestT) {
+      const qz = p0z + dz * t - apexZ;
+      if (qz >= 0.0 && qz <= h) {
+        bestT = t;
+      }
+    }
+  }
+
+  if (Math.abs(dz) > 1e-7) {
+    const tCap = (baseZ - p0z) / dz;
+    if (tCap >= 0.0 && tCap <= 1.0 && tCap < bestT) {
+      const qx = p0x + dx * tCap;
+      const qy = p0y + dy * tCap;
+      if (qx * qx + qy * qy <= rBase * rBase) {
+        bestT = tCap;
+      }
+    }
+  }
+
+  return bestT <= 1.0 ? bestT : -1;
+}
+
+/**
+ * Exact CPU mirror of GLSL `testSelfMarkerWorldSegment`.
+ * Tests a continuous world-space ray segment against the observer's hollow 3D square frame,
+ * top +Y orientation notch, center dot, and -Z forward gaze indicator.
+ */
+export function testSelfMarkerWorldSegment(
+  worldA: readonly [number, number, number],
+  worldB: readonly [number, number, number],
+  cameraPos: readonly [number, number, number],
+  cameraQuat: readonly [number, number, number, number]
+): SelfMarkerHitPart {
+  const segAx = worldA[0] - cameraPos[0];
+  const segAy = worldA[1] - cameraPos[1];
+  const segAz = worldA[2] - cameraPos[2];
+  const segBx = worldB[0] - cameraPos[0];
+  const segBy = worldB[1] - cameraPos[1];
+  const segBz = worldB[2] - cameraPos[2];
+
+  const abx = segBx - segAx;
+  const aby = segBy - segAy;
+  const abz = segBz - segAz;
+  const abLen2 = abx * abx + aby * aby + abz * abz;
+  const tClosest =
+    abLen2 > 1e-10
+      ? Math.max(0, Math.min(1, -(segAx * abx + segAy * aby + segAz * abz) / abLen2))
+      : 0;
+  const cx = segAx + abx * tClosest;
+  const cy = segAy + aby * tClosest;
+  const cz = segAz + abz * tClosest;
+  if (cx * cx + cy * cy + cz * cz > SELF_MARKER_BOUND_R2) {
+    return 0;
+  }
+
+  const normQ = normalizeQuaternion(cameraQuat);
+  const p0 = quatRotateInvVec3(normQ, [segAx, segAy, segAz]);
+  const p1 = quatRotateInvVec3(normQ, [segBx, segBy, segBz]);
+  const dx = p1[0] - p0[0];
+  const dy = p1[1] - p0[1];
+  const dz = p1[2] - p0[2];
+
+  const S = 0.28;
+  const T = 0.042;
+  const Sin = S - T;
+  const D = 0.026;
+
+  let bestPart: SelfMarkerHitPart = 0;
+  let bestT = 2.0;
+
+  const checkBox = (
+    part: SelfMarkerHitPart,
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number
+  ) => {
+    const t = intersectSegmentBoxCpu(p0[0], p0[1], p0[2], dx, dy, dz, minX, minY, minZ, maxX, maxY, maxZ);
+    if (t >= 0 && t < bestT) {
+      bestT = t;
+      bestPart = part;
+    }
+  };
+
+  // 1. Hollow 3D square frame
+  checkBox(1, -S, Sin, -D, S, S, D);
+  checkBox(1, -S, -S, -D, S, -Sin, D);
+  checkBox(1, -S, -Sin, -D, -Sin, Sin, D);
+  checkBox(1, Sin, -Sin, -D, S, Sin, D);
+
+  // 2. Top +Y orientation notch
+  checkBox(3, -0.032, S, -D, 0.032, S + 0.092, D);
+
+  // 3. Center reticle dot & forward gaze shaft (-Z)
+  checkBox(2, -0.028, -0.028, -0.028, 0.028, 0.028, 0.028);
+  checkBox(2, -0.02, -0.02, -0.34, 0.02, 0.02, -0.028);
+
+  // 4. Forward gaze conical tip (-Z)
+  const tCone = intersectSegmentForwardConeCpu(p0[0], p0[1], p0[2], dx, dy, dz);
+  if (tCone >= 0 && tCone < bestT) {
+    bestT = tCone;
+    bestPart = 2;
+  }
+
+  return bestPart;
+}
+
 export interface CpuRayResult {
   finalPos: [number, number, number];
   finalRay: [number, number, number];
   universeIdx: number;
   crossings: number;
   hitBounceCap: boolean;
+  selfMarkerPart: SelfMarkerHitPart;
 }
 
 export function traceCpuRay(
@@ -337,7 +583,8 @@ export function traceCpuRay(
   startUniverse: number,
   isOrtho: boolean,
   maxSteps: number,
-  maxCrossings: number
+  maxCrossings: number,
+  selfMarker?: SelfMarkerOptions
 ): CpuRayResult {
   let px = startPos[0];
   let py = startPos[1];
@@ -346,13 +593,17 @@ export function traceCpuRay(
   let ry = startRay[1];
   let rz = startRay[2];
 
-  let currentUniverse = Math.max(0, Math.min(mv.mouthsByUniverse.length - 1, startUniverse));
+  const clampedStartU = Math.max(0, Math.min(mv.mouthsByUniverse.length - 1, startUniverse));
+  let currentUniverse = clampedStartU;
   let crossings = 0;
   let hitBounceCap = false;
   let lastExitedMouth = -1;
   let exitGuardSteps = 0;
   let hitOrthoPlane = false;
   let finalPos: [number, number, number] = [px, py, pz];
+  let selfMarkerPart: SelfMarkerHitPart = 0;
+  const checkSelfMarker = Boolean(selfMarker?.enabled && !isOrtho);
+  const stopOnSelfHit = selfMarker?.stopOnHit !== false;
 
   const steps = Math.max(1, Math.min(150, Math.round(maxSteps)));
   const maxC = Math.max(1, Math.round(maxCrossings));
@@ -380,8 +631,8 @@ export function traceCpuRay(
       const wz = pz - m.center[2];
       const dist = Math.hypot(wx, wy, wz);
       const localPos = quatRotateInvVec3(m.quat, [wx, wy, wz]);
-      const gap = wormholeSdf(localPos[0], localPos[1], localPos[2], m.shape, m.radius, m.scale);
-      const localN = wormholeNormal(localPos[0], localPos[1], localPos[2], m.shape, m.radius, m.scale);
+      const gap = wormholeSdf(m.shape, localPos[0], localPos[1], localPos[2], m.radius, m.scale);
+      const localN = wormholeNormal(m.shape, localPos[0], localPos[1], localPos[2], m.radius, m.scale);
       const outwardN = quatRotateVec3(m.quat, localN);
 
       const hitEps = Math.max(m.effectiveR * 0.02, 1e-4);
@@ -445,9 +696,9 @@ export function traceCpuRay(
       let ely = hitLocalPos[1] + refY * hitMouth.effectiveR * exitStep;
       let elz = -hitLocalPos[2] + refZ * hitMouth.effectiveR * exitStep;
 
-      const left = wormholeSdf(elx, ely, elz, hitMouth.shape, hitMouth.radius, hitMouth.scale);
+      const left = wormholeSdf(hitMouth.shape, elx, ely, elz, hitMouth.radius, hitMouth.scale);
       if (left < hitEpsBest) {
-        const nExit = wormholeNormal(elx, ely, elz, hitMouth.shape, hitMouth.radius, hitMouth.scale);
+        const nExit = wormholeNormal(hitMouth.shape, elx, ely, elz, hitMouth.radius, hitMouth.scale);
         const push = hitEpsBest - left + hitMouth.effectiveR * 0.04;
         elx += nExit[0] * push;
         ely += nExit[1] * push;
@@ -484,6 +735,27 @@ export function traceCpuRay(
       py += vy * dt;
       pz += vz * dt;
 
+      if (
+        checkSelfMarker &&
+        selfMarkerPart === 0 &&
+        crossings >= 1 &&
+        currentUniverse === clampedStartU &&
+        selfMarker
+      ) {
+        const hitPart = testSelfMarkerWorldSegment(
+          [prevX, prevY, prevZ],
+          [px, py, pz],
+          selfMarker.cameraPosition,
+          selfMarker.cameraQuaternion
+        );
+        if (hitPart > 0) {
+          selfMarkerPart = hitPart;
+          if (stopOnSelfHit) {
+            break;
+          }
+        }
+      }
+
       if (isOrtho && pz <= ORTHO_END_Z) {
         const dz = pz - prevZ;
         const tHit = Math.abs(dz) > 1e-6 ? Math.max(0, Math.min(1, (ORTHO_END_Z - prevZ) / dz)) : 1.0;
@@ -505,8 +777,8 @@ export function traceCpuRay(
         const wy = py - m.center[1];
         const wz = pz - m.center[2];
         const localPos = quatRotateInvVec3(m.quat, [wx, wy, wz]);
-        const gap = wormholeSdf(localPos[0], localPos[1], localPos[2], m.shape, m.radius, m.scale);
-        const localN = wormholeNormal(localPos[0], localPos[1], localPos[2], m.shape, m.radius, m.scale);
+        const gap = wormholeSdf(m.shape, localPos[0], localPos[1], localPos[2], m.radius, m.scale);
+        const localN = wormholeNormal(m.shape, localPos[0], localPos[1], localPos[2], m.radius, m.scale);
         const outwardN = quatRotateVec3(m.quat, localN);
         const a2 = evalShaderMouthAccel(m, localPos, outwardN, gap);
         ax2 += a2[0];
@@ -537,12 +809,29 @@ export function traceCpuRay(
     finalPos = [px, py, pz];
   }
 
+  if (
+    checkSelfMarker &&
+    selfMarkerPart === 0 &&
+    !hitBounceCap &&
+    crossings >= 1 &&
+    currentUniverse === clampedStartU &&
+    selfMarker
+  ) {
+    selfMarkerPart = testSelfMarkerWorldSegment(
+      [px, py, pz],
+      [px + rx * 80.0, py + ry * 80.0, pz + rz * 80.0],
+      selfMarker.cameraPosition,
+      selfMarker.cameraQuaternion
+    );
+  }
+
   return {
     finalPos,
     finalRay: [rx, ry, rz],
     universeIdx: currentUniverse,
     crossings,
     hitBounceCap,
+    selfMarkerPart,
   };
 }
 
