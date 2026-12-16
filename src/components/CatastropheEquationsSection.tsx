@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -20,6 +20,10 @@ import {
   MATRIX_EQUATION_PRESETS,
   VIEW_PROJECTION_PRESETS,
   cloneMatrix3x3Exprs,
+  eigenvaluesMat3,
+  evalCompiledMatrix3x3Numeric,
+  formatEigenvaluesMat3,
+  parameterValuesMap,
   type CompiledMatrix3x3,
   type EvaluatedViewProjection,
   type MathParameterDef,
@@ -158,6 +162,19 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
     ? compiledEquations.get(selectedEquation.id)
     : undefined;
 
+  const paramValues = useMemo(() => parameterValuesMap(mathParameters), [mathParameters]);
+
+  const viewProjEigenLabel = useMemo(() => {
+    if (evaluatedViewProjection.hasErrors) return '—';
+    return formatEigenvaluesMat3(eigenvaluesMat3(evaluatedViewProjection.rawMat));
+  }, [evaluatedViewProjection.hasErrors, evaluatedViewProjection.rawMat]);
+
+  const selectedEqEigenLabel = useMemo(() => {
+    if (!selectedCompiled || selectedCompiled.hasErrors) return '—';
+    const numericMat = evalCompiledMatrix3x3Numeric(selectedCompiled, paramValues, 0, 0);
+    return formatEigenvaluesMat3(eigenvaluesMat3(numericMat));
+  }, [selectedCompiled, paramValues]);
+
   const handleProjectionCellChange = (r: 0 | 1 | 2, c: 0 | 1 | 2, value: string) => {
     const nextEntries = cloneMatrix3x3Exprs(viewProjection.entries);
     nextEntries[r][c] = value;
@@ -256,6 +273,16 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
               onChangeCell={handleProjectionCellChange}
               vectorCue={['wx', 'wy', '1']}
             />
+
+            <div
+              className="flex items-baseline justify-between gap-2 font-mono text-[9.5px] tabular-nums"
+              title="Eigenvalues of the 3×3 View Projection Matrix P"
+            >
+              <span className="shrink-0 text-slate-500">λ</span>
+              <span className="truncate text-right text-cyan-300/90">
+                {viewProjEigenLabel}
+              </span>
+            </div>
 
             <p className="font-mono text-[8.5px] leading-snug text-slate-500">
               Transforms 2D view · Supports cos(a), sin(a), affine shift (col 3), projective tilt (row 3)
@@ -538,6 +565,22 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                       }
                       vectorCue={['x', 'y', '1']}
                     />
+
+                    <div
+                      className="flex items-baseline justify-between gap-2 font-mono text-[9.5px] tabular-nums"
+                      title={
+                        selectedCompiled?.usesCoords
+                          ? 'Eigenvalues of M(0, 0) evaluated at this equation’s local origin'
+                          : 'Eigenvalues of this 3×3 equation matrix M'
+                      }
+                    >
+                      <span className="shrink-0 text-slate-500">
+                        {selectedCompiled?.usesCoords ? 'λ(0,0)' : 'λ'}
+                      </span>
+                      <span className="truncate text-right text-cyan-300/90">
+                        {selectedEqEigenLabel}
+                      </span>
+                    </div>
 
                     {/* Local Origin (ox, oy) & Algebra Metadata */}
                     <div className="grid grid-cols-[1fr_1fr_auto] items-center gap-1">

@@ -7,9 +7,12 @@ import {
   createDefaultViewProjectionState,
   createPlacedMatrixEquation,
   determinantMat3,
+  eigenvaluesMat3,
+  evalCompiledMatrix3x3Numeric,
   evalMatrixEquationsField2D,
   evaluateViewProjection,
   extractEquationContours,
+  formatEigenvaluesMat3,
   getAlgebraBackend,
   invertMat3,
   screenToControlProjected,
@@ -124,6 +127,49 @@ test('3×3 View Projection Matrix evaluates trig expressions, inverts cleanly, g
   );
   assert.equal(singularEval.isSingular, true);
   assert.deepEqual(singularEval.mat, evaluated.mat);
+});
+
+test('eigenvaluesMat3 computes exact real, complex conjugate, and projective 3×3 eigenvalues and formats concisely', () => {
+  // Affine vortex [[0,-1,0],[1,0,0],[0,0,1]] -> ±1i, 1
+  const vortexEigs = eigenvaluesMat3([0, -1, 0, 1, 0, 0, 0, 0, 1]);
+  assert.equal(formatEigenvaluesMat3(vortexEigs), '±1i, 1');
+
+  // Affine saddle [[0.85,0,0],[0,-0.85,0],[0,0,1]] -> 1, 0.85, -0.85
+  const saddleEigs = eigenvaluesMat3([0.85, 0, 0, 0, -0.85, 0, 0, 0, 1]);
+  assert.equal(formatEigenvaluesMat3(saddleEigs), '1, 0.85, -0.85');
+
+  // Spiral sink [[-0.35,-0.95,0],[0.95,-0.35,0],[0,0,1]] -> -0.35±0.95i, 1
+  const spiralEigs = eigenvaluesMat3([-0.35, -0.95, 0, 0.95, -0.35, 0, 0, 0, 1]);
+  assert.equal(formatEigenvaluesMat3(spiralEigs), '-0.35±0.95i, 1');
+
+  // General projective 3×3 matrix: trace == sum(λ) and det == prod(λ)
+  const projMat = [0.9, -0.5, 0.35, 0.5, 0.9, -0.25, 0.18, 0, 1] as const;
+  const projEigs = eigenvaluesMat3(projMat);
+  const sumRe = projEigs[0].re + projEigs[1].re + projEigs[2].re;
+  const sumIm = projEigs[0].im + projEigs[1].im + projEigs[2].im;
+  assert.ok(Math.abs(sumRe - (0.9 + 0.9 + 1)) < 1e-6, `trace mismatch: ${sumRe}`);
+  assert.ok(Math.abs(sumIm) < 1e-6, `imaginary sum should cancel: ${sumIm}`);
+
+  // Product of all 3 complex eigenvalues must equal det(projMat)
+  const mul = (u: { re: number; im: number }, v: { re: number; im: number }) => ({
+    re: u.re * v.re - u.im * v.im,
+    im: u.re * v.im + u.im * v.re,
+  });
+  const prod = mul(mul(projEigs[0], projEigs[1]), projEigs[2]);
+  const det = determinantMat3(projMat);
+  assert.ok(Math.abs(prod.re - det) < 1e-6, `det mismatch: ${prod.re} vs ${det}`);
+  assert.ok(Math.abs(prod.im) < 1e-6);
+
+  // Coordinate-dependent compiled matrix tracks usesCoords and evaluates cleanly at origin
+  const backend = getAlgebraBackend('real-homogeneous-2d');
+  const compiled = backend.compileMatrix3x3([
+    ['-0.6*x', '0.9', '0'],
+    ['0', '-0.75', '0'],
+    ['0', '0', '1'],
+  ]);
+  assert.equal(compiled.usesCoords, true);
+  const atOrigin = evalCompiledMatrix3x3Numeric(compiled, {}, 0, 0);
+  assert.equal(formatEigenvaluesMat3(eigenvaluesMat3(atOrigin)), '1, 0, -0.75');
 });
 
 test('syncMathParameters discovers free symbols while ignoring coordinates and math built-ins', () => {

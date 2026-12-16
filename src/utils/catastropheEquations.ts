@@ -91,6 +91,7 @@ export interface CompiledCell {
   compiled: EvalFunction | null;
   error: string | null;
   symbols: string[];
+  usesCoords: boolean;
 }
 
 export interface CompiledMatrix3x3 {
@@ -99,6 +100,7 @@ export interface CompiledMatrix3x3 {
   hasErrors: boolean;
   errors: (string | null)[]; // length 9
   symbols: string[];
+  usesCoords: boolean;
 }
 
 export interface AlgebraFieldEval {
@@ -164,14 +166,18 @@ const BUILTIN_CONSTANTS: Readonly<Record<string, number>> = {
   phi: 1.618033988749895,
 };
 
-function extractFreeSymbols(node: MathNode, allowXY: boolean): string[] {
+function extractFreeSymbols(node: MathNode, allowXY: boolean): { symbols: string[]; usesCoords: boolean } {
   const found = new Set<string>();
+  let usesCoords = false;
   node.traverse((child: MathNode, _path: string, parent: MathNode | null) => {
     const anyChild = child as unknown as { isSymbolNode?: boolean; name?: string };
     const anyParent = parent as unknown as { isFunctionNode?: boolean; fn?: unknown } | null;
     if (!anyChild.isSymbolNode || typeof anyChild.name !== 'string') return;
     if (anyParent && anyParent.isFunctionNode && anyParent.fn === child) return;
     const name = anyChild.name;
+    if (name === 'x' || name === 'y') {
+      usesCoords = true;
+    }
     if (RESERVED_SYMBOLS.has(name)) {
       if (!allowXY && (name === 'x' || name === 'y')) {
         // Projection matrix cannot reference pixel-varying x, y directly
@@ -180,22 +186,22 @@ function extractFreeSymbols(node: MathNode, allowXY: boolean): string[] {
     }
     found.add(name);
   });
-  return Array.from(found).sort();
+  return { symbols: Array.from(found).sort(), usesCoords };
 }
 
 function compileExpressionCell(raw: string, allowXY: boolean): CompiledCell {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { raw, compiled: null, error: 'Empty cell', symbols: [] };
+    return { raw, compiled: null, error: 'Empty cell', symbols: [], usesCoords: false };
   }
   try {
     const ast = parse(trimmed);
-    const symbols = extractFreeSymbols(ast, allowXY);
+    const { symbols, usesCoords } = extractFreeSymbols(ast, allowXY);
     const compiled = ast.compile();
-    return { raw, compiled, error: null, symbols };
+    return { raw, compiled, error: null, symbols, usesCoords };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Invalid expression';
-    return { raw, compiled: null, error: msg, symbols: [] };
+    return { raw, compiled: null, error: msg, symbols: [], usesCoords: false };
   }
 }
 
@@ -259,6 +265,7 @@ export const REAL_HOMOGENEOUS_2D_BACKEND: AlgebraBackend = {
     const errors: (string | null)[] = [];
     const symbolSet = new Set<string>();
     let hasErrors = false;
+    let usesCoords = false;
 
     for (let r = 0; r < 3; r++) {
       for (let c = 0; c < 3; c++) {
@@ -266,6 +273,7 @@ export const REAL_HOMOGENEOUS_2D_BACKEND: AlgebraBackend = {
         cells.push(compiled);
         errors.push(compiled.error);
         if (compiled.error) hasErrors = true;
+        if (compiled.usesCoords) usesCoords = true;
         for (const sym of compiled.symbols) symbolSet.add(sym);
       }
     }
@@ -276,6 +284,7 @@ export const REAL_HOMOGENEOUS_2D_BACKEND: AlgebraBackend = {
       hasErrors,
       errors,
       symbols: Array.from(symbolSet).sort(),
+      usesCoords,
     };
   },
 
@@ -421,6 +430,171 @@ export function isIdentityMat3(m: Mat3RowMajor, eps: number = 1e-6): boolean {
     if (Math.abs(m[i] - IDENTITY_MAT3[i]) > eps) return false;
   }
   return true;
+}
+
+export interface ComplexNumber {
+  re: number;
+  im: number;
+}
+
+function snapZero(n: number, eps: number = 1e-7): number {
+  return Math.abs(n) < eps ? 0 : n;
+}
+
+function solveQuadraticRoots(b: number, c: number): [ComplexNumber, ComplexNumber] {
+  const disc = b * b - 4 * c;
+  if (disc >= -1e-11) {
+    const s = Math.sqrt(Math.max(0, disc));
+    const r1 = snapZero((-b + s) * 0.5);
+    const r2 = snapZero((-b - s) * 0.5);
+    return [
+      { re: r1, im: 0 },
+      { re: r2, im: 0 },
+    ];
+  }
+  const re = snapZero(-b * 0.5);
+  const im = snapZero(Math.sqrt(-disc) * 0.5);
+  return [
+    { re, im },
+    { re, im: -im },
+  ];
+}
+
+/**
+ * Computes the three (real or complex conjugate) eigenvalues of a 3×3 real matrix.
+ * Uses an exact quadratic fast-path for affine matrices (row 3 = [0, 0, a22]) and
+ * Cardano/Viète + Newton polish + deflation for general projective 3×3 matrices.
+ */
+export function eigenvaluesMat3(m: Mat3RowMajor): [ComplexNumber, ComplexNumber, ComplexNumber] {
+  const [a, b, c, d, e, f, g, h, i] = m;
+
+  let roots: [ComplexNumber, ComplexNumber, ComplexNumber];
+
+  if (Math.abs(g) < 1e-12 && Math.abs(h) < 1e-12) {
+    // Exact affine block-triangular fast path: (λ - i) * (λ² - (a+e)λ + (ae - bd)) = 0
+    const [q1, q2] = solveQuadraticRoots(-(a + e), a * e - b * d);
+    roots = [q1, q2, { re: snapZero(i), im: 0 }];
+  } else {
+    // Characteristic polynomial: λ³ - c2·λ² + c1·λ - c0 = 0
+    const c2 = a + e + i;
+    const c1 = (a * e - b * d) + (a * i - c * g) + (e * i - f * h);
+    const c0 = determinantMat3(m);
+
+    const shift = c2 / 3;
+    const p = c1 - (c2 * c2) / 3;
+    const q = (-2 * c2 * c2 * c2) / 27 + (c2 * c1) / 3 - c0;
+    const disc = (q * q) * 0.25 + (p * p * p) / 27;
+
+    let realRoot: number;
+    if (disc > 1e-11) {
+      const sqrtD = Math.sqrt(disc);
+      const u = Math.cbrt(-q * 0.5 + sqrtD);
+      const v = Math.cbrt(-q * 0.5 - sqrtD);
+      realRoot = u + v + shift;
+    } else if (Math.abs(p) < 1e-12) {
+      realRoot = -Math.cbrt(q) + shift;
+    } else {
+      const r = 2 * Math.sqrt(Math.max(0, -p / 3));
+      const cosArg = Math.max(-1, Math.min(1, ((3 * q) / (2 * p)) * Math.sqrt(Math.max(0, -3 / p))));
+      const phi = Math.acos(cosArg) / 3;
+      const cand0 = r * Math.cos(phi) + shift;
+      const cand1 = r * Math.cos(phi - (2 * Math.PI) / 3) + shift;
+      const cand2 = r * Math.cos(phi - (4 * Math.PI) / 3) + shift;
+      // Pick the candidate with steepest derivative for safest Newton polish & deflation
+      const deriv = (x: number) => Math.abs(3 * x * x - 2 * c2 * x + c1);
+      realRoot = cand0;
+      if (deriv(cand1) > deriv(realRoot)) realRoot = cand1;
+      if (deriv(cand2) > deriv(realRoot)) realRoot = cand2;
+    }
+
+    // 3 Newton polish iterations on p(λ) = λ³ - c2·λ² + c1·λ - c0
+    for (let iter = 0; iter < 3; iter++) {
+      const val = ((realRoot - c2) * realRoot + c1) * realRoot - c0;
+      const der = (3 * realRoot - 2 * c2) * realRoot + c1;
+      if (Math.abs(der) < 1e-12) break;
+      realRoot -= val / der;
+    }
+
+    // Exact quadratic deflation: λ² + (r1 - c2)λ + (c1 + r1*(r1 - c2)) = 0
+    const bq = realRoot - c2;
+    const cq = c1 + realRoot * bq;
+    const [q1, q2] = solveQuadraticRoots(bq, cq);
+    roots = [{ re: snapZero(realRoot), im: 0 }, q1, q2];
+  }
+
+  // Stable display order: complex conjugate pair first if present (grouped +i then -i),
+  // otherwise sorted by descending real part so sliders don't flicker
+  const hasComplex = roots.some((z) => Math.abs(z.im) > 1e-6);
+  if (hasComplex) {
+    const complex = roots.filter((z) => Math.abs(z.im) > 1e-6).sort((u, v) => v.im - u.im);
+    const reals = roots.filter((z) => Math.abs(z.im) <= 1e-6);
+    if (complex.length === 2 && reals.length === 1) {
+      return [complex[0], complex[1], reals[0]];
+    }
+  }
+  roots.sort((u, v) => v.re - u.re);
+  return roots;
+}
+
+function formatCompactNum(n: number, decimals: number = 2): string {
+  const safe = Math.abs(n) < 5 * Math.pow(10, -(decimals + 1)) ? 0 : n;
+  const fixed = safe.toFixed(decimals);
+  return fixed.replace(/\.?0+$/, '') || '0';
+}
+
+/**
+ * Formats 3×3 matrix eigenvalues into a compact single-line scientific string,
+ * collapsing complex conjugate pairs into `a±bi` notation (e.g. `0.9±0.44i, 1`).
+ */
+export function formatEigenvaluesMat3(
+  eigs: readonly [ComplexNumber, ComplexNumber, ComplexNumber],
+  decimals: number = 2
+): string {
+  const parts: string[] = [];
+  for (let idx = 0; idx < eigs.length; idx++) {
+    const z = eigs[idx];
+    if (
+      idx + 1 < eigs.length &&
+      Math.abs(z.im) > 1e-4 &&
+      Math.abs(eigs[idx + 1].re - z.re) < 1e-4 &&
+      Math.abs(eigs[idx + 1].im + z.im) < 1e-4
+    ) {
+      const imStr = formatCompactNum(Math.abs(z.im), decimals);
+      if (Math.abs(z.re) < 5 * Math.pow(10, -(decimals + 1))) {
+        parts.push(`±${imStr}i`);
+      } else {
+        parts.push(`${formatCompactNum(z.re, decimals)}±${imStr}i`);
+      }
+      idx++; // skip conjugate partner
+    } else if (Math.abs(z.im) > 1e-4) {
+      const sign = z.im >= 0 ? '+' : '−';
+      parts.push(
+        `${formatCompactNum(z.re, decimals)}${sign}${formatCompactNum(Math.abs(z.im), decimals)}i`
+      );
+    } else {
+      parts.push(formatCompactNum(z.re, decimals));
+    }
+  }
+  return parts.join(', ');
+}
+
+/**
+ * Evaluates a compiled 3×3 matrix numerically at local coordinates `(lx, ly)`
+ * with current parameter values (useful for displaying origin eigenvalues).
+ */
+export function evalCompiledMatrix3x3Numeric(
+  compiled: CompiledMatrix3x3,
+  params: Readonly<Record<string, number>>,
+  lx: number = 0,
+  ly: number = 0
+): Mat3RowMajor {
+  populateScope(_evalScope, params, lx, ly);
+  const out: number[] = new Array(9);
+  for (let idx = 0; idx < 9; idx++) {
+    const fallback = idx === 8 ? 1 : 0;
+    out[idx] = evalCompiledNumber(compiled.cells[idx], _evalScope, fallback);
+  }
+  return out as unknown as Mat3RowMajor;
 }
 
 export function cloneMatrix3x3Exprs(m: Matrix3x3Exprs): Matrix3x3Exprs {
@@ -631,6 +805,7 @@ export function compileViewProjection(entries: Matrix3x3Exprs): CompiledMatrix3x
     hasErrors,
     errors,
     symbols: Array.from(symbolSet).sort(),
+    usesCoords: false,
   };
 }
 
