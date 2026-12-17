@@ -139,9 +139,15 @@ import { MATH_GLYPH_CATALOG, type MathGlyphEntry } from '../utils/mathGlyphCatal
 import {
   createEquationRenderCache,
   hitTestEquationOrigin,
+  renderGraphExpressionsOverlay,
   renderPlacedEquationsOverlay,
   type EquationRenderCache,
 } from '../utils/catastropheEquationRenderer';
+import {
+  mathjsEvaluator,
+  type CompiledGraphExpr,
+  type GraphExpression,
+} from '../utils/mathGraphCore/graphCore';
 import {
   DEFAULT_ISO_LAYER_VISIBILITY,
   ISO_GAP_CSS_PX,
@@ -645,6 +651,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   );
   const [mathParameters, setMathParameters] = useState<MathParameterDef[]>([]);
   const [matrixEquations, setMatrixEquations] = useState<PlacedMatrixEquation[]>([]);
+  const [graphExpressions, setGraphExpressions] = useState<GraphExpression[]>([]);
+  const nextGraphExprIdRef = useRef<number>(0);
+  const lastParamSliderChangeAtRef = useRef<number>(0);
+  const paramSliderSettleTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (paramSliderSettleTimerRef.current !== null) {
+        window.clearTimeout(paramSliderSettleTimerRef.current);
+      }
+    };
+  }, []);
   const [selectedEquationId, setSelectedEquationId] = useState<string | null>(null);
   const [isDraggingGlyph, setIsDraggingGlyph] = useState<boolean>(false);
   const [particleForceSource, setParticleForceSource] =
@@ -662,6 +679,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     }
     return map;
   }, [matrixEquations]);
+
+  const compiledGraphExpressionsMap = useMemo<Map<string, CompiledGraphExpr>>(() => {
+    const map = new Map<string, CompiledGraphExpr>();
+    for (const expr of graphExpressions) {
+      map.set(expr.id, mathjsEvaluator.compile(expr.source));
+    }
+    return map;
+  }, [graphExpressions]);
 
   const mathParamValues = useMemo(
     () => parameterValuesMap(mathParameters),
@@ -686,10 +711,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     return res;
   }, [compiledViewProjection, mathParamValues]);
 
-  // Auto-discover free parameter symbols (e.g. a, k, sx, sy) across the projection matrix and all placed equations
+  // Auto-discover free parameter symbols (e.g. a, k, sx, sy) across the projection matrix, placed equations, and visible graph expressions
   useEffect(() => {
     const discovered = new Set<string>(compiledViewProjection.symbols);
     for (const compiled of compiledEquationsMap.values()) {
+      for (const sym of compiled.symbols) {
+        discovered.add(sym);
+      }
+    }
+    for (const expr of graphExpressions) {
+      if (!expr.visible) continue;
+      const compiled = compiledGraphExpressionsMap.get(expr.id);
+      if (!compiled || compiled.error !== null) continue;
       for (const sym of compiled.symbols) {
         discovered.add(sym);
       }
@@ -704,7 +737,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
       return next;
     });
-  }, [compiledViewProjection, compiledEquationsMap]);
+  }, [compiledViewProjection, compiledEquationsMap, graphExpressions, compiledGraphExpressionsMap]);
 
   const viewProjectionRef = useRef<ViewProjectionState>(viewProjection);
   const compiledViewProjRef = useRef<CompiledMatrix3x3>(compiledViewProjection);
@@ -714,6 +747,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const mathParamAnimDirRef = useRef<Record<string, 1 | -1>>({});
   const matrixEquationsRef = useRef<PlacedMatrixEquation[]>(matrixEquations);
   const compiledEquationsRef = useRef<Map<string, CompiledMatrix3x3>>(compiledEquationsMap);
+  const graphExpressionsRef = useRef<GraphExpression[]>(graphExpressions);
+  const compiledGraphExpressionsRef = useRef<Map<string, CompiledGraphExpr>>(
+    compiledGraphExpressionsMap
+  );
   const selectedEquationIdRef = useRef<string | null>(selectedEquationId);
   const particleForceSourceRef = useRef<ParticleForceSource>(particleForceSource);
   const equationRenderCacheRef = useRef<EquationRenderCache>(createEquationRenderCache());
@@ -861,6 +898,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     selectedEquationId !== selectedEquationIdRef.current ||
     mathParamValues !== mathParamValuesRef.current;
 
+  const graphExpressionsChanged =
+    graphExpressions !== graphExpressionsRef.current;
+
   const shaderStateChanged =
     themeChanged ||
     appMode !== appModeRef.current ||
@@ -908,6 +948,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     selectedGeneratorId !== selectedGeneratorIdRef.current ||
     viewProjChanged ||
     matrixEquationsChanged ||
+    graphExpressionsChanged ||
     mathHudOpen !== mathHudOpenRef.current ||
     mathCursorSticky !== mathCursorStickyRef.current ||
     paintedCellCount !== lastPaintedCellCountRef.current ||
@@ -948,6 +989,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   mathParamValuesRef.current = mathParamValues;
   matrixEquationsRef.current = matrixEquations;
   compiledEquationsRef.current = compiledEquationsMap;
+  graphExpressionsRef.current = graphExpressions;
+  compiledGraphExpressionsRef.current = compiledGraphExpressionsMap;
   selectedEquationIdRef.current = selectedEquationId;
   particleForceSourceRef.current = particleForceSource;
   particlesRunningRef.current = particlesRunning;
@@ -2731,6 +2774,27 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             cache: equationRenderCacheRef.current,
           });
         }
+        if (graphExpressionsRef.current.length > 0) {
+          const isGraphInteractive =
+            Boolean(equationDragState || isPanningCatastrophe) ||
+            mathParametersRef.current.some((p) => p.animated) ||
+            performance.now() - lastParamSliderChangeAtRef.current < 160;
+          renderGraphExpressionsOverlay({
+            ctx,
+            width,
+            height,
+            controlCenter: [cx, cy],
+            orthoScale: scale,
+            viewProj: activeViewProj,
+            viewProjInv: activeViewProjInv,
+            expressions: graphExpressionsRef.current,
+            compiledMap: compiledGraphExpressionsRef.current,
+            params: mathParamValuesRef.current,
+            isDark: activeThemeNow.isDark,
+            implicitResolution: isGraphInteractive ? 72 : 120,
+            cache: equationRenderCacheRef.current,
+          });
+        }
         drawTelemetryHexagon(ctx, width, height);
         ctx.restore();
         return;
@@ -3232,6 +3296,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           selectedEquationId: selectedEquationIdRef.current,
           isDark: activeThemeNow.isDark,
           interactiveDrag: Boolean(equationDragState || isPanningCatastrophe),
+          cache: equationRenderCacheRef.current,
+        });
+      }
+
+      // 2.3. Explicit & Implicit Graph Expressions Overlay
+      if (graphExpressionsRef.current.length > 0) {
+        const isGraphInteractive =
+          Boolean(equationDragState || isPanningCatastrophe) ||
+          mathParametersRef.current.some((p) => p.animated) ||
+          performance.now() - lastParamSliderChangeAtRef.current < 160;
+        renderGraphExpressionsOverlay({
+          ctx,
+          width,
+          height,
+          controlCenter: [cx, cy],
+          orthoScale: scale,
+          viewProj: activeViewProj,
+          viewProjInv: activeViewProjInv,
+          expressions: graphExpressionsRef.current,
+          compiledMap: compiledGraphExpressionsRef.current,
+          params: mathParamValuesRef.current,
+          isDark: activeThemeNow.isDark,
+          implicitResolution: isGraphInteractive ? 72 : 120,
           cache: equationRenderCacheRef.current,
         });
       }
@@ -5331,6 +5418,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         for (const c of compiledEquationsRef.current.values()) {
           for (const s of c.symbols) discovered.add(s);
         }
+        for (const expr of graphExpressionsRef.current) {
+          if (!expr.visible) continue;
+          const comp = compiledGraphExpressionsRef.current.get(expr.id);
+          if (comp && comp.error === null) {
+            for (const s of comp.symbols) discovered.add(s);
+          }
+        }
         return syncMathParameters(prev, Array.from(discovered), defaults).map((p) =>
           p.name in defaults ? { ...p, value: defaults[p.name] } : p
         );
@@ -5345,6 +5439,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setMathParameters((prev) =>
       prev.map((p) => (p.name === name ? { ...p, ...patch } : p))
     );
+    if (patch.value !== undefined) {
+      lastParamSliderChangeAtRef.current = performance.now();
+      if (paramSliderSettleTimerRef.current !== null) {
+        window.clearTimeout(paramSliderSettleTimerRef.current);
+      }
+      paramSliderSettleTimerRef.current = window.setTimeout(() => {
+        paramSliderSettleTimerRef.current = null;
+        particleOverlayDirtyRef.current = true;
+      }, 170);
+    }
     dirtyRef.current = true;
     particleOverlayDirtyRef.current = true;
     telemetryDirtyRef.current = true;
@@ -5377,6 +5481,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const discovered = new Set<string>(compiledViewProjRef.current.symbols);
         for (const c of compiledEquationsRef.current.values()) {
           for (const s of c.symbols) discovered.add(s);
+        }
+        for (const expr of graphExpressionsRef.current) {
+          if (!expr.visible) continue;
+          const comp = compiledGraphExpressionsRef.current.get(expr.id);
+          if (comp && comp.error === null) {
+            for (const s of comp.symbols) discovered.add(s);
+          }
         }
         for (const s of compiled.symbols) discovered.add(s);
         return syncMathParameters(prev, Array.from(discovered), defaults);
@@ -5526,12 +5637,51 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         for (const c of compiledEquationsRef.current.values()) {
           for (const s of c.symbols) discovered.add(s);
         }
+        for (const expr of graphExpressionsRef.current) {
+          if (!expr.visible) continue;
+          const comp = compiledGraphExpressionsRef.current.get(expr.id);
+          if (comp && comp.error === null) {
+            for (const s of comp.symbols) discovered.add(s);
+          }
+        }
         for (const s of compiled.symbols) discovered.add(s);
         return syncMathParameters(prev, Array.from(discovered), defaults);
       });
     }
     particleOverlayDirtyRef.current = true;
     telemetryDirtyRef.current = true;
+  };
+
+  const handleAddGraphExpression = () => {
+    const id = `graph-${++nextGraphExprIdRef.current}`;
+    setGraphExpressions((prev) => {
+      const color = EQUATION_COLOR_PALETTE[prev.length % EQUATION_COLOR_PALETTE.length];
+      const next: GraphExpression[] = [
+        ...prev,
+        { id, source: '', visible: true, color },
+      ];
+      graphExpressionsRef.current = next;
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
+  };
+
+  const handleUpdateGraphExpression = (id: string, patch: Partial<GraphExpression>) => {
+    setGraphExpressions((prev) => {
+      const next = prev.map((expr) => (expr.id === id ? { ...expr, ...patch } : expr));
+      graphExpressionsRef.current = next;
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
+  };
+
+  const handleDeleteGraphExpression = (id: string) => {
+    setGraphExpressions((prev) => {
+      const next = prev.filter((expr) => expr.id !== id);
+      graphExpressionsRef.current = next;
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
   };
 
   const handleChangeCatastropheGraph = (nextGraph: MultiverseGraph) => {
@@ -6417,6 +6567,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             glyphViewerOpen: activePopover === 'glyphs',
             onToggleGlyphViewer: () =>
               handleChangeActivePopover(activePopover === 'glyphs' ? null : 'glyphs'),
+            graphExpressions,
+            compiledGraphExpressions: compiledGraphExpressionsMap,
+            onAddGraphExpression: handleAddGraphExpression,
+            onUpdateGraphExpression: handleUpdateGraphExpression,
+            onDeleteGraphExpression: handleDeleteGraphExpression,
           }}
           brushRadius={brushRadius}
           onChangeBrushRadius={setBrushRadius}

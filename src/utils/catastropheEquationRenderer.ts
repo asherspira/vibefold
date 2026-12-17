@@ -21,12 +21,30 @@ import {
   type Mat3RowMajor,
   type PlacedMatrixEquation,
 } from './catastropheEquations';
+import {
+  sampleExplicitCurve,
+  type CompiledGraphExpr,
+  type GraphExpression,
+  type SampledCurve,
+} from './mathGraphCore/graphCore';
+import {
+  sampleImplicitField,
+  type ImplicitSampleResult,
+} from './mathGraphCore/implicit';
+
+export interface CachedGraphEntry {
+  key: string;
+  explicit?: SampledCurve;
+  implicit?: ImplicitSampleResult;
+  polylines?: Float64Array[];
+}
 
 export interface EquationRenderCache {
   offscreen: HTMLCanvasElement | null;
   offscreenCtx: CanvasRenderingContext2D | null;
   contourCacheKey: string;
   contoursById: Map<string, EquationContoursResult>;
+  graphEntriesById: Map<string, CachedGraphEntry>;
 }
 
 export function createEquationRenderCache(): EquationRenderCache {
@@ -35,6 +53,7 @@ export function createEquationRenderCache(): EquationRenderCache {
     offscreenCtx: null,
     contourCacheKey: '',
     contoursById: new Map(),
+    graphEntriesById: new Map(),
   };
 }
 
@@ -997,3 +1016,419 @@ export function hitTestEquationOrigin(
   }
   return null;
 }
+
+export interface RenderGraphExpressionsOptions {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  controlCenter: readonly [number, number];
+  orthoScale: number;
+  viewProj: Mat3RowMajor;
+  viewProjInv: Mat3RowMajor;
+  expressions: readonly GraphExpression[];
+  compiledMap: ReadonlyMap<string, CompiledGraphExpr>;
+  params: Readonly<Record<string, number>>;
+  isDark: boolean;
+  /** Implicit/inequality grid cells per axis (default 120; ~72 while panning/dragging/animating). */
+  implicitResolution?: number;
+  cache: EquationRenderCache;
+}
+
+function buildGraphRowCacheKey(
+  expr: GraphExpression,
+  compiled: CompiledGraphExpr,
+  params: Readonly<Record<string, number>>,
+  bounds: { minX: number; maxX: number; minY: number; maxY: number },
+  resolution: number
+): string {
+  const parts: string[] = [
+    expr.source,
+    compiled.kind ?? '',
+    compiled.op ?? '',
+    String(resolution),
+    bounds.minX.toFixed(4),
+    bounds.maxX.toFixed(4),
+    bounds.minY.toFixed(4),
+    bounds.maxY.toFixed(4),
+  ];
+
+  for (let i = 0; i < compiled.symbols.length; i++) {
+    const k = compiled.symbols[i];
+    parts.push(`${k}=${(params[k] ?? 0).toFixed(4)}`);
+  }
+
+  return parts.join('|');
+}
+
+/**
+ * Chains adjacent marching-squares contour segments into continuous polylines so
+ * dashed strict-inequality boundaries (`<`, `>`) have crisp uniform dash spacing
+ * and solid contours benefit from smooth rounded joins.
+ */
+function chainSegmentsToPolylines(segments: Float64Array): Float64Array[] {
+  const segCount = Math.floor(segments.length / 4);
+  if (segCount === 0) return [];
+
+  const ptKey = (x: number, y: number): string =>
+    `${Math.round(x * 1e6)},${Math.round(y * 1e6)}`;
+
+  const adj = new Map<string, number[]>();
+  const addAdj = (key: string, segIdx: number) => {
+    const list = adj.get(key);
+    if (list) list.push(segIdx);
+    else adj.set(key, [segIdx]);
+  };
+
+  for (let s = 0; s < segCount; s++) {
+    const base = s * 4;
+    addAdj(ptKey(segments[base], segments[base + 1]), s);
+    addAdj(ptKey(segments[base + 2], segments[base + 3]), s);
+  }
+
+  const used = new Uint8Array(segCount);
+  const polylines: Float64Array[] = [];
+
+  const nextStep = (
+    curX: number,
+    curY: number
+  ): { x: number; y: number } | null => {
+    const k = ptKey(curX, curY);
+    const list = adj.get(k);
+    if (!list) return null;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (used[s]) continue;
+      used[s] = 1;
+      const base = s * 4;
+      const ax = segments[base];
+      const ay = segments[base + 1];
+      const bx = segments[base + 2];
+      const by = segments[base + 3];
+      if (ptKey(ax, ay) === k) {
+        return { x: bx, y: by };
+      }
+      return { x: ax, y: ay };
+    }
+    return null;
+  };
+
+  for (let s = 0; s < segCount; s++) {
+    if (used[s]) continue;
+    used[s] = 1;
+
+    const base = s * 4;
+    const x0 = segments[base];
+    const y0 = segments[base + 1];
+    const x1 = segments[base + 2];
+    const y1 = segments[base + 3];
+
+    // Extend forward from (x1, y1)
+    const forward: number[] = [x0, y0, x1, y1];
+    let tailX = x1;
+    let tailY = y1;
+    while (true) {
+      const nxt = nextStep(tailX, tailY);
+      if (!nxt) break;
+      forward.push(nxt.x, nxt.y);
+      tailX = nxt.x;
+      tailY = nxt.y;
+    }
+
+    // Extend backward from (x0, y0)
+    const backward: number[] = [];
+    let headX = x0;
+    let headY = y0;
+    while (true) {
+      const prv = nextStep(headX, headY);
+      if (!prv) break;
+      backward.push(prv.x, prv.y);
+      headX = prv.x;
+      headY = prv.y;
+    }
+
+    if (backward.length === 0) {
+      polylines.push(Float64Array.from(forward));
+    } else {
+      const merged = new Float64Array(backward.length + forward.length);
+      let outIdx = 0;
+      for (let i = backward.length - 2; i >= 0; i -= 2) {
+        merged[outIdx++] = backward[i];
+        merged[outIdx++] = backward[i + 1];
+      }
+      for (let i = 0; i < forward.length; i++) {
+        merged[outIdx++] = forward[i];
+      }
+      polylines.push(merged);
+    }
+  }
+
+  return polylines;
+}
+
+/**
+ * Samples visible explicit curves (`y = f(x)`, bare `f(x)`, `x = g(y)`),
+ * implicit equations (`F(x, y) = 0`), and 2D inequalities (`<`, `<=`, `>`, `>=`)
+ * over the visible control bounds with per-row caching, and renders fills (0.18 alpha)
+ * followed by solid or dashed contours projected through the active 3×3 View Projection.
+ */
+export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOptions): void {
+  const {
+    ctx,
+    width,
+    height,
+    controlCenter,
+    orthoScale,
+    viewProj,
+    viewProjInv,
+    expressions,
+    compiledMap,
+    params,
+    isDark,
+    implicitResolution = 120,
+    cache,
+  } = opts;
+
+  if (expressions.length === 0 || width <= 0 || height <= 0) return;
+
+  const hasVisible = expressions.some((e) => e.visible);
+  if (!hasVisible) return;
+
+  const bounds = estimateVisibleControlBounds(
+    width,
+    height,
+    controlCenter,
+    orthoScale,
+    viewProjInv
+  );
+
+  const samplesX = Math.max(64, Math.min(2400, Math.round(width / 2)));
+  const samplesY = Math.max(64, Math.min(2400, Math.round(height / 2)));
+  const impRes = Math.max(16, Math.min(240, Math.round(implicitResolution)));
+  const maxJumpPx = Math.max(width, height) * 0.75;
+  const maxTriEdgePx = Math.max(width, height) * 1.5;
+
+  // Prune stale cache entries for deleted rows
+  if (cache.graphEntriesById.size > expressions.length) {
+    const activeIds = new Set<string>();
+    for (let i = 0; i < expressions.length; i++) {
+      activeIds.add(expressions[i].id);
+    }
+    for (const id of cache.graphEntriesById.keys()) {
+      if (!activeIds.has(id)) {
+        cache.graphEntriesById.delete(id);
+      }
+    }
+  }
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  for (let i = 0; i < expressions.length; i++) {
+    const expr = expressions[i];
+    if (!expr.visible) continue;
+    const compiled = compiledMap.get(expr.id);
+    if (!compiled || compiled.error !== null || compiled.kind === null) continue;
+
+    const isExplicit =
+      compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
+    const rowResolution = isExplicit
+      ? compiled.kind === 'explicit-x'
+        ? samplesY
+        : samplesX
+      : impRes;
+
+    const rowKey = buildGraphRowCacheKey(
+      expr,
+      compiled,
+      params,
+      bounds,
+      rowResolution
+    );
+
+    let entry = cache.graphEntriesById.get(expr.id);
+    if (!entry || entry.key !== rowKey) {
+      if (isExplicit) {
+        entry = {
+          key: rowKey,
+          explicit: sampleExplicitCurve(compiled, params, bounds, rowResolution),
+        };
+      } else {
+        const implicit = sampleImplicitField(compiled, params, bounds, rowResolution);
+        entry = {
+          key: rowKey,
+          implicit,
+          polylines: chainSegmentsToPolylines(implicit.segments),
+        };
+      }
+      cache.graphEntriesById.set(expr.id, entry);
+    }
+
+    if (isExplicit) {
+      const sampled = entry.explicit;
+      if (!sampled || sampled.strips.length === 0) continue;
+
+      ctx.beginPath();
+      let hasSegment = false;
+
+      for (let sIdx = 0; sIdx < sampled.strips.length; sIdx++) {
+        const strip = sampled.strips[sIdx];
+        let started = false;
+
+        for (let p = 0; p < strip.length; p += 2) {
+          const pt = controlToScreenProjected(
+            strip[p],
+            strip[p + 1],
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) {
+            started = false;
+            continue;
+          }
+          if (!started) {
+            ctx.moveTo(pt[0], pt[1]);
+            started = true;
+          } else {
+            ctx.lineTo(pt[0], pt[1]);
+            hasSegment = true;
+          }
+        }
+      }
+
+      if (!hasSegment) continue;
+
+      ctx.setLineDash([]);
+      ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+      ctx.lineWidth = 3.8;
+      ctx.stroke();
+
+      ctx.strokeStyle = expr.color;
+      ctx.lineWidth = 2.1;
+      ctx.stroke();
+      continue;
+    }
+
+    // Implicit equation or 2D inequality: draw translucent fill first, then contour boundary
+    const implicit = entry.implicit;
+    if (!implicit) continue;
+
+    if (implicit.fill.length >= 6) {
+      const fill = implicit.fill;
+      ctx.beginPath();
+      let hasTri = false;
+
+      for (let k = 0; k < fill.length; k += 6) {
+        const p0 = controlToScreenProjected(
+          fill[k],
+          fill[k + 1],
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        const p1 = controlToScreenProjected(
+          fill[k + 2],
+          fill[k + 3],
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        const p2 = controlToScreenProjected(
+          fill[k + 4],
+          fill[k + 5],
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        if (!p0 || !p1 || !p2) continue;
+
+        // Guard against extreme projective horizon stretching
+        if (
+          Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxTriEdgePx ||
+          Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > maxTriEdgePx ||
+          Math.hypot(p0[0] - p2[0], p0[1] - p2[1]) > maxTriEdgePx
+        ) {
+          continue;
+        }
+
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.lineTo(p2[0], p2[1]);
+        ctx.closePath();
+        hasTri = true;
+      }
+
+      if (hasTri) {
+        ctx.fillStyle = expr.color;
+        ctx.globalAlpha = 0.18;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    const polylines = entry.polylines;
+    if (polylines && polylines.length > 0) {
+      ctx.beginPath();
+      let hasContour = false;
+
+      for (let pIdx = 0; pIdx < polylines.length; pIdx++) {
+        const poly = polylines[pIdx];
+        let started = false;
+        let prevX = 0;
+        let prevY = 0;
+
+        for (let p = 0; p < poly.length; p += 2) {
+          const pt = controlToScreenProjected(
+            poly[p],
+            poly[p + 1],
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) {
+            started = false;
+            continue;
+          }
+          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+            started = false;
+          }
+          if (!started) {
+            ctx.moveTo(pt[0], pt[1]);
+            started = true;
+          } else {
+            ctx.lineTo(pt[0], pt[1]);
+            hasContour = true;
+          }
+          prevX = pt[0];
+          prevY = pt[1];
+        }
+      }
+
+      if (hasContour) {
+        ctx.setLineDash(implicit.dashed ? [7, 5] : []);
+        ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+        ctx.lineWidth = 3.8;
+        ctx.stroke();
+
+        ctx.strokeStyle = expr.color;
+        ctx.lineWidth = 2.1;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+  }
+
+  ctx.restore();
+}
+

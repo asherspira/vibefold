@@ -165,7 +165,7 @@ interface CatastrophePanelProps {
   onOpenJsonEditor: () => void;
   onOpenVectorExport: () => void;
   onToggleUi: () => void;
-  /** 3×3 View Projection Matrix, shared parameter sliders, and placed 3×3 Matrix Equations. */
+  /** 3×3 View Projection Matrix, shared parameter sliders, placed 3×3 Matrix Equations, and explicit Graph Expressions. */
   equationsProps: Omit<
     CatastropheEquationsSectionProps,
     'controlCenter' | 'interactionMode' | 'onChangeInteractionMode'
@@ -1523,7 +1523,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
         </>
       )}
 
-      {/* 3×3 View Projection Matrix, Auto-Detected Parameters & Placed 3×3 Matrix Equations */}
+      {/* 3×3 View Projection Matrix, Auto-Detected Parameters, Placed 3×3 Matrix Equations & Graph Expressions */}
       <CatastropheEquationsSection
         {...equationsProps}
         controlCenter={controlCenter}

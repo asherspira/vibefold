@@ -35,6 +35,10 @@ import {
   type ViewProjectionState,
 } from '../utils/catastropheEquations';
 import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
+import type {
+  CompiledGraphExpr,
+  GraphExpression,
+} from '../utils/mathGraphCore/graphCore';
 
 interface Matrix3x3GridEditorProps {
   matrix: Matrix3x3Exprs;
@@ -134,6 +138,11 @@ export interface CatastropheEquationsSectionProps {
   onChangeInteractionMode: (mode: CatastropheInteractionMode) => void;
   glyphViewerOpen?: boolean;
   onToggleGlyphViewer?: () => void;
+  graphExpressions: readonly GraphExpression[];
+  compiledGraphExpressions: ReadonlyMap<string, CompiledGraphExpr>;
+  onAddGraphExpression: () => void;
+  onUpdateGraphExpression: (id: string, patch: Partial<GraphExpression>) => void;
+  onDeleteGraphExpression: (id: string) => void;
 }
 
 export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionProps> = ({
@@ -157,9 +166,15 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   onChangeInteractionMode,
   glyphViewerOpen = false,
   onToggleGlyphViewer,
+  graphExpressions,
+  compiledGraphExpressions,
+  onAddGraphExpression,
+  onUpdateGraphExpression,
+  onDeleteGraphExpression,
 }) => {
   const [openProjection, setOpenProjection] = useState<boolean>(true);
   const [openEquations, setOpenEquations] = useState<boolean>(true);
+  const [openGraphs, setOpenGraphs] = useState<boolean>(true);
 
   const selectedEquation =
     equations.find((e) => e.id === selectedEquationId) ?? equations[0] ?? null;
@@ -215,6 +230,14 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   };
 
   const visibleEqCount = equations.filter((e) => e.visible).length;
+  const visibleGraphCount = graphExpressions.filter((e) => e.visible).length;
+
+  const handleCycleGraphColor = (expr: GraphExpression) => {
+    const idx = EQUATION_COLOR_PALETTE.indexOf(expr.color);
+    const nextColor =
+      EQUATION_COLOR_PALETTE[(idx + 1 + EQUATION_COLOR_PALETTE.length) % EQUATION_COLOR_PALETTE.length];
+    onUpdateGraphExpression(expr.id, { color: nextColor });
+  };
 
   return (
     <div className="flex flex-col gap-2.5 border-t border-slate-800/90 pt-2.5">
@@ -929,6 +952,147 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                   </div>
                 )}
               </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ===================================================================== */}
+      {/* 4. Explicit Graph Expressions (y = f(x), bare f(x), x = g(y))         */}
+      {/* ===================================================================== */}
+      <div className="flex flex-col gap-1.5 border-t border-slate-800/80 pt-2">
+        <div className="flex items-center justify-between gap-1">
+          <button
+            type="button"
+            onClick={() => setOpenGraphs((v) => !v)}
+            className="flex min-w-0 items-center gap-1 text-left text-[10px] font-semibold uppercase tracking-wider text-slate-300 hover:text-slate-100"
+          >
+            {openGraphs ? (
+              <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" />
+            ) : (
+              <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />
+            )}
+            <span className="truncate">Graph Expressions</span>
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <span className="font-mono text-[9.5px] text-slate-500 tabular-nums">
+              {visibleGraphCount}/{graphExpressions.length}
+            </span>
+            <button
+              type="button"
+              onClick={onAddGraphExpression}
+              className="flex items-center gap-0.5 whitespace-nowrap rounded border border-cyan-500/60 bg-cyan-950/50 px-1.5 py-0.5 text-[9.5px] font-medium text-cyan-100 transition hover:border-cyan-400"
+              title="Add a new explicit graph expression row (y = f(x), f(x), or x = g(y))"
+            >
+              <Plus className="h-2.5 w-2.5 shrink-0" />
+              <span>Add</span>
+            </button>
+          </div>
+        </div>
+
+        {openGraphs && (
+          <div className="flex flex-col gap-1.5">
+            {graphExpressions.length === 0 ? (
+              <div className="rounded border border-slate-800/80 bg-slate-950/40 px-2.5 py-2 text-[10px] leading-relaxed text-slate-400">
+                No graph curves yet. Click <span className="font-medium text-cyan-300">Add</span> to plot{' '}
+                <span className="font-mono text-slate-200">y = sin(a x)</span>,{' '}
+                <span className="font-mono text-slate-200">x^2</span>, or{' '}
+                <span className="font-mono text-slate-200">x = y^2</span> with shared parameter sliders.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1">
+                {graphExpressions.map((expr, idx) => {
+                  const compiled = compiledGraphExpressions.get(expr.id);
+                  const rowError = compiled?.error ?? null;
+                  return (
+                    <div
+                      key={expr.id}
+                      className={`flex flex-col gap-1 rounded border px-1.5 py-1 transition ${
+                        rowError
+                          ? 'border-rose-500/70 bg-rose-950/20'
+                          : 'border-slate-800/80 bg-slate-950/50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleCycleGraphColor(expr)}
+                          title="Click to cycle curve color"
+                          aria-label={`Change color for expression ${idx + 1}`}
+                          className="h-3.5 w-3.5 shrink-0 rounded-sm border border-white/25 transition hover:scale-110"
+                          style={{
+                            backgroundColor: expr.color,
+                            opacity: expr.visible ? 1 : 0.35,
+                          }}
+                        />
+
+                        <input
+                          type="text"
+                          spellCheck={false}
+                          value={expr.source}
+                          placeholder="y = sin(a x)  or  x = y^2"
+                          aria-label={`Graph expression ${idx + 1}`}
+                          onChange={(e) =>
+                            onUpdateGraphExpression(expr.id, { source: e.target.value })
+                          }
+                          className={`min-w-0 flex-1 rounded border px-1.5 py-0.5 font-mono text-[10px] outline-none transition ${
+                            rowError
+                              ? 'border-rose-500/80 bg-rose-950/40 text-rose-100 placeholder:text-rose-300/50'
+                              : expr.visible
+                                ? 'border-slate-800 bg-slate-950 text-slate-100 placeholder:text-slate-600 focus:border-cyan-500/70'
+                                : 'border-slate-800/70 bg-slate-950/60 text-slate-500 placeholder:text-slate-700 focus:border-cyan-500/60'
+                          }`}
+                        />
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateGraphExpression(expr.id, { visible: !expr.visible })
+                            }
+                            className={`rounded p-0.5 transition ${
+                              expr.visible
+                                ? 'text-slate-300 hover:text-cyan-200'
+                                : 'text-slate-600 hover:text-slate-400'
+                            }`}
+                            title={expr.visible ? 'Hide curve' : 'Show curve'}
+                            aria-label={
+                              expr.visible
+                                ? `Hide expression ${idx + 1}`
+                                : `Show expression ${idx + 1}`
+                            }
+                          >
+                            {expr.visible ? (
+                              <Eye className="h-3 w-3" />
+                            ) : (
+                              <EyeOff className="h-3 w-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteGraphExpression(expr.id)}
+                            className="rounded p-0.5 text-slate-500 transition hover:text-rose-400"
+                            title="Delete expression"
+                            aria-label={`Delete expression ${idx + 1}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {rowError && (
+                        <div className="flex items-center gap-1 pl-5 font-mono text-[9px] text-rose-400">
+                          <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate" title={rowError}>
+                            {rowError}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
