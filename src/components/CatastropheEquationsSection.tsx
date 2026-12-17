@@ -24,6 +24,7 @@ import {
   evalCompiledMatrix3x3Numeric,
   formatEigenvaluesMat3,
   parameterValuesMap,
+  validateCompiledMatrix3x3AtParams,
   type CompiledMatrix3x3,
   type EvaluatedViewProjection,
   type MathParameterDef,
@@ -168,16 +169,31 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
 
   const paramValues = useMemo(() => parameterValuesMap(mathParameters), [mathParameters]);
 
+  const equationValidationById = useMemo(() => {
+    const map = new Map<string, { hasErrors: boolean; errors: (string | null)[] }>();
+    for (const eq of equations) {
+      const comp = compiledEquations.get(eq.id);
+      if (comp) {
+        map.set(eq.id, validateCompiledMatrix3x3AtParams(comp, paramValues));
+      }
+    }
+    return map;
+  }, [equations, compiledEquations, paramValues]);
+
+  const selectedValidation = selectedEquation
+    ? equationValidationById.get(selectedEquation.id)
+    : undefined;
+
   const viewProjEigenLabel = useMemo(() => {
     if (evaluatedViewProjection.hasErrors) return '—';
     return formatEigenvaluesMat3(eigenvaluesMat3(evaluatedViewProjection.rawMat));
   }, [evaluatedViewProjection.hasErrors, evaluatedViewProjection.rawMat]);
 
   const selectedEqEigenLabel = useMemo(() => {
-    if (!selectedCompiled || selectedCompiled.hasErrors) return '—';
+    if (!selectedCompiled || selectedCompiled.hasErrors || selectedValidation?.hasErrors) return '—';
     const numericMat = evalCompiledMatrix3x3Numeric(selectedCompiled, paramValues, 0, 0);
     return formatEigenvaluesMat3(eigenvaluesMat3(numericMat));
-  }, [selectedCompiled, paramValues]);
+  }, [selectedCompiled, selectedValidation, paramValues]);
 
   const handleProjectionCellChange = (r: 0 | 1 | 2, c: 0 | 1 | 2, value: string) => {
     const nextEntries = cloneMatrix3x3Exprs(viewProjection.entries);
@@ -442,6 +458,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                   {equations.map((eq) => {
                     const isSelected = selectedEquation?.id === eq.id;
                     const comp = compiledEquations.get(eq.id);
+                    const val = equationValidationById.get(eq.id);
+                    const eqHasErrors = Boolean(comp?.hasErrors || val?.hasErrors);
                     return (
                       <div
                         key={eq.id}
@@ -479,7 +497,7 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           <span className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums">
                             ({eq.origin[0].toFixed(1)}, {eq.origin[1].toFixed(1)})
                           </span>
-                          {comp?.hasErrors && (
+                          {eqHasErrors && (
                             <AlertTriangle className="h-3 w-3 shrink-0 text-rose-400" />
                           )}
                         </button>
@@ -606,7 +624,7 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                     {/* 3×3 Homogeneous Equation Matrix */}
                     <Matrix3x3GridEditor
                       matrix={selectedEquation.matrix}
-                      errors={selectedCompiled?.errors}
+                      errors={selectedValidation?.errors ?? selectedCompiled?.errors}
                       ariaPrefix="Equation Matrix"
                       onChangeCell={(r, c, val) =>
                         handleEquationCellChange(selectedEquation, r, c, val)

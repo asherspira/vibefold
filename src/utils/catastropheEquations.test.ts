@@ -17,6 +17,8 @@ import {
   invertMat3,
   screenToControlProjected,
   syncMathParameters,
+  validateCompiledMatrix3x3AtParams,
+  type Mat3RowMajor,
   type Matrix3x3Exprs,
 } from './catastropheEquations.ts';
 import {
@@ -372,4 +374,231 @@ test('math glyph catalog filtering and glyph-backed placed equation round-trip',
   assert.equal(parsed.matrixEquations[0].glyph, 'Ω');
   assert.equal(parsed.matrixEquations[0].name, 'Ω · Vortex');
 });
+
+test('eigenvaluesMat3 stays accurate on small projective matrices and formats small spectra cleanly', () => {
+  const mul = (u: { re: number; im: number }, v: { re: number; im: number }) => ({
+    re: u.re * v.re - u.im * v.im,
+    im: u.re * v.im + u.im * v.re,
+  });
+
+  // Companion matrix with exact eigenvalues 0.0057 and -0.0004 ± 0.0035i
+  const r1 = 0.0057;
+  const a = -0.0004;
+  const b = 0.0035;
+  const tr = r1 + 2 * a;
+  const p2 = 2 * r1 * a + (a * a + b * b);
+  const det = r1 * (a * a + b * b);
+  const targetSmall: Mat3RowMajor = [0, 1, 0, 0, 0, 1, det, -p2, tr];
+  const smallEigs = eigenvaluesMat3(targetSmall);
+  const realRoot = smallEigs.find((e) => Math.abs(e.im) < 1e-6);
+  const complexRoots = smallEigs.filter((e) => Math.abs(e.im) >= 1e-6);
+  assert.ok(realRoot && Math.abs(realRoot.re - r1) < 1e-7, `expected real root ${r1}, got ${JSON.stringify(smallEigs)}`);
+  assert.equal(complexRoots.length, 2, `expected complex conjugate pair, got ${JSON.stringify(smallEigs)}`);
+  assert.ok(Math.abs(complexRoots[0].re - a) < 1e-7);
+  assert.ok(Math.abs(Math.abs(complexRoots[0].im) - b) < 1e-7);
+  const label = formatEigenvaluesMat3(smallEigs);
+  assert.ok(label.includes('0.0057') && label.includes('0.0035i'), `unexpected small spectrum label: ${label}`);
+
+  // 50 deterministic pseudo-random small projective matrices (entries in [-0.015, 0.015])
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+  for (let trial = 0; trial < 50; trial++) {
+    const scale = trial < 25 ? 0.01 : 0.0015;
+    const m: Mat3RowMajor = [
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+      nextRand() * scale,
+    ];
+    const eigs = eigenvaluesMat3(m);
+    const trace = m[0] + m[4] + m[8];
+    const mDet = determinantMat3(m);
+    const sumRe = eigs[0].re + eigs[1].re + eigs[2].re;
+    const sumIm = eigs[0].im + eigs[1].im + eigs[2].im;
+    const prod = mul(mul(eigs[0], eigs[1]), eigs[2]);
+    const mMax = Math.max(...m.map(Math.abs), 1e-12);
+    assert.ok(Math.abs(sumRe - trace) < 1e-6 * mMax, `trial ${trial}: trace ${sumRe} vs ${trace}`);
+    assert.ok(Math.abs(sumIm) < 1e-6 * mMax, `trial ${trial}: sumIm ${sumIm}`);
+    assert.ok(
+      Math.abs(prod.re - mDet) < 1e-5 * mMax * mMax * mMax,
+      `trial ${trial}: det ${prod.re} vs ${mDet}`
+    );
+    assert.ok(Math.abs(prod.im) < 1e-5 * mMax * mMax * mMax);
+  }
+});
+
+test('invertMat3 and evaluateViewProjection use scale-invariant singularity threshold and reject complex/non-finite cells', () => {
+  // 0.02 * I has det = 8e-6 but is well-conditioned and must invert to 50 * I
+  const scaledI: Mat3RowMajor = [0.02, 0, 0, 0, 0.02, 0, 0, 0, 0.02];
+  const invScaledI = invertMat3(scaledI);
+  assert.ok(invScaledI !== null, '0.02 * I should not be flagged singular');
+  assert.ok(Math.abs(invScaledI.inv[0] - 50) < 1e-6);
+  assert.ok(Math.abs(invScaledI.inv[4] - 50) < 1e-6);
+  assert.ok(Math.abs(invScaledI.inv[8] - 50) < 1e-6);
+
+  const vpScaled = evaluateViewProjection(
+    compileViewProjection([
+      ['0.02', '0', '0'],
+      ['0', '0.02', '0'],
+      ['0', '0', '0.02'],
+    ]),
+    {}
+  );
+  assert.equal(vpScaled.isSingular, false);
+  assert.equal(vpScaled.hasErrors, false);
+
+  // Constant bad cell entries (sqrt(-1), 1/0) must report errors instead of silently becoming 0
+  const backend = getAlgebraBackend('real-homogeneous-2d');
+  const badComplex = backend.compileMatrix3x3([
+    ['sqrt(-1)', '0', '0'],
+    ['0', '1', '0'],
+    ['0', '0', '1'],
+  ]);
+  assert.equal(badComplex.hasErrors, true);
+  assert.ok(badComplex.errors[0] !== null, 'sqrt(-1) should produce a cell error');
+
+  const badInf = backend.compileMatrix3x3([
+    ['1/0', '0', '0'],
+    ['0', '1', '0'],
+    ['0', '0', '1'],
+  ]);
+  assert.equal(badInf.hasErrors, true);
+  assert.ok(badInf.errors[0] !== null, '1/0 should produce a cell error');
+
+  // Parameter-dependent sqrt(a) is valid for a >= 0 and reports runtime error when a < 0
+  const paramSqrt = backend.compileMatrix3x3([
+    ['sqrt(a)', '0', '0'],
+    ['0', '1', '0'],
+    ['0', '0', '1'],
+  ]);
+  assert.equal(paramSqrt.hasErrors, false);
+  const okCheck = validateCompiledMatrix3x3AtParams(paramSqrt, { a: 4 });
+  assert.equal(okCheck.hasErrors, false);
+  const badCheck = validateCompiledMatrix3x3AtParams(paramSqrt, { a: -1 });
+  assert.equal(badCheck.hasErrors, true);
+  assert.ok(badCheck.errors[0] !== null);
+
+  // View projection runtime validation catches sqrt(a) when a = -1
+  const vpParam = compileViewProjection([
+    ['sqrt(a)', '0', '0'],
+    ['0', '1', '0'],
+    ['0', '0', '1'],
+  ]);
+  const vpBad = evaluateViewProjection(vpParam, { a: -1 });
+  assert.equal(vpBad.hasErrors, true);
+  assert.ok(vpBad.errors[0] !== null);
+});
+
+test('extractEquationContours suppresses fake fold lines along projective w = 0 horizon when clipRadius is widened', () => {
+  const eq = createPlacedMatrixEquation(0, [0, 0], 'projective-flow');
+  // Widen clip radius past the projective horizon x = -1 / 0.18 ≈ -5.556
+  eq.clipRadius = 10;
+  const compiled = getAlgebraBackend(eq.algebra).compileMatrix3x3(eq.matrix);
+  const contours = extractEquationContours(
+    eq,
+    compiled,
+    {},
+    { minX: -10, maxX: 10, minY: -10, maxY: 10 },
+    48,
+    48
+  );
+
+  const horizonX = -1 / 0.18;
+  const horizonCrossingFolds = contours.foldSegments.filter((s) => {
+    const crosses = (s.x0 - horizonX) * (s.x1 - horizonX) <= 0;
+    const nearHorizon =
+      Math.abs(s.x0 - horizonX) < 0.45 && Math.abs(s.x1 - horizonX) < 0.45;
+    return crosses || nearHorizon;
+  });
+  assert.equal(
+    horizonCrossingFolds.length,
+    0,
+    `expected no fake fold segments along horizon x=${horizonX.toFixed(2)}, got ${horizonCrossingFolds.length}`
+  );
+});
+
+test('SVG export omits behind-horizon points and produces no -10000 fallback artifacts under projective view tilt', () => {
+  const graph = createCatastropheLabGraph('cusp-fold');
+  const eq = createPlacedMatrixEquation(0, [0, 0], 'vortex');
+  // Projective tilt whose horizon x = -1 / 0.4 = -2.5 cuts right through [-4, 4]
+  const tiltMat: Mat3RowMajor = [1, 0, 0, 0, 1, 0, 0.4, 0, 1];
+  const tiltInv = invertMat3(tiltMat);
+  assert.ok(tiltInv !== null);
+
+  const svgResult = exportCatastropheLabSvg({
+    width: 800,
+    height: 600,
+    transparentBackground: false,
+    detail: 'fast',
+    colorMode: 'theme',
+    strokeScale: 1,
+    theme: getPaletteTheme('obsidian'),
+    graph,
+    controlCenter: [0, 0],
+    orthoScale: 4,
+    gridDensity: 1.5,
+    axisDomains: createBlankAxisDomains(),
+    metricState: createDefaultMetricState(),
+    targetGrid: createTargetVectorGrid(),
+    particles: [
+      {
+        id: 1,
+        x: -3.5,
+        y: 0.2,
+        vx: -1,
+        vy: 0,
+        universeIdx: 0,
+        crossings: 0,
+        age: 1,
+        insideMouthKey: null,
+        lastCrossAge: -1,
+        trail: [
+          { x: 1.0, y: 0.2, universeIdx: 0 },
+          { x: -1.5, y: 0.2, universeIdx: 0 },
+          { x: -3.5, y: 0.2, universeIdx: 0 },
+        ],
+      },
+    ],
+    viewProj: tiltMat,
+    viewProjInv: tiltInv.inv,
+    matrixEquations: [eq],
+    mathParameterValues: {},
+    maxSteps: 40,
+    maxCrossings: 4,
+    layers: {
+      phaseRegimes: true,
+      cartesianGrid: true,
+      bifurcationFolds: true,
+      displacementVectors: true,
+      forceVectors: true,
+      metricRings: false,
+      calcBoundary: true,
+      generatorOutlines: true,
+      paintedField: false,
+      particles: true,
+      matrixEquations: true,
+      axisRulers: false,
+    },
+  });
+
+  assert.equal(
+    svgResult.svg.includes('-10000'),
+    false,
+    'SVG export must never emit -10000 behind-horizon fallback coordinates'
+  );
+  assert.equal(
+    svgResult.svg.includes('NaN'),
+    false,
+    'SVG export must never emit NaN coordinates'
+  );
+});
+
 

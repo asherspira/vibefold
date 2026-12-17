@@ -419,6 +419,139 @@ export function spawnWavefrontBurst(
   return particles;
 }
 
+const _localStart2D: [number, number, number] = [0, 0, 0];
+const _localEnd2D: [number, number, number] = [0, 0, 0];
+
+function evalMouthGap2D(m: CompiledMouth, x: number, y: number): number {
+  const wx = x - m.center[0];
+  const wy = y - m.center[1];
+  const wz = -m.center[2];
+  const iqx = -m.quat[0];
+  const iqy = -m.quat[1];
+  const iqz = -m.quat[2];
+  const qw = m.quat[3];
+  const tx1 = iqy * wz - iqz * wy + qw * wx;
+  const ty1 = iqz * wx - iqx * wz + qw * wy;
+  const tz1 = iqx * wy - iqy * wx + qw * wz;
+  const lpx = wx + 2.0 * (iqy * tz1 - iqz * ty1);
+  const lpy = wy + 2.0 * (iqz * tx1 - iqx * tz1);
+  const lpz = wz + 2.0 * (iqx * ty1 - iqy * tx1);
+  return wormholeSdf(m.shape, lpx, lpy, lpz, m.radius, m.scale);
+}
+
+function world2DToMouthLocal(
+  m: CompiledMouth,
+  x: number,
+  y: number,
+  out: [number, number, number]
+): void {
+  const wx = x - m.center[0];
+  const wy = y - m.center[1];
+  const wz = -m.center[2];
+  const iqx = -m.quat[0];
+  const iqy = -m.quat[1];
+  const iqz = -m.quat[2];
+  const qw = m.quat[3];
+  const tx1 = iqy * wz - iqz * wy + qw * wx;
+  const ty1 = iqz * wx - iqx * wz + qw * wy;
+  const tz1 = iqx * wy - iqy * wx + qw * wz;
+  out[0] = wx + 2.0 * (iqy * tz1 - iqz * ty1);
+  out[1] = wy + 2.0 * (iqz * tx1 - iqx * tz1);
+  out[2] = wz + 2.0 * (iqx * ty1 - iqy * tx1);
+}
+
+/**
+ * Sweeps a 2D particle step (x0, y0) -> (x1, y1) against a mouth's 3D SDF slice at z = 0.
+ * Returns the earliest entry parameter t in [0, 1] where gap < hitEps, or -1 if no hit.
+ */
+function sweepSegmentAgainstMouth2D(
+  m: CompiledMouth,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  hitEps: number
+): number {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const segLenSq = dx * dx + dy * dy;
+  if (segLenSq < 1e-12) return -1;
+
+  // Fast bounding-sphere reject on the z = 0 plane
+  const tc = Math.max(
+    0,
+    Math.min(1, ((m.center[0] - x0) * dx + (m.center[1] - y0) * dy) / segLenSq)
+  );
+  const cx = x0 + dx * tc - m.center[0];
+  const cy = y0 + dy * tc - m.center[1];
+  const cz = -m.center[2];
+  const maxScale = Math.max(m.scale[0], m.scale[1], m.scale[2]);
+  const minScale = Math.max(0.1, Math.min(m.scale[0], m.scale[1], m.scale[2]));
+  const boundR = m.radius * maxScale * 2.25 + hitEps + 0.05;
+  if (cx * cx + cy * cy + cz * cz > boundR * boundR) return -1;
+
+  world2DToMouthLocal(m, x0, y0, _localStart2D);
+  world2DToMouthLocal(m, x1, y1, _localEnd2D);
+  const l0x = _localStart2D[0];
+  const l0y = _localStart2D[1];
+  const l0z = _localStart2D[2];
+  const ldx = _localEnd2D[0] - l0x;
+  const ldy = _localEnd2D[1] - l0y;
+  const ldz = _localEnd2D[2] - l0z;
+  const segLen = Math.sqrt(segLenSq);
+
+  const lipSafe = 0.65 / Math.max(1, maxScale / minScale);
+  const minStepDist = Math.max(m.effectiveR * 0.08, 0.003);
+
+  let prevT = 0;
+  let prevGap = wormholeSdf(m.shape, l0x, l0y, l0z, m.radius, m.scale);
+  let t = 0;
+
+  for (let iter = 0; iter < 64; iter++) {
+    const stepDist = Math.max((prevGap - hitEps) * lipSafe, minStepDist);
+    const nextT = Math.min(1, t + Math.min(0.25, stepDist / segLen));
+    const gap = wormholeSdf(
+      m.shape,
+      l0x + ldx * nextT,
+      l0y + ldy * nextT,
+      l0z + ldz * nextT,
+      m.radius,
+      m.scale
+    );
+
+    if (gap < hitEps) {
+      let lo = prevT;
+      let hi = nextT;
+      if (prevGap >= hitEps && hi > lo) {
+        for (let b = 0; b < 5; b++) {
+          const mid = 0.5 * (lo + hi);
+          const mg = wormholeSdf(
+            m.shape,
+            l0x + ldx * mid,
+            l0y + ldy * mid,
+            l0z + ldz * mid,
+            m.radius,
+            m.scale
+          );
+          if (mg < hitEps) {
+            hi = mid;
+          } else {
+            lo = mid;
+          }
+        }
+      }
+      return hi;
+    }
+
+    if (nextT >= 1) break;
+    prevT = nextT;
+    prevGap = gap;
+    t = nextT;
+  }
+
+  return -1;
+}
+
 /**
  * Advances all particles in place using sub-stepped semi-implicit integration with
  * exponential damping and automatic SDF throat phase-regime transitions.
@@ -433,7 +566,7 @@ export function stepCatastropheParticles(
   const totalDt = Math.min(Math.max(params.dtSeconds, 0), 0.05) * Math.max(params.speedScale, 0);
   if (totalDt <= 1e-6) return;
 
-  const subSteps = 3;
+  const subSteps = Math.max(3, Math.min(16, Math.ceil(3 * Math.max(params.speedScale, 1))));
   const dt = totalDt / subSteps;
   const dampFactor = Math.exp(-Math.max(params.damping, 0) * dt);
   const maxTrail = params.maxTrailLength ?? DEFAULT_PARTICLE_TRAIL_LENGTH;
@@ -505,16 +638,38 @@ export function stepCatastropheParticles(
         p.vy *= clampScale;
       }
 
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
+      const prevX = p.x;
+      const prevY = p.y;
+      const nextX = prevX + p.vx * dt;
+      const nextY = prevY + p.vy * dt;
+
+      // Swept-segment crossing test so fast particles cannot tunnel past small mouths
+      if (includeSdf && (!hitMouth || p.insideMouthKey === hitMouth.wormholeId)) {
+        let bestT = Infinity;
+        for (let mIdx = 0; mIdx < mouths.length; mIdx++) {
+          const m = mouths[mIdx];
+          if (p.insideMouthKey === m.wormholeId) continue;
+          const hitEps = Math.max(m.effectiveR * 0.03, 0.015);
+          const tHit = sweepSegmentAgainstMouth2D(m, prevX, prevY, nextX, nextY, hitEps);
+          if (tHit >= 0 && tHit < bestT) {
+            bestT = tHit;
+            hitMouth = m;
+          }
+        }
+      }
+
+      p.x = nextX;
+      p.y = nextY;
       p.age += dt;
 
       // Trigger phase-regime transition when crossing an SDF throat from outside
       if (hitMouth && p.insideMouthKey !== hitMouth.wormholeId) {
         p.universeIdx = hitMouth.destUniverseIdx;
         p.crossings += 1;
-        p.insideMouthKey = hitMouth.wormholeId;
         p.lastCrossAge = p.age;
+        const hitEps = Math.max(hitMouth.effectiveR * 0.03, 0.015);
+        const endGap = evalMouthGap2D(hitMouth, p.x, p.y);
+        p.insideMouthKey = endGap < hitEps * 3.5 ? hitMouth.wormholeId : null;
       }
     }
 

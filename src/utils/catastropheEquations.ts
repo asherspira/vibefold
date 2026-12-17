@@ -189,6 +189,37 @@ function extractFreeSymbols(node: MathNode, allowXY: boolean): { symbols: string
   return { symbols: Array.from(found).sort(), usesCoords };
 }
 
+function validateEvaluatedValue(v: unknown): string | null {
+  if (typeof v === 'number') {
+    if (Number.isNaN(v)) return 'Undefined result (NaN)';
+    if (!Number.isFinite(v)) return 'Non-finite result (∞)';
+    return null;
+  }
+  if (v && typeof v === 'object' && 're' in v) {
+    const re = (v as { re: unknown }).re;
+    const im = 'im' in v ? (v as { im: unknown }).im : 0;
+    if (typeof re !== 'number' || typeof im !== 'number' || !Number.isFinite(re) || !Number.isFinite(im)) {
+      return 'Non-finite result';
+    }
+    if (Math.abs(im) > 1e-9) {
+      return 'Non-real result (complex)';
+    }
+    return null;
+  }
+  return 'Expected a real number';
+}
+
+function validateCellRuntime(cell: CompiledCell, scope: Record<string, number>): string | null {
+  if (cell.error) return cell.error;
+  if (!cell.compiled) return 'Empty cell';
+  try {
+    const v = cell.compiled.evaluate(scope);
+    return validateEvaluatedValue(v);
+  } catch (err) {
+    return err instanceof Error ? err.message : 'Evaluation error';
+  }
+}
+
 function compileExpressionCell(raw: string, allowXY: boolean): CompiledCell {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -198,6 +229,17 @@ function compileExpressionCell(raw: string, allowXY: boolean): CompiledCell {
     const ast = parse(trimmed);
     const { symbols, usesCoords } = extractFreeSymbols(ast, allowXY);
     const compiled = ast.compile();
+    // Immediately validate constant expressions (no coordinates, no free params) so entries
+    // like sqrt(-1), log(-2), or 1/0 surface a clear cell error instead of silently turning into 0.
+    if (!usesCoords && symbols.length === 0) {
+      const constErr = validateCellRuntime(
+        { raw, compiled, error: null, symbols, usesCoords },
+        { ...BUILTIN_CONSTANTS, x: 0, y: 0 }
+      );
+      if (constErr) {
+        return { raw, compiled: null, error: constErr, symbols, usesCoords };
+      }
+    }
     return { raw, compiled, error: null, symbols, usesCoords };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Invalid expression';
@@ -216,12 +258,70 @@ function evalCompiledNumber(
     if (typeof v === 'number' && Number.isFinite(v)) return v;
     if (v && typeof v === 'object' && 're' in v && typeof (v as { re: unknown }).re === 'number') {
       const re = (v as { re: number }).re;
-      return Number.isFinite(re) ? re : fallback;
+      const im = 'im' in v && typeof (v as { im: unknown }).im === 'number' ? (v as { im: number }).im : 0;
+      if (Number.isFinite(re) && Number.isFinite(im) && Math.abs(im) <= 1e-9) {
+        return re;
+      }
+      return fallback;
     }
     return fallback;
   } catch {
     return fallback;
   }
+}
+
+const COORD_PROBE_POINTS: readonly [number, number][] = [
+  [0.37, 0.53],
+  [-0.41, 0.29],
+  [0.61, -0.47],
+  [-0.33, -0.59],
+];
+
+/**
+ * Validates all 9 cells of a compiled 3×3 matrix at the current parameter values,
+ * surfacing runtime domain errors (such as sqrt(-1), log(-1), or 1/0) per cell.
+ */
+export function validateCompiledMatrix3x3AtParams(
+  compiled: CompiledMatrix3x3,
+  params: Readonly<Record<string, number>>
+): { hasErrors: boolean; errors: (string | null)[] } {
+  const errors: (string | null)[] = new Array(9);
+  let hasErrors = false;
+
+  for (let i = 0; i < 9; i++) {
+    const cell = compiled.cells[i];
+    if (cell.error) {
+      errors[i] = cell.error;
+      hasErrors = true;
+      continue;
+    }
+    if (!cell.usesCoords) {
+      populateScope(_evalScope, params, 0, 0);
+      const err = validateCellRuntime(cell, _evalScope);
+      errors[i] = err;
+      if (err) hasErrors = true;
+      continue;
+    }
+
+    // For coordinate-dependent cells, require at least one probe point to yield a valid real value
+    // (avoids false positives on expressions like 1/x while still catching sqrt(-1)+x).
+    let firstErr: string | null = null;
+    let anyValid = false;
+    for (let k = 0; k < COORD_PROBE_POINTS.length; k++) {
+      const [px, py] = COORD_PROBE_POINTS[k];
+      populateScope(_evalScope, params, px, py);
+      const err = validateCellRuntime(cell, _evalScope);
+      if (!err) {
+        anyValid = true;
+        break;
+      }
+      if (!firstErr) firstErr = err;
+    }
+    errors[i] = anyValid ? null : firstErr;
+    if (!anyValid && firstErr) hasErrors = true;
+  }
+
+  return { hasErrors, errors };
 }
 
 const _evalScope: Record<string, number> = {
@@ -389,13 +489,33 @@ export function determinantMat3(m: Mat3RowMajor): number {
 }
 
 export function invertMat3(m: Mat3RowMajor): { inv: Mat3RowMajor; det: number } | null {
-  const [a, b, c, d, e, f, g, h, i] = m;
+  let scale = 0;
+  for (let idx = 0; idx < 9; idx++) {
+    const v = m[idx];
+    if (!Number.isFinite(v)) return null;
+    const av = Math.abs(v);
+    if (av > scale) scale = av;
+  }
+  if (scale === 0) return null;
+
+  // Normalize by max entry so singularity detection is scale-invariant (e.g. 0.02·I is well-conditioned)
+  const invS = 1 / scale;
+  const a = m[0] * invS;
+  const b = m[1] * invS;
+  const c = m[2] * invS;
+  const d = m[3] * invS;
+  const e = m[4] * invS;
+  const f = m[5] * invS;
+  const g = m[6] * invS;
+  const h = m[7] * invS;
+  const i = m[8] * invS;
+
   const c00 = e * i - f * h;
   const c01 = -(d * i - f * g);
   const c02 = d * h - e * g;
 
-  const det = a * c00 + b * c01 + c * c02;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-5) {
+  const detNorm = a * c00 + b * c01 + c * c02;
+  if (!Number.isFinite(detNorm) || Math.abs(detNorm) < 1e-9) {
     return null;
   }
 
@@ -407,20 +527,25 @@ export function invertMat3(m: Mat3RowMajor): { inv: Mat3RowMajor; det: number } 
   const c21 = -(a * f - c * d);
   const c22 = a * e - b * d;
 
-  const invDet = 1 / det;
+  const invFactor = 1 / (detNorm * scale);
+  const det = detNorm * scale * scale * scale;
+  if (!Number.isFinite(invFactor) || !Number.isFinite(det)) {
+    return null;
+  }
+
   // Adjugate (transpose of cofactors) / det
   return {
     det,
     inv: [
-      c00 * invDet,
-      c10 * invDet,
-      c20 * invDet,
-      c01 * invDet,
-      c11 * invDet,
-      c21 * invDet,
-      c02 * invDet,
-      c12 * invDet,
-      c22 * invDet,
+      c00 * invFactor,
+      c10 * invFactor,
+      c20 * invFactor,
+      c01 * invFactor,
+      c11 * invFactor,
+      c21 * invFactor,
+      c02 * invFactor,
+      c12 * invFactor,
+      c22 * invFactor,
     ],
   };
 }
@@ -437,23 +562,26 @@ export interface ComplexNumber {
   im: number;
 }
 
-function snapZero(n: number, eps: number = 1e-7): number {
+function snapZero(n: number, eps: number = 1e-9): number {
   return Math.abs(n) < eps ? 0 : n;
 }
 
 function solveQuadraticRoots(b: number, c: number): [ComplexNumber, ComplexNumber] {
   const disc = b * b - 4 * c;
-  if (disc >= -1e-11) {
+  const qScale = Math.max(b * b, Math.abs(4 * c), 1e-30);
+  const rootScale = Math.max(Math.abs(b), Math.sqrt(Math.abs(c)), 1e-30);
+  const snapTol = 1e-12 * rootScale;
+  if (disc >= -1e-12 * qScale) {
     const s = Math.sqrt(Math.max(0, disc));
-    const r1 = snapZero((-b + s) * 0.5);
-    const r2 = snapZero((-b - s) * 0.5);
+    const r1 = snapZero((-b + s) * 0.5, snapTol);
+    const r2 = snapZero((-b - s) * 0.5, snapTol);
     return [
       { re: r1, im: 0 },
       { re: r2, im: 0 },
     ];
   }
-  const re = snapZero(-b * 0.5);
-  const im = snapZero(Math.sqrt(-disc) * 0.5);
+  const re = snapZero(-b * 0.5, snapTol);
+  const im = snapZero(Math.sqrt(-disc) * 0.5, snapTol);
   return [
     { re, im },
     { re, im: -im },
@@ -462,23 +590,53 @@ function solveQuadraticRoots(b: number, c: number): [ComplexNumber, ComplexNumbe
 
 /**
  * Computes the three (real or complex conjugate) eigenvalues of a 3×3 real matrix.
- * Uses an exact quadratic fast-path for affine matrices (row 3 = [0, 0, a22]) and
- * Cardano/Viète + Newton polish + deflation for general projective 3×3 matrices.
+ * Normalizes by max(|m_ij|) and uses scale-relative discriminant branching so all
+ * cutoffs remain invariant across arbitrarily small, large, or unbalanced matrices.
  */
 export function eigenvaluesMat3(m: Mat3RowMajor): [ComplexNumber, ComplexNumber, ComplexNumber] {
-  const [a, b, c, d, e, f, g, h, i] = m;
+  let scale = 0;
+  for (let idx = 0; idx < 9; idx++) {
+    const v = m[idx];
+    if (!Number.isFinite(v)) {
+      return [
+        { re: 0, im: 0 },
+        { re: 0, im: 0 },
+        { re: 0, im: 0 },
+      ];
+    }
+    const av = Math.abs(v);
+    if (av > scale) scale = av;
+  }
+  if (scale === 0) {
+    return [
+      { re: 0, im: 0 },
+      { re: 0, im: 0 },
+      { re: 0, im: 0 },
+    ];
+  }
 
-  let roots: [ComplexNumber, ComplexNumber, ComplexNumber];
+  const invScale = 1 / scale;
+  const a = m[0] * invScale;
+  const b = m[1] * invScale;
+  const c = m[2] * invScale;
+  const d = m[3] * invScale;
+  const e = m[4] * invScale;
+  const f = m[5] * invScale;
+  const g = m[6] * invScale;
+  const h = m[7] * invScale;
+  const i = m[8] * invScale;
+
+  let normRoots: [ComplexNumber, ComplexNumber, ComplexNumber];
 
   if (Math.abs(g) < 1e-12 && Math.abs(h) < 1e-12) {
     // Exact affine block-triangular fast path: (λ - i) * (λ² - (a+e)λ + (ae - bd)) = 0
     const [q1, q2] = solveQuadraticRoots(-(a + e), a * e - b * d);
-    roots = [q1, q2, { re: snapZero(i), im: 0 }];
+    normRoots = [q1, q2, { re: snapZero(i, 1e-12), im: 0 }];
   } else {
-    // Characteristic polynomial: λ³ - c2·λ² + c1·λ - c0 = 0
+    // Characteristic polynomial of normalized matrix: λ³ - c2·λ² + c1·λ - c0 = 0
     const c2 = a + e + i;
     const c1 = (a * e - b * d) + (a * i - c * g) + (e * i - f * h);
-    const c0 = determinantMat3(m);
+    const c0 = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
 
     const shift = c2 / 3;
     const p = c1 - (c2 * c2) / 3;
@@ -486,16 +644,16 @@ export function eigenvaluesMat3(m: Mat3RowMajor): [ComplexNumber, ComplexNumber,
     const disc = (q * q) * 0.25 + (p * p * p) / 27;
 
     let realRoot: number;
-    if (disc > 1e-11) {
+    if (disc >= 0) {
+      // Exact Cardano branch handles all disc >= 0 (1 real + 2 complex, or repeated real root)
       const sqrtD = Math.sqrt(disc);
       const u = Math.cbrt(-q * 0.5 + sqrtD);
       const v = Math.cbrt(-q * 0.5 - sqrtD);
       realRoot = u + v + shift;
-    } else if (Math.abs(p) < 1e-12) {
-      realRoot = -Math.cbrt(q) + shift;
     } else {
-      const r = 2 * Math.sqrt(Math.max(0, -p / 3));
-      const cosArg = Math.max(-1, Math.min(1, ((3 * q) / (2 * p)) * Math.sqrt(Math.max(0, -3 / p))));
+      // disc < 0 guarantees p < 0 and 3 distinct real roots (casus irreducibilis)
+      const r = 2 * Math.sqrt(-p / 3);
+      const cosArg = Math.max(-1, Math.min(1, ((3 * q) / (2 * p)) * Math.sqrt(-3 / p)));
       const phi = Math.acos(cosArg) / 3;
       const cand0 = r * Math.cos(phi) + shift;
       const cand1 = r * Math.cos(phi - (2 * Math.PI) / 3) + shift;
@@ -507,27 +665,60 @@ export function eigenvaluesMat3(m: Mat3RowMajor): [ComplexNumber, ComplexNumber,
       if (deriv(cand2) > deriv(realRoot)) realRoot = cand2;
     }
 
-    // 3 Newton polish iterations on p(λ) = λ³ - c2·λ² + c1·λ - c0
-    for (let iter = 0; iter < 3; iter++) {
+    // Newton polish iterations on normalized p(λ) = λ³ - c2·λ² + c1·λ - c0
+    for (let iter = 0; iter < 8; iter++) {
       const val = ((realRoot - c2) * realRoot + c1) * realRoot - c0;
       const der = (3 * realRoot - 2 * c2) * realRoot + c1;
-      if (Math.abs(der) < 1e-12) break;
-      realRoot -= val / der;
+      const derScale = Math.max(
+        Math.abs(3 * realRoot * realRoot),
+        Math.abs(2 * c2 * realRoot),
+        Math.abs(c1),
+        1e-30
+      );
+      if (Math.abs(der) <= 1e-14 * derScale) break;
+      const delta = val / der;
+      const cand = realRoot - delta;
+      const candVal = ((cand - c2) * cand + c1) * cand - c0;
+      if (Math.abs(candVal) > Math.abs(val) * 1.5 && iter > 0) break;
+      realRoot = cand;
+      if (Math.abs(delta) <= 1e-14 * Math.max(Math.abs(realRoot), 1e-15)) break;
     }
 
     // Exact quadratic deflation: λ² + (r1 - c2)λ + (c1 + r1*(r1 - c2)) = 0
     const bq = realRoot - c2;
     const cq = c1 + realRoot * bq;
     const [q1, q2] = solveQuadraticRoots(bq, cq);
-    roots = [{ re: snapZero(realRoot), im: 0 }, q1, q2];
+    const rootScale = Math.max(
+      Math.abs(realRoot),
+      Math.hypot(q1.re, q1.im),
+      Math.hypot(q2.re, q2.im),
+      1e-30
+    );
+    normRoots = [{ re: snapZero(realRoot, 1e-12 * rootScale), im: 0 }, q1, q2];
   }
+
+  // Rescale roots back to original matrix magnitude
+  const maxNormMag = Math.max(
+    Math.hypot(normRoots[0].re, normRoots[0].im),
+    Math.hypot(normRoots[1].re, normRoots[1].im),
+    Math.hypot(normRoots[2].re, normRoots[2].im),
+    1e-30
+  );
+  const maxRootMag = maxNormMag * scale;
+  const snapTol = 1e-10 * maxRootMag;
+  const roots: [ComplexNumber, ComplexNumber, ComplexNumber] = [
+    { re: snapZero(normRoots[0].re * scale, snapTol), im: snapZero(normRoots[0].im * scale, snapTol) },
+    { re: snapZero(normRoots[1].re * scale, snapTol), im: snapZero(normRoots[1].im * scale, snapTol) },
+    { re: snapZero(normRoots[2].re * scale, snapTol), im: snapZero(normRoots[2].im * scale, snapTol) },
+  ];
 
   // Stable display order: complex conjugate pair first if present (grouped +i then -i),
   // otherwise sorted by descending real part so sliders don't flicker
-  const hasComplex = roots.some((z) => Math.abs(z.im) > 1e-6);
+  const imEps = 1e-7 * maxRootMag;
+  const hasComplex = roots.some((z) => Math.abs(z.im) > imEps);
   if (hasComplex) {
-    const complex = roots.filter((z) => Math.abs(z.im) > 1e-6).sort((u, v) => v.im - u.im);
-    const reals = roots.filter((z) => Math.abs(z.im) <= 1e-6);
+    const complex = roots.filter((z) => Math.abs(z.im) > imEps).sort((u, v) => v.im - u.im);
+    const reals = roots.filter((z) => Math.abs(z.im) <= imEps);
     if (complex.length === 2 && reals.length === 1) {
       return [complex[0], complex[1], reals[0]];
     }
@@ -545,34 +736,47 @@ function formatCompactNum(n: number, decimals: number = 2): string {
 /**
  * Formats 3×3 matrix eigenvalues into a compact single-line scientific string,
  * collapsing complex conjugate pairs into `a±bi` notation (e.g. `0.9±0.44i, 1`).
+ * Automatically adapts decimal precision for small-scale spectra (e.g. `0.0057, -0.0004±0.0035i`).
  */
 export function formatEigenvaluesMat3(
   eigs: readonly [ComplexNumber, ComplexNumber, ComplexNumber],
   decimals: number = 2
 ): string {
+  const maxMag = Math.max(
+    Math.hypot(eigs[0].re, eigs[0].im),
+    Math.hypot(eigs[1].re, eigs[1].im),
+    Math.hypot(eigs[2].re, eigs[2].im)
+  );
+  const effDecimals =
+    maxMag > 0 && maxMag < 0.05
+      ? Math.min(6, Math.max(decimals, Math.ceil(-Math.log10(maxMag)) + 2))
+      : decimals;
+  const imTol = Math.max(1e-12, Math.min(1e-4, maxMag * 1e-5));
+  const conjTol = Math.max(1e-12, maxMag * 1e-4);
+
   const parts: string[] = [];
   for (let idx = 0; idx < eigs.length; idx++) {
     const z = eigs[idx];
     if (
       idx + 1 < eigs.length &&
-      Math.abs(z.im) > 1e-4 &&
-      Math.abs(eigs[idx + 1].re - z.re) < 1e-4 &&
-      Math.abs(eigs[idx + 1].im + z.im) < 1e-4
+      Math.abs(z.im) > imTol &&
+      Math.abs(eigs[idx + 1].re - z.re) <= conjTol &&
+      Math.abs(eigs[idx + 1].im + z.im) <= conjTol
     ) {
-      const imStr = formatCompactNum(Math.abs(z.im), decimals);
-      if (Math.abs(z.re) < 5 * Math.pow(10, -(decimals + 1))) {
+      const imStr = formatCompactNum(Math.abs(z.im), effDecimals);
+      if (Math.abs(z.re) < 5 * Math.pow(10, -(effDecimals + 1))) {
         parts.push(`±${imStr}i`);
       } else {
-        parts.push(`${formatCompactNum(z.re, decimals)}±${imStr}i`);
+        parts.push(`${formatCompactNum(z.re, effDecimals)}±${imStr}i`);
       }
       idx++; // skip conjugate partner
-    } else if (Math.abs(z.im) > 1e-4) {
+    } else if (Math.abs(z.im) > imTol) {
       const sign = z.im >= 0 ? '+' : '−';
       parts.push(
-        `${formatCompactNum(z.re, decimals)}${sign}${formatCompactNum(Math.abs(z.im), decimals)}i`
+        `${formatCompactNum(z.re, effDecimals)}${sign}${formatCompactNum(Math.abs(z.im), effDecimals)}i`
       );
     } else {
-      parts.push(formatCompactNum(z.re, decimals));
+      parts.push(formatCompactNum(z.re, effDecimals));
     }
   }
   return parts.join(', ');
@@ -817,13 +1021,19 @@ export function evaluateViewProjection(
 ): EvaluatedViewProjection {
   populateScope(_evalScope, params, 0, 0);
   const rawArr: number[] = new Array(9);
+  const errors: (string | null)[] = new Array(9);
+  let hasErrors = compiled.hasErrors;
+
   for (let i = 0; i < 9; i++) {
     const def = i === 0 || i === 4 || i === 8 ? 1 : 0;
-    rawArr[i] = evalCompiledNumber(compiled.cells[i], _evalScope, def);
+    const runtimeErr = validateCellRuntime(compiled.cells[i], _evalScope);
+    errors[i] = runtimeErr;
+    if (runtimeErr) hasErrors = true;
+    rawArr[i] = runtimeErr ? def : evalCompiledNumber(compiled.cells[i], _evalScope, def);
   }
   const rawMat = rawArr as unknown as Mat3RowMajor;
   const det = determinantMat3(rawMat);
-  const inverted = !compiled.hasErrors ? invertMat3(rawMat) : null;
+  const inverted = !hasErrors ? invertMat3(rawMat) : null;
 
   if (!inverted) {
     return {
@@ -831,10 +1041,10 @@ export function evaluateViewProjection(
       mat: fallbackMat,
       inv: fallbackInv,
       det: Number.isFinite(det) ? det : 0,
-      isSingular: !compiled.hasErrors,
+      isSingular: !hasErrors,
       isIdentity: isIdentityMat3(fallbackMat),
-      hasErrors: compiled.hasErrors,
-      errors: compiled.errors,
+      hasErrors,
+      errors,
       symbols: compiled.symbols,
     };
   }
@@ -847,7 +1057,7 @@ export function evaluateViewProjection(
     isSingular: false,
     isIdentity: isIdentityMat3(rawMat),
     hasErrors: false,
-    errors: compiled.errors,
+    errors,
     symbols: compiled.symbols,
   };
 }
@@ -1260,6 +1470,7 @@ export function extractEquationContours(
 
   const fxGrid = new Float32Array(total);
   const fyGrid = new Float32Array(total);
+  const wGrid = new Float32Array(total);
   const horizonGrid = new Uint8Array(total);
   const clipGrid = new Uint8Array(total);
   const clipR2 = clipR !== null ? clipR * clipR : Infinity;
@@ -1275,11 +1486,13 @@ export function extractEquationContours(
         clipGrid[idx] = 1;
         fxGrid[idx] = NaN;
         fyGrid[idx] = NaN;
+        wGrid[idx] = NaN;
         continue;
       }
       const ev = backend.evalField(compiled, lx, ly, params);
       fxGrid[idx] = ev.vx;
       fyGrid[idx] = ev.vy;
+      wGrid[idx] = ev.w;
       if (ev.nearHorizon) horizonGrid[idx] = 1;
     }
   }
@@ -1311,11 +1524,28 @@ export function extractEquationContours(
         const idxD = jm * stride + i;
         const idxU = jp * stride + i;
 
+        // Guard against projective horizon sign flips across the finite-difference stencil
+        const wC = wGrid[idx];
+        if (
+          horizonGrid[idxL] ||
+          horizonGrid[idxR] ||
+          horizonGrid[idxD] ||
+          horizonGrid[idxU] ||
+          (!clipGrid[idxL] && wC * wGrid[idxL] <= 0) ||
+          (!clipGrid[idxR] && wC * wGrid[idxR] <= 0) ||
+          (!clipGrid[idxD] && wC * wGrid[idxD] <= 0) ||
+          (!clipGrid[idxU] && wC * wGrid[idxU] <= 0)
+        ) {
+          warpDetGrid[idx] = NaN;
+          continue;
+        }
+
         if (clipGrid[idxL] || clipGrid[idxR] || clipGrid[idxD] || clipGrid[idxU]) {
           // Fall back to direct finite-diff sample near clip rim
           const lx = minX + i * dx - ox;
           const ly = minY + j * dy - oy;
-          warpDetGrid[idx] = backend.evalSample(compiled, lx, ly, params, ws).warpDetJ;
+          const s = backend.evalSample(compiled, lx, ly, params, ws);
+          warpDetGrid[idx] = s.nearHorizon ? NaN : s.warpDetJ;
           continue;
         }
 
@@ -1351,6 +1581,20 @@ export function extractEquationContours(
         horizonGrid[i01] ||
         horizonGrid[i11]
       ) {
+        continue;
+      }
+
+      // Skip any cell straddling the projective horizon w = 0 so sign flips across
+      // the pole never generate spurious fold curves, nullclines, or equilibria
+      const w00 = wGrid[i00];
+      const w10 = wGrid[i10];
+      const w11 = wGrid[i11];
+      const w01 = wGrid[i01];
+      const allPosW =
+        w00 > HORIZON_EPS && w10 > HORIZON_EPS && w11 > HORIZON_EPS && w01 > HORIZON_EPS;
+      const allNegW =
+        w00 < -HORIZON_EPS && w10 < -HORIZON_EPS && w11 < -HORIZON_EPS && w01 < -HORIZON_EPS;
+      if (!allPosW && !allNegW) {
         continue;
       }
 

@@ -305,15 +305,18 @@ function drawWarpedGridForEquation(
   const samplesPerLine = 32;
   const maxDisp = Math.max(orthoScale * 1.4, 3.0);
 
-  const warpPoint = (lx: number, ly: number): [number, number] | null => {
+  const maxJumpPx = Math.max(width, height) * 0.75;
+  const warpPoint = (lx: number, ly: number): { pt: [number, number]; w: number } | null => {
     if (clipR !== null && lx * lx + ly * ly > clipR * clipR * 1.001) return null;
     const ev = backend.evalField(compiled, lx, ly, params);
-    if (ev.nearHorizon) return null;
+    if (ev.nearHorizon || !Number.isFinite(ev.w) || Math.abs(ev.w) < 1e-4) return null;
     const mag = Math.hypot(ev.vx, ev.vy);
     const scale = mag > maxDisp / Math.max(ws, 1e-4) ? maxDisp / (mag * Math.max(ws, 1e-4)) : 1;
     const wx = ox + lx + ev.vx * ws * scale;
     const wy = oy + ly + ev.vy * ws * scale;
-    return controlToScreenProjected(wx, wy, width, height, controlCenter, orthoScale, viewProj);
+    const pt = controlToScreenProjected(wx, wy, width, height, controlCenter, orthoScale, viewProj);
+    if (!pt) return null;
+    return { pt, w: ev.w };
   };
 
   ctx.save();
@@ -332,19 +335,32 @@ function drawWarpedGridForEquation(
     const isAxis = ix === 0;
     ctx.beginPath();
     let started = false;
+    let prevW = 0;
+    let prevX = 0;
+    let prevY = 0;
     for (let s = 0; s <= samplesPerLine; s++) {
       const ly = minLy + (s / samplesPerLine) * (maxLy - minLy);
-      const pt = warpPoint(lx, ly);
-      if (!pt) {
+      const sample = warpPoint(lx, ly);
+      if (!sample) {
         started = false;
         continue;
       }
+      const [sx, sy] = sample.pt;
+      if (
+        started &&
+        (prevW * sample.w <= 0 || Math.hypot(sx - prevX, sy - prevY) > maxJumpPx)
+      ) {
+        started = false;
+      }
       if (!started) {
-        ctx.moveTo(pt[0], pt[1]);
+        ctx.moveTo(sx, sy);
         started = true;
       } else {
-        ctx.lineTo(pt[0], pt[1]);
+        ctx.lineTo(sx, sy);
       }
+      prevW = sample.w;
+      prevX = sx;
+      prevY = sy;
     }
     ctx.lineWidth = isAxis ? 1.5 : 0.95;
     ctx.stroke();
@@ -356,19 +372,32 @@ function drawWarpedGridForEquation(
     const isAxis = iy === 0;
     ctx.beginPath();
     let started = false;
+    let prevW = 0;
+    let prevX = 0;
+    let prevY = 0;
     for (let s = 0; s <= samplesPerLine; s++) {
       const lx = minLx + (s / samplesPerLine) * (maxLx - minLx);
-      const pt = warpPoint(lx, ly);
-      if (!pt) {
+      const sample = warpPoint(lx, ly);
+      if (!sample) {
         started = false;
         continue;
       }
+      const [sx, sy] = sample.pt;
+      if (
+        started &&
+        (prevW * sample.w <= 0 || Math.hypot(sx - prevX, sy - prevY) > maxJumpPx)
+      ) {
+        started = false;
+      }
       if (!started) {
-        ctx.moveTo(pt[0], pt[1]);
+        ctx.moveTo(sx, sy);
         started = true;
       } else {
-        ctx.lineTo(pt[0], pt[1]);
+        ctx.lineTo(sx, sy);
       }
+      prevW = sample.w;
+      prevX = sx;
+      prevY = sy;
     }
     ctx.lineWidth = isAxis ? 1.5 : 0.95;
     ctx.stroke();

@@ -131,3 +131,30 @@ test('spawnWavefrontBurst creates 24 evenly spaced particles alternating line an
     assert.ok(Math.abs(r - expectedR) < 1e-5, `ring wavefront particle should lie on radius ${expectedR}`);
   }
 });
+
+test('stepCatastropheParticles catches fast particles at 3x speed crossing a small 0.1-radius mouth without tunneling', () => {
+  const graph = makeSingleGeneratorGraph(0);
+  graph.wormholes[0].radius = 0.1;
+  graph.wormholes[0].gravityRatio = 0.0;
+
+  const particles = Array.from({ length: 20 }, (_, i) => {
+    const startX = 1.5 + i * 0.09;
+    return createParticle(startX, 0, -16, 0, 0);
+  });
+
+  for (let frame = 0; frame < 10; frame++) {
+    stepCatastropheParticles(particles, graph, {
+      dtSeconds: 0.05,
+      speedScale: 3.0,
+      damping: 0.0,
+    });
+  }
+
+  const crossed = particles.filter((p) => p.crossings >= 1 && p.universeIdx === 1).length;
+  assert.equal(
+    crossed,
+    20,
+    `expected all 20 fast 2D particles to cross the 0.1-radius mouth at 3x speed, got ${crossed}/20`
+  );
+});
+

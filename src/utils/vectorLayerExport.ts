@@ -492,7 +492,11 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
 
   const viewProj = input.viewProj ?? IDENTITY_MAT3;
   const viewProjInv = input.viewProjInv ?? IDENTITY_MAT3;
-  const worldToSvg = (wx: number, wy: number): [number, number] => {
+  const maxCoordPx = Math.max(width, height) * 8;
+  const maxJumpPx = Math.max(width, height) * 0.85;
+  const isHorizonJump = (a: [number, number], b: [number, number]): boolean =>
+    Math.hypot(b[0] - a[0], b[1] - a[1]) > maxJumpPx;
+  const worldToSvg = (wx: number, wy: number): [number, number] | null => {
     const pt = controlToScreenProjected(
       wx,
       wy,
@@ -502,7 +506,10 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       orthoScale,
       viewProj
     );
-    return pt ?? [-10000, -10000];
+    if (!pt) return null;
+    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return null;
+    if (Math.abs(pt[0]) > maxCoordPx || Math.abs(pt[1]) > maxCoordPx) return null;
+    return pt;
   };
   const pxPerWorld = height / (2 * halfH);
 
@@ -576,8 +583,16 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
           orthoScale,
           viewProjInv
         );
-        const wx = projected ? projected[0] : cx - halfW + (i / nx) * (2 * halfW);
-        const wy = projected ? projected[1] : cy + halfH - (j / ny) * (2 * halfH);
+        if (!projected) {
+          finalX[idx] = NaN;
+          finalY[idx] = NaN;
+          universeIds[idx] = -1;
+          crossingArr[idx] = 0;
+          regionKey[idx] = -2;
+          continue;
+        }
+        const wx = projected[0];
+        const wy = projected[1];
         const res = traceCpuRay(
           mv,
           [wx, wy, ORTHO_START_Z],
@@ -667,7 +682,9 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
         const det = detJArr[idx];
 
         let cellColor = '';
-        if (cr >= 99) {
+        if (regionKey[idx] === -2) {
+          cellColor = '';
+        } else if (cr >= 99) {
           cellColor = bounceHex;
         } else if (uIdx === 0 && cr === 0) {
           cellColor = det < 0 ? foldedHex : '';
@@ -711,17 +728,48 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       const minKy = Math.ceil((cy - halfH) * density);
       const maxKy = Math.floor((cy + halfH) * density);
 
+      const lineSamples = 24;
+      const emitProjectedLine = (
+        target: Seg2D[],
+        xA: number,
+        yA: number,
+        xB: number,
+        yB: number
+      ) => {
+        let prev: [number, number] | null = null;
+        for (let s = 0; s <= lineSamples; s++) {
+          const t = s / lineSamples;
+          const pt = worldToSvg(xA + (xB - xA) * t, yA + (yB - yA) * t);
+          if (!pt) {
+            prev = null;
+            continue;
+          }
+          if (prev && !isHorizonJump(prev, pt)) {
+            target.push({ x0: prev[0], y0: prev[1], x1: pt[0], y1: pt[1] });
+          }
+          prev = pt;
+        }
+      };
+
       for (let k = minKx; k <= maxKx; k++) {
-        const [sx] = worldToSvg(k / density, cy);
-        const seg = { x0: sx, y0: 0, x1: sx, y1: height };
-        if (k === 0) segsAxis.push(seg);
-        else segsX.push(seg);
+        const xVal = k / density;
+        emitProjectedLine(
+          k === 0 ? segsAxis : segsX,
+          xVal,
+          cy - halfH,
+          xVal,
+          cy + halfH
+        );
       }
       for (let k = minKy; k <= maxKy; k++) {
-        const [, sy] = worldToSvg(cx, k / density);
-        const seg = { x0: 0, y0: sy, x1: width, y1: sy };
-        if (k === 0) segsAxis.push(seg);
-        else segsY.push(seg);
+        const yVal = k / density;
+        emitProjectedLine(
+          k === 0 ? segsAxis : segsY,
+          cx - halfW,
+          yVal,
+          cx + halfW,
+          yVal
+        );
       }
 
       const lines: string[] = [];
@@ -864,60 +912,63 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
   // 4. Metric Mode Distance Rings & Radial Geodesics
   if (isMetric && layers.metricRings) {
     const [pinX, pinY] = input.metricState.priorPin;
-    const [px, py] = worldToSvg(pinX, pinY);
-    const ringCol = resolveColor(rgb01ToHex(theme.catastrophe.metricRing), colorMode, 'primary');
-    const spokeCol = resolveColor(rgb01ToHex(theme.catastrophe.metricSpoke), colorMode, 'subtle');
-    const pinCol = resolveColor(rgb01ToHex(theme.catastrophe.metricPin), colorMode, 'accent');
-    const maxRWorld = Math.hypot(halfW + Math.abs(pinX - cx), halfH + Math.abs(pinY - cy));
-    const maxRing = Math.min(40, Math.ceil(maxRWorld));
-    const items: string[] = [];
+    const pinPt = worldToSvg(pinX, pinY);
+    if (pinPt) {
+      const [px, py] = pinPt;
+      const ringCol = resolveColor(rgb01ToHex(theme.catastrophe.metricRing), colorMode, 'primary');
+      const spokeCol = resolveColor(rgb01ToHex(theme.catastrophe.metricSpoke), colorMode, 'subtle');
+      const pinCol = resolveColor(rgb01ToHex(theme.catastrophe.metricPin), colorMode, 'accent');
+      const maxRWorld = Math.hypot(halfW + Math.abs(pinX - cx), halfH + Math.abs(pinY - cy));
+      const maxRing = Math.min(40, Math.ceil(maxRWorld));
+      const items: string[] = [];
 
-    // 8 orthogonal radial geodesics
-    const maxRPx = maxRWorld * pxPerWorld;
-    const spokeSegs: Seg2D[] = [];
-    for (let k = 0; k < 8; k++) {
-      const ang = (k / 8) * PI2;
-      spokeSegs.push({
-        x0: px + Math.cos(ang) * 0.2 * pxPerWorld,
-        y0: py - Math.sin(ang) * 0.2 * pxPerWorld,
-        x1: px + Math.cos(ang) * maxRPx,
-        y1: py - Math.sin(ang) * maxRPx,
-      });
-    }
-    items.push(
-      `    <path id="metric-geodesics" d="${segmentsToPathD(
-        spokeSegs
-      )}" fill="none" stroke="${spokeCol}" stroke-width="${fmt(
-        0.9 * strokeScale
-      )}" stroke-opacity="0.58" />`
-    );
-    pathCount += 1;
-
-    for (let r = 1; r <= maxRing; r++) {
-      const major = r % 2 === 0;
+      // 8 orthogonal radial geodesics
+      const maxRPx = maxRWorld * pxPerWorld;
+      const spokeSegs: Seg2D[] = [];
+      for (let k = 0; k < 8; k++) {
+        const ang = (k / 8) * PI2;
+        spokeSegs.push({
+          x0: px + Math.cos(ang) * 0.2 * pxPerWorld,
+          y0: py - Math.sin(ang) * 0.2 * pxPerWorld,
+          x1: px + Math.cos(ang) * maxRPx,
+          y1: py - Math.sin(ang) * maxRPx,
+        });
+      }
       items.push(
-        `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(
-          r * pxPerWorld
-        )}" fill="none" stroke="${ringCol}" stroke-width="${fmt(
-          (major ? 1.3 : 0.85) * strokeScale
-        )}" stroke-opacity="${major ? '0.88' : '0.55'}" />`
+        `    <path id="metric-geodesics" d="${segmentsToPathD(
+          spokeSegs
+        )}" fill="none" stroke="${spokeCol}" stroke-width="${fmt(
+          0.9 * strokeScale
+        )}" stroke-opacity="0.58" />`
       );
       pathCount += 1;
-    }
 
-    // Prior pin reticle
-    items.push(
-      `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(
-        7.5 * strokeScale
-      )}" fill="none" stroke="${pinCol}" stroke-width="${fmt(1.3 * strokeScale)}" />`
-    );
-    items.push(
-      `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(
-        2.8 * strokeScale
-      )}" fill="${pinCol}" />`
-    );
-    pathCount += 2;
-    pushLayer('metric-rings', 'Metric Distance Rings & Geodesics', items.join('\n'));
+      for (let r = 1; r <= maxRing; r++) {
+        const major = r % 2 === 0;
+        items.push(
+          `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(
+            r * pxPerWorld
+          )}" fill="none" stroke="${ringCol}" stroke-width="${fmt(
+            (major ? 1.3 : 0.85) * strokeScale
+          )}" stroke-opacity="${major ? '0.88' : '0.55'}" />`
+        );
+        pathCount += 1;
+      }
+
+      // Prior pin reticle
+      items.push(
+        `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(
+          7.5 * strokeScale
+        )}" fill="none" stroke="${pinCol}" stroke-width="${fmt(1.3 * strokeScale)}" />`
+      );
+      items.push(
+        `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(
+          2.8 * strokeScale
+        )}" fill="${pinCol}" />`
+      );
+      pathCount += 2;
+      pushLayer('metric-rings', 'Metric Distance Rings & Geodesics', items.join('\n'));
+    }
   }
 
   // 5. Bifurcation Folds (det J = 0 caustics) & Throat Crossing Silhouettes (SDF Mode)
@@ -952,7 +1003,14 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       }
     }
 
-    const throatSegs = extractLabelBoundarySegments(nx, ny, xs, ys, regionKey);
+    const throatSegs = extractLabelBoundarySegments(
+      nx,
+      ny,
+      xs,
+      ys,
+      regionKey,
+      (a, b) => a !== b && a !== -2 && b !== -2
+    );
     const foldCol = resolveColor(rgb01ToHex(theme.catastrophe.foldGlow), colorMode, 'accent');
     const doorCol = resolveColor(rgb01ToHex(theme.catastrophe.doorRim), colorMode, 'primary');
     const lines: string[] = [];
@@ -1081,7 +1139,9 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
         const mag = Math.hypot(f.ax, f.ay);
         if (mag < 0.05) continue;
         const lenPx = Math.min(maxLenPx, Math.log1p(mag * 0.9) * (maxLenPx * 0.55));
-        const [x0, y0] = worldToSvg(wx, wy);
+        const pt = worldToSvg(wx, wy);
+        if (!pt) continue;
+        const [x0, y0] = pt;
         const arrow = buildArrowSvgElements(
           x0,
           y0,
@@ -1114,25 +1174,50 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
 
   // 8. Calculation Boundary Box [-4, 4] x [-4, 4]
   if (layers.calcBoundary) {
-    const [bx0, by0] = worldToSvg(WORLD_ANCHOR_MIN, WORLD_ANCHOR_MAX);
-    const [bx1, by1] = worldToSvg(WORLD_ANCHOR_MAX, WORLD_ANCHOR_MIN);
-    const col = resolveColor(
-      theme.catastrophe.overlay2d.calcBorder.startsWith('#')
-        ? theme.catastrophe.overlay2d.calcBorder
-        : rgb01ToHex(theme.catastrophe.gridAxis),
-      colorMode,
-      'subtle'
-    );
-    pushLayer(
-      'calc-boundary',
-      'Calculation Boundary',
-      `    <rect x="${fmt(bx0)}" y="${fmt(by0)}" width="${fmt(bx1 - bx0)}" height="${fmt(
-        by1 - by0
-      )}" fill="none" stroke="${col}" stroke-width="${fmt(
-        1.25 * strokeScale
-      )}" stroke-dasharray="6 4" />`
-    );
-    pathCount += 1;
+    const corners: Array<[number, number]> = [
+      [WORLD_ANCHOR_MIN, WORLD_ANCHOR_MAX],
+      [WORLD_ANCHOR_MAX, WORLD_ANCHOR_MAX],
+      [WORLD_ANCHOR_MAX, WORLD_ANCHOR_MIN],
+      [WORLD_ANCHOR_MIN, WORLD_ANCHOR_MIN],
+    ];
+    const edgeSamples = 24;
+    let boxD = '';
+    for (let e = 0; e < 4; e++) {
+      const a = corners[e];
+      const b = corners[(e + 1) % 4];
+      let prev: [number, number] | null = null;
+      for (let s = 0; s <= edgeSamples; s++) {
+        const t = s / edgeSamples;
+        const pt = worldToSvg(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+        if (!pt) {
+          prev = null;
+          continue;
+        }
+        if (prev && !isHorizonJump(prev, pt)) {
+          boxD += `L${fmt(pt[0])} ${fmt(pt[1])}`;
+        } else {
+          boxD += `M${fmt(pt[0])} ${fmt(pt[1])}`;
+        }
+        prev = pt;
+      }
+    }
+    if (boxD) {
+      const col = resolveColor(
+        theme.catastrophe.overlay2d.calcBorder.startsWith('#')
+          ? theme.catastrophe.overlay2d.calcBorder
+          : rgb01ToHex(theme.catastrophe.gridAxis),
+        colorMode,
+        'subtle'
+      );
+      pushLayer(
+        'calc-boundary',
+        'Calculation Boundary',
+        `    <path d="${boxD}" fill="none" stroke="${col}" stroke-width="${fmt(
+          1.25 * strokeScale
+        )}" stroke-dasharray="6 4" />`
+      );
+      pathCount += 1;
+    }
   }
 
   // 9. Fold Generator Outlines (exact z=0 SDF zero-contour) & Labels (SDF Mode)
@@ -1149,15 +1234,14 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       const q = normalizeQuaternion(gen.mouthA.quaternion);
 
       const vals = new Float64Array((sampleN + 1) * (sampleN + 1));
-      const gxs = new Float64Array(sampleN + 1);
-      const gys = new Float64Array(sampleN + 1);
+      const wxs = new Float64Array(sampleN + 1);
+      const wys = new Float64Array(sampleN + 1);
       for (let j = 0; j <= sampleN; j++) {
         const wy = gy + span - (j / sampleN) * (2 * span);
-        const [, sy] = worldToSvg(gx, wy);
-        gys[j] = sy;
+        wys[j] = wy;
         for (let i = 0; i <= sampleN; i++) {
           const wx = gx - span + (i / sampleN) * (2 * span);
-          if (j === 0) gxs[i] = worldToSvg(wx, gy)[0];
+          if (j === 0) wxs[i] = wx;
           const lp = quatRotateInvVec3(q, [wx - gx, wy - gy, -gz]);
           vals[j * (sampleN + 1) + i] = wormholeSdf(
             gen.shape,
@@ -1170,16 +1254,16 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
         }
       }
 
-      const segs: Seg2D[] = [];
+      const worldSegs: Seg2D[] = [];
       for (let j = 0; j < sampleN; j++) {
         for (let i = 0; i < sampleN; i++) {
           const idx = j * (sampleN + 1) + i;
           pushMarchingSquaresCell(
-            segs,
-            gxs[i],
-            gys[j],
-            gxs[i + 1],
-            gys[j + 1],
+            worldSegs,
+            wxs[i],
+            wys[j],
+            wxs[i + 1],
+            wys[j + 1],
             vals[idx],
             vals[idx + 1],
             vals[idx + sampleN + 2],
@@ -1187,6 +1271,15 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
             0
           );
         }
+      }
+
+      const segs: Seg2D[] = [];
+      for (let sIdx = 0; sIdx < worldSegs.length; sIdx++) {
+        const ws = worldSegs[sIdx];
+        const p0 = worldToSvg(ws.x0, ws.y0);
+        const p1 = worldToSvg(ws.x1, ws.y1);
+        if (!p0 || !p1 || isHorizonJump(p0, p1)) continue;
+        segs.push({ x0: p0[0], y0: p0[1], x1: p1[0], y1: p1[1] });
       }
 
       const rawCol =
@@ -1205,18 +1298,21 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
         );
         pathCount += 1;
       }
-      const [sx, sy] = worldToSvg(gx, gy);
-      items.push(
-        `    <circle cx="${fmt(sx)}" cy="${fmt(sy)}" r="${fmt(3 * strokeScale)}" fill="${col}" />`
-      );
-      items.push(
-        `    <text x="${fmt(sx + 6)}" y="${fmt(
-          sy - 6
-        )}" fill="${col}" font-family="ui-monospace, monospace" font-size="11" font-weight="600">${escapeXml(
-          gen.name
-        )}</text>`
-      );
-      pathCount += 2;
+      const cPt = worldToSvg(gx, gy);
+      if (cPt) {
+        const [sx, sy] = cPt;
+        items.push(
+          `    <circle cx="${fmt(sx)}" cy="${fmt(sy)}" r="${fmt(3 * strokeScale)}" fill="${col}" />`
+        );
+        items.push(
+          `    <text x="${fmt(sx + 6)}" y="${fmt(
+            sy - 6
+          )}" fill="${col}" font-family="ui-monospace, monospace" font-size="11" font-weight="600">${escapeXml(
+            gen.name
+          )}</text>`
+        );
+        pathCount += 2;
+      }
     }
     pushLayer('generator-outlines', 'Fold Generators', items.join('\n'));
   }
@@ -1231,7 +1327,9 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       if (cell.weight < 0.02) continue;
       const mag = Math.hypot(cell.vx, cell.vy);
       if (mag < 0.05) continue;
-      const [x0, y0] = worldToSvg(cell.x, cell.y);
+      const pt = worldToSvg(cell.x, cell.y);
+      if (!pt) continue;
+      const [x0, y0] = pt;
       const lenPx = Math.min(28, mag * 6.5);
       const arrow = buildArrowSvgElements(
         x0,
@@ -1291,24 +1389,42 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       const col = resolveColor(palette.core, colorMode, 'accent');
       if (p.trail.length >= 2) {
         let d = '';
+        let prevPt: [number, number] | null = null;
         for (let k = 0; k < p.trail.length; k++) {
-          const [tx, ty] = worldToSvg(p.trail[k].x, p.trail[k].y);
-          d += `${k === 0 ? 'M' : 'L'}${fmt(tx)} ${fmt(ty)}`;
+          const tPt = worldToSvg(p.trail[k].x, p.trail[k].y);
+          if (!tPt) {
+            prevPt = null;
+            continue;
+          }
+          if (prevPt && !isHorizonJump(prevPt, tPt)) {
+            d += `L${fmt(tPt[0])} ${fmt(tPt[1])}`;
+          } else {
+            d += `M${fmt(tPt[0])} ${fmt(tPt[1])}`;
+          }
+          prevPt = tPt;
         }
-        const [hx, hy] = worldToSvg(p.x, p.y);
-        d += `L${fmt(hx)} ${fmt(hy)}`;
+        const hPt = worldToSvg(p.x, p.y);
+        if (hPt && prevPt && !isHorizonJump(prevPt, hPt)) {
+          d += `L${fmt(hPt[0])} ${fmt(hPt[1])}`;
+        }
+        if (d) {
+          items.push(
+            `    <path d="${d}" fill="none" stroke="${col}" stroke-width="${fmt(
+              1.4 * strokeScale
+            )}" stroke-linecap="round" stroke-opacity="0.8" />`
+          );
+          pathCount += 1;
+        }
+      }
+      const headPt = worldToSvg(p.x, p.y);
+      if (headPt) {
         items.push(
-          `    <path d="${d}" fill="none" stroke="${col}" stroke-width="${fmt(
-            1.4 * strokeScale
-          )}" stroke-linecap="round" stroke-opacity="0.8" />`
+          `    <circle cx="${fmt(headPt[0])}" cy="${fmt(headPt[1])}" r="${fmt(
+            3.2 * strokeScale
+          )}" fill="${col}" />`
         );
         pathCount += 1;
       }
-      const [px, py] = worldToSvg(p.x, p.y);
-      items.push(
-        `    <circle cx="${fmt(px)}" cy="${fmt(py)}" r="${fmt(3.2 * strokeScale)}" fill="${col}" />`
-      );
-      pathCount += 1;
     }
     pushLayer('particles', 'Particle Probes & Trails', items.join('\n'));
   }
@@ -1344,24 +1460,20 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
         let ringD = '';
         for (let r = spacing; r <= maxR + 1e-4; r += spacing) {
           const segs = 64;
-          let started = false;
+          let prevPt: [number, number] | null = null;
           for (let s = 0; s <= segs; s++) {
             const ang = (s / segs) * PI2;
-            const pt = controlToScreenProjected(
-              ox + Math.cos(ang) * r,
-              oy + Math.sin(ang) * r,
-              width,
-              height,
-              input.controlCenter,
-              orthoScale,
-              viewProj
-            );
+            const pt = worldToSvg(ox + Math.cos(ang) * r, oy + Math.sin(ang) * r);
             if (!pt) {
-              started = false;
+              prevPt = null;
               continue;
             }
-            ringD += `${started ? 'L' : 'M'}${fmt(pt[0])} ${fmt(pt[1])}`;
-            started = true;
+            if (prevPt && !isHorizonJump(prevPt, pt)) {
+              ringD += `L${fmt(pt[0])} ${fmt(pt[1])}`;
+            } else {
+              ringD += `M${fmt(pt[0])} ${fmt(pt[1])}`;
+            }
+            prevPt = pt;
           }
         }
         if (ringD) {
@@ -1380,25 +1492,9 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
         const segsToD = (segs: readonly { x0: number; y0: number; x1: number; y1: number }[]) => {
           let d = '';
           for (const s of segs) {
-            const p0 = controlToScreenProjected(
-              s.x0,
-              s.y0,
-              width,
-              height,
-              input.controlCenter,
-              orthoScale,
-              viewProj
-            );
-            const p1 = controlToScreenProjected(
-              s.x1,
-              s.y1,
-              width,
-              height,
-              input.controlCenter,
-              orthoScale,
-              viewProj
-            );
-            if (!p0 || !p1) continue;
+            const p0 = worldToSvg(s.x0, s.y0);
+            const p1 = worldToSvg(s.x1, s.y1);
+            if (!p0 || !p1 || isHorizonJump(p0, p1)) continue;
             d += `M${fmt(p0[0])} ${fmt(p0[1])}L${fmt(p1[0])} ${fmt(p1[1])}`;
           }
           return d;
@@ -1440,15 +1536,7 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
             pathCount += 1;
           }
           for (const [ex, ey] of contours.equilibria) {
-            const pt = controlToScreenProjected(
-              ex,
-              ey,
-              width,
-              height,
-              input.controlCenter,
-              orthoScale,
-              viewProj
-            );
+            const pt = worldToSvg(ex, ey);
             if (!pt) continue;
             eqItems.push(
               `    <circle cx="${fmt(pt[0])}" cy="${fmt(pt[1])}" r="${fmt(
@@ -1461,15 +1549,7 @@ export function exportCatastropheLabSvg(input: CatastropheVectorExportInput): Ve
       }
 
       // Origin Crosshair Marker
-      const oPt = controlToScreenProjected(
-        ox,
-        oy,
-        width,
-        height,
-        input.controlCenter,
-        orthoScale,
-        viewProj
-      );
+      const oPt = worldToSvg(ox, oy);
       if (oPt) {
         eqItems.push(
           `    <circle cx="${fmt(oPt[0])}" cy="${fmt(oPt[1])}" r="${fmt(

@@ -187,3 +187,31 @@ test('spawnExplorerParticleVolley and packWormholeParticlesToFloatBuffers pack m
   assert.equal(reused.universeRanges, packed.universeRanges);
   assert.equal(reused.universeBounds, packed.universeBounds);
 });
+
+test('stepWormholeParticles3D catches fast particles at 3x speed crossing a small 0.1-radius mouth without tunneling', () => {
+  const graph = makeClassicBinaryGraph(0.0);
+  // Shrink mouth radius to 0.1 at (0, 0, 3) with zero gravity so crossing relies purely on path intersection
+  graph.wormholes[0].radius = 0.1;
+
+  const particles = Array.from({ length: 20 }, (_, i) => {
+    // Stagger starting z across a wide range so step endpoints land randomly around the tiny throat
+    const startZ = 0.2 + i * 0.07;
+    return createWormholeParticle3D([0, 0, startZ], [0, 0, 18], 0, 0.05, i);
+  });
+
+  for (let frame = 0; frame < 12; frame++) {
+    stepWormholeParticles3D(particles, graph, {
+      dtSeconds: 0.05,
+      speedScale: 3.0,
+      damping: 0.0,
+    });
+  }
+
+  const crossed = particles.filter((p) => p.crossings >= 1 && p.universeIdx === 1).length;
+  assert.equal(
+    crossed,
+    20,
+    `expected all 20 fast particles to cross the 0.1-radius mouth at 3x speed, got ${crossed}/20`
+  );
+});
+

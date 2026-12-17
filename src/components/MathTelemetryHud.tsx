@@ -356,7 +356,12 @@ export const MathTelemetryHud: React.FC<MathTelemetryHudProps> = React.memo(({
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">M·[x,y,1]ᵀ</span>
+                  <span
+                    className="text-slate-400"
+                    title="De-homogenized field vector [u/w, v/w] after dividing by homogeneous w"
+                  >
+                    (M·[x,y,1]ᵀ)/w
+                  </span>
                   <span className="text-cyan-200">
                     ({fmtSigned(sample.matrixEquation.vector[0], 2)},{' '}
                     {fmtSigned(sample.matrixEquation.vector[1], 2)})

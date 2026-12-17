@@ -504,6 +504,268 @@ export function spawnExplorerParticleVolley(
   return out;
 }
 
+const _sweepHit3D = {
+  t: 1,
+  gap: Infinity,
+  lpx: 0,
+  lpy: 0,
+  lpz: 0,
+  lnx: 0,
+  lny: 0,
+  lnz: 1,
+};
+
+function worldPointToMouthLocal3D(
+  m: CompiledMouth3D,
+  x: number,
+  y: number,
+  z: number,
+  out: [number, number, number]
+): void {
+  const wx = x - m.center[0];
+  const wy = y - m.center[1];
+  const wz = z - m.center[2];
+  const iqx = -m.quat[0];
+  const iqy = -m.quat[1];
+  const iqz = -m.quat[2];
+  const qw = m.quat[3];
+  const tx1 = iqy * wz - iqz * wy + qw * wx;
+  const ty1 = iqz * wx - iqx * wz + qw * wy;
+  const tz1 = iqx * wy - iqy * wx + qw * wz;
+  out[0] = wx + 2.0 * (iqy * tz1 - iqz * ty1);
+  out[1] = wy + 2.0 * (iqz * tx1 - iqx * tz1);
+  out[2] = wz + 2.0 * (iqx * ty1 - iqy * tx1);
+}
+
+const _localStart3D: [number, number, number] = [0, 0, 0];
+const _localEnd3D: [number, number, number] = [0, 0, 0];
+
+/**
+ * Sweeps a 3D line segment [p0 -> p1] against a wormhole mouth's oriented SDF using
+ * conservative sphere-traced marching with bisection refinement. Returns true and
+ * populates `_sweepHit3D` if the path touches or crosses within `hitEps` of the throat.
+ */
+function sweepSegmentAgainstMouth3D(
+  m: CompiledMouth3D,
+  x0: number,
+  y0: number,
+  z0: number,
+  x1: number,
+  y1: number,
+  z1: number,
+  hitEps: number
+): boolean {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dz = z1 - z0;
+  const segLenSq = dx * dx + dy * dy + dz * dz;
+  if (segLenSq < 1e-12) return false;
+
+  // Fast bounding-sphere rejection in world space
+  const tc = Math.max(
+    0,
+    Math.min(
+      1,
+      ((m.center[0] - x0) * dx + (m.center[1] - y0) * dy + (m.center[2] - z0) * dz) / segLenSq
+    )
+  );
+  const cx = x0 + dx * tc - m.center[0];
+  const cy = y0 + dy * tc - m.center[1];
+  const cz = z0 + dz * tc - m.center[2];
+  const maxScale = Math.max(m.scale[0], m.scale[1], m.scale[2]);
+  const minScale = Math.max(0.1, Math.min(m.scale[0], m.scale[1], m.scale[2]));
+  const boundR = m.radius * maxScale * 2.25 + hitEps + 0.05;
+  if (cx * cx + cy * cy + cz * cz > boundR * boundR) return false;
+
+  worldPointToMouthLocal3D(m, x0, y0, z0, _localStart3D);
+  worldPointToMouthLocal3D(m, x1, y1, z1, _localEnd3D);
+  const l0x = _localStart3D[0];
+  const l0y = _localStart3D[1];
+  const l0z = _localStart3D[2];
+  const ldx = _localEnd3D[0] - l0x;
+  const ldy = _localEnd3D[1] - l0y;
+  const ldz = _localEnd3D[2] - l0z;
+  const segLen = Math.sqrt(segLenSq);
+
+  const lipSafe = 0.65 / Math.max(1, maxScale / minScale);
+  const minStepDist = Math.max(m.effectiveR * 0.08, 0.003);
+
+  let prevT = 0;
+  let prevGap = wormholeSdf(m.shape, l0x, l0y, l0z, m.radius, m.scale);
+  let t = 0;
+  let found = false;
+  let hitGap = prevGap;
+
+  for (let iter = 0; iter < 64; iter++) {
+    const stepDist = Math.max((prevGap - hitEps) * lipSafe, minStepDist);
+    const nextT = Math.min(1, t + Math.min(0.25, stepDist / segLen));
+    const px = l0x + ldx * nextT;
+    const py = l0y + ldy * nextT;
+    const pz = l0z + ldz * nextT;
+    const gap = wormholeSdf(m.shape, px, py, pz, m.radius, m.scale);
+
+    if (gap < hitEps) {
+      let lo = prevT;
+      let hi = nextT;
+      let bestGap = gap;
+      if (prevGap >= hitEps && hi > lo) {
+        for (let b = 0; b < 5; b++) {
+          const mid = 0.5 * (lo + hi);
+          const mg = wormholeSdf(
+            m.shape,
+            l0x + ldx * mid,
+            l0y + ldy * mid,
+            l0z + ldz * mid,
+            m.radius,
+            m.scale
+          );
+          if (mg < hitEps) {
+            hi = mid;
+            bestGap = mg;
+          } else {
+            lo = mid;
+          }
+        }
+      }
+      t = hi;
+      hitGap = bestGap;
+      found = true;
+      break;
+    }
+
+    if (nextT >= 1) break;
+    prevT = nextT;
+    prevGap = gap;
+    t = nextT;
+  }
+
+  if (!found) return false;
+
+  const lpx = l0x + ldx * t;
+  const lpy = l0y + ldy * t;
+  const lpz = l0z + ldz * t;
+  wormholeNormalInto(m.shape, lpx, lpy, lpz, m.radius, m.scale, _normalScratch);
+
+  _sweepHit3D.t = t;
+  _sweepHit3D.gap = hitGap;
+  _sweepHit3D.lpx = lpx;
+  _sweepHit3D.lpy = lpy;
+  _sweepHit3D.lpz = lpz;
+  _sweepHit3D.lnx = _normalScratch[0];
+  _sweepHit3D.lny = _normalScratch[1];
+  _sweepHit3D.lnz = _normalScratch[2];
+  return true;
+}
+
+function transportParticleThroughMouth3D(
+  p: WormholeParticle3D,
+  hitMouth: CompiledMouth3D,
+  destMouth: CompiledMouth3D,
+  hitLpx: number,
+  hitLpy: number,
+  hitLpz: number,
+  hitLnx: number,
+  hitLny: number,
+  hitLnz: number,
+  hitEpsBest: number,
+  maxTrail: number
+): void {
+  const speed = Math.hypot(p.velocity[0], p.velocity[1], p.velocity[2]);
+  const localVel = quatRotateInvVec3(hitMouth.quat, p.velocity);
+  const inDir =
+    speed > 1e-6
+      ? ([localVel[0] / speed, localVel[1] / speed, localVel[2] / speed] as const)
+      : ([-hitLnx, -hitLny, -hitLnz] as const);
+
+  const exitLocalDir = glueDirectionThroughThroat(
+    inDir[0],
+    inDir[1],
+    inDir[2],
+    hitLnx,
+    hitLny,
+    hitLnz
+  );
+
+  const exitLocalN: [number, number, number] = [hitLnx, hitLny, -hitLnz];
+  const cosOut = Math.max(
+    0,
+    Math.min(
+      1,
+      exitLocalDir[0] * exitLocalN[0] +
+        exitLocalDir[1] * exitLocalN[1] +
+        exitLocalDir[2] * exitLocalN[2]
+    )
+  );
+  const pushAlongDir = Math.max(hitMouth.effectiveR * (0.14 - 0.06 * cosOut), p.radius * 0.55);
+
+  let elx = hitLpx + exitLocalDir[0] * pushAlongDir;
+  let ely = hitLpy + exitLocalDir[1] * pushAlongDir;
+  let elz = -hitLpz + exitLocalDir[2] * pushAlongDir;
+
+  const left = wormholeSdf(
+    hitMouth.shape,
+    elx,
+    ely,
+    elz,
+    hitMouth.radius,
+    hitMouth.scale
+  );
+  const minOut = Math.max(hitEpsBest, p.radius * 0.65);
+  if (left < minOut) {
+    wormholeNormalInto(
+      hitMouth.shape,
+      elx,
+      ely,
+      elz,
+      hitMouth.radius,
+      hitMouth.scale,
+      _normalScratch
+    );
+    const extra = minOut - left + 0.04;
+    elx += _normalScratch[0] * extra;
+    ely += _normalScratch[1] * extra;
+    elz += _normalScratch[2] * extra;
+  }
+
+  const worldExitOff = quatRotateVec3(destMouth.quat, [elx, ely, elz]);
+  p.position[0] = destMouth.center[0] + worldExitOff[0];
+  p.position[1] = destMouth.center[1] + worldExitOff[1];
+  p.position[2] = destMouth.center[2] + worldExitOff[2];
+
+  const worldExitDir = quatRotateVec3(destMouth.quat, exitLocalDir);
+  const exitSpeed = Math.max(speed, 0.45);
+  p.velocity[0] = worldExitDir[0] * exitSpeed;
+  p.velocity[1] = worldExitDir[1] * exitSpeed;
+  p.velocity[2] = worldExitDir[2] * exitSpeed;
+
+  // Transport rolling ball orientation continuously across the SO(3) throat transition
+  const hitQInv: Quat4 = [
+    -hitMouth.quat[0],
+    -hitMouth.quat[1],
+    -hitMouth.quat[2],
+    hitMouth.quat[3],
+  ];
+  const tQ = throatTransitionQuaternion(hitLnx, hitLny, hitLnz);
+  const transportQ = quatMultiply(destMouth.quat, quatMultiply(tQ, hitQInv));
+  p.quaternion = normalizeQuaternion(quatMultiply(transportQ, p.quaternion));
+
+  p.universeIdx = hitMouth.destUniverseIdx;
+  p.crossings += 1;
+  p.lastExitedMouthIdx = hitMouth.destMouthIdx;
+  p.exitGuardSteps = 6;
+
+  // Record immediate exit point so trail breaks cleanly across portals
+  p.trail.push({
+    x: p.position[0],
+    y: p.position[1],
+    z: p.position[2],
+    universeIdx: p.universeIdx,
+  });
+  if (p.trail.length > maxTrail) {
+    p.trail.splice(0, p.trail.length - maxTrail);
+  }
+}
+
 /**
  * Advances all 3D rolling particles in place through oriented SDF gravitational/shear/repeller
  * fields, true SO(3) wormhole throat crossings, elastic same-universe ball collisions, and
@@ -519,7 +781,7 @@ export function stepWormholeParticles3D(
   const totalDt = Math.min(Math.max(params.dtSeconds, 0), 0.05) * Math.max(params.speedScale, 0);
   if (totalDt <= 1e-6) return;
 
-  const subSteps = 4;
+  const subSteps = Math.max(4, Math.min(16, Math.ceil(4 * Math.max(params.speedScale, 1))));
   const dt = totalDt / subSteps;
   const dampFactor = Math.exp(-Math.max(params.damping, 0) * dt);
   const maxTrail = params.maxTrailLength ?? DEFAULT_EXPLORER_TRAIL_LENGTH;
@@ -585,100 +847,19 @@ export function stepWormholeParticles3D(
       if (hitMouth) {
         const destMouth = mouths[hitMouth.destMouthIdx];
         if (destMouth) {
-          const speed = Math.hypot(p.velocity[0], p.velocity[1], p.velocity[2]);
-          const localVel = quatRotateInvVec3(hitMouth.quat, p.velocity);
-          const inDir =
-            speed > 1e-6
-              ? ([localVel[0] / speed, localVel[1] / speed, localVel[2] / speed] as const)
-              : ([-hitLnx, -hitLny, -hitLnz] as const);
-
-          const exitLocalDir = glueDirectionThroughThroat(
-            inDir[0],
-            inDir[1],
-            inDir[2],
+          transportParticleThroughMouth3D(
+            p,
+            hitMouth,
+            destMouth,
+            hitLpx,
+            hitLpy,
+            hitLpz,
             hitLnx,
             hitLny,
-            hitLnz
+            hitLnz,
+            hitEpsBest,
+            maxTrail
           );
-
-          const exitLocalN: [number, number, number] = [hitLnx, hitLny, -hitLnz];
-          const cosOut = Math.max(
-            0,
-            Math.min(
-              1,
-              exitLocalDir[0] * exitLocalN[0] +
-                exitLocalDir[1] * exitLocalN[1] +
-                exitLocalDir[2] * exitLocalN[2]
-            )
-          );
-          const pushAlongDir = Math.max(hitMouth.effectiveR * (0.14 - 0.06 * cosOut), p.radius * 0.55);
-
-          let elx = hitLpx + exitLocalDir[0] * pushAlongDir;
-          let ely = hitLpy + exitLocalDir[1] * pushAlongDir;
-          let elz = -hitLpz + exitLocalDir[2] * pushAlongDir;
-
-          const left = wormholeSdf(
-            hitMouth.shape,
-            elx,
-            ely,
-            elz,
-            hitMouth.radius,
-            hitMouth.scale
-          );
-          const minOut = Math.max(hitEpsBest, p.radius * 0.65);
-          if (left < minOut) {
-            wormholeNormalInto(
-              hitMouth.shape,
-              elx,
-              ely,
-              elz,
-              hitMouth.radius,
-              hitMouth.scale,
-              _normalScratch
-            );
-            const extra = minOut - left + 0.04;
-            elx += _normalScratch[0] * extra;
-            ely += _normalScratch[1] * extra;
-            elz += _normalScratch[2] * extra;
-          }
-
-          const worldExitOff = quatRotateVec3(destMouth.quat, [elx, ely, elz]);
-          p.position[0] = destMouth.center[0] + worldExitOff[0];
-          p.position[1] = destMouth.center[1] + worldExitOff[1];
-          p.position[2] = destMouth.center[2] + worldExitOff[2];
-
-          const worldExitDir = quatRotateVec3(destMouth.quat, exitLocalDir);
-          const exitSpeed = Math.max(speed, 0.45);
-          p.velocity[0] = worldExitDir[0] * exitSpeed;
-          p.velocity[1] = worldExitDir[1] * exitSpeed;
-          p.velocity[2] = worldExitDir[2] * exitSpeed;
-
-          // Transport rolling ball orientation continuously across the SO(3) throat transition
-          const hitQInv: Quat4 = [
-            -hitMouth.quat[0],
-            -hitMouth.quat[1],
-            -hitMouth.quat[2],
-            hitMouth.quat[3],
-          ];
-          const tQ = throatTransitionQuaternion(hitLnx, hitLny, hitLnz);
-          const transportQ = quatMultiply(destMouth.quat, quatMultiply(tQ, hitQInv));
-          p.quaternion = normalizeQuaternion(quatMultiply(transportQ, p.quaternion));
-
-          p.universeIdx = hitMouth.destUniverseIdx;
-          p.crossings += 1;
-          p.lastExitedMouthIdx = hitMouth.destMouthIdx;
-          p.exitGuardSteps = 6;
-
-          // Record immediate exit point so trail breaks cleanly across portals
-          p.trail.push({
-            x: p.position[0],
-            y: p.position[1],
-            z: p.position[2],
-            universeIdx: p.universeIdx,
-          });
-          if (p.trail.length > maxTrail) {
-            p.trail.splice(0, p.trail.length - maxTrail);
-          }
           continue;
         }
       }
@@ -707,9 +888,76 @@ export function stepWormholeParticles3D(
         p.velocity[2] *= s;
       }
 
-      p.position[0] += p.velocity[0] * dt;
-      p.position[1] += p.velocity[1] * dt;
-      p.position[2] += p.velocity[2] * dt;
+      const prevX = p.position[0];
+      const prevY = p.position[1];
+      const prevZ = p.position[2];
+      const nextX = prevX + p.velocity[0] * dt;
+      const nextY = prevY + p.velocity[1] * dt;
+      const nextZ = prevZ + p.velocity[2] * dt;
+
+      // Swept-segment crossing test so fast particles cannot tunnel past small mouths
+      let sweptMouth: CompiledMouth3D | null = null;
+      let bestT = Infinity;
+      let sweptLpx = 0;
+      let sweptLpy = 0;
+      let sweptLpz = 0;
+      let sweptLnx = 0;
+      let sweptLny = 0;
+      let sweptLnz = 1;
+      let sweptEpsBest = 0.02;
+      const postSpeed = Math.hypot(p.velocity[0], p.velocity[1], p.velocity[2]);
+
+      for (let mIdx = 0; mIdx < localMouths.length; mIdx++) {
+        const m = localMouths[mIdx];
+        const guarded = m.idx === p.lastExitedMouthIdx && p.exitGuardSteps > 0;
+        if (guarded) continue;
+        const hitEps = Math.max(m.effectiveR * 0.03, p.radius * 0.35);
+        if (sweepSegmentAgainstMouth3D(m, prevX, prevY, prevZ, nextX, nextY, nextZ, hitEps)) {
+          if (_sweepHit3D.t < bestT) {
+            const localVel = quatRotateInvVec3(m.quat, p.velocity);
+            const vDotN =
+              localVel[0] * _sweepHit3D.lnx +
+              localVel[1] * _sweepHit3D.lny +
+              localVel[2] * _sweepHit3D.lnz;
+            if (vDotN < 0.25 * postSpeed + 0.1 || _sweepHit3D.gap < 0) {
+              bestT = _sweepHit3D.t;
+              sweptMouth = m;
+              sweptLpx = _sweepHit3D.lpx;
+              sweptLpy = _sweepHit3D.lpy;
+              sweptLpz = _sweepHit3D.lpz;
+              sweptLnx = _sweepHit3D.lnx;
+              sweptLny = _sweepHit3D.lny;
+              sweptLnz = _sweepHit3D.lnz;
+              sweptEpsBest = hitEps;
+            }
+          }
+        }
+      }
+
+      if (sweptMouth) {
+        const destMouth = mouths[sweptMouth.destMouthIdx];
+        if (destMouth) {
+          p.age += dt;
+          transportParticleThroughMouth3D(
+            p,
+            sweptMouth,
+            destMouth,
+            sweptLpx,
+            sweptLpy,
+            sweptLpz,
+            sweptLnx,
+            sweptLny,
+            sweptLnz,
+            sweptEpsBest,
+            maxTrail
+          );
+          continue;
+        }
+      }
+
+      p.position[0] = nextX;
+      p.position[1] = nextY;
+      p.position[2] = nextZ;
       p.age += dt;
 
       // Integrate physical rolling spin: axis = upRef x velocity, angular speed = |v| / r
