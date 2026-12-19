@@ -22,9 +22,13 @@ import {
   type PlacedMatrixEquation,
 } from './catastropheEquations';
 import {
+  isCompiledGeometry,
   isCompiledParametric,
+  isCompiledPointList,
+  resolveSteps,
   sampleExplicitCurve,
   sampleParametricCurve,
+  validateStepsInput,
   type CompiledGraphExpr,
   type GraphExpression,
   type SampledCurve,
@@ -33,6 +37,12 @@ import {
   sampleImplicitField,
   type ImplicitSampleResult,
 } from './mathGraphCore/implicit';
+import {
+  findKeyPoints,
+  formatKeyPointLabel,
+  type KeyPoint,
+} from './mathGraphCore/keypoints';
+import type { DragTarget } from './mathGraphCore/tuples';
 
 export interface CachedGraphEntry {
   key: string;
@@ -40,6 +50,15 @@ export interface CachedGraphEntry {
   parametric?: SampledCurve;
   implicit?: ImplicitSampleResult;
   polylines?: Float64Array[];
+  points?: { vertices: Float64Array[]; family: boolean };
+  geometry?: { outlines: Float64Array[]; fills: Float64Array[][]; filled: boolean; outline: boolean };
+  sampleDots?: Float64Array;
+}
+
+export interface CachedKeyPoints {
+  key: string;
+  at: number;
+  points: KeyPoint[];
 }
 
 export interface EquationRenderCache {
@@ -48,6 +67,7 @@ export interface EquationRenderCache {
   contourCacheKey: string;
   contoursById: Map<string, EquationContoursResult>;
   graphEntriesById: Map<string, CachedGraphEntry>;
+  keyPoints?: CachedKeyPoints;
 }
 
 export function createEquationRenderCache(): EquationRenderCache {
@@ -58,6 +78,25 @@ export function createEquationRenderCache(): EquationRenderCache {
     contoursById: new Map(),
     graphEntriesById: new Map(),
   };
+}
+
+function flattenVertices(verts: readonly [number, number][]): Float64Array {
+  const flat = new Float64Array(verts.length * 2);
+  for (let i = 0; i < verts.length; i++) {
+    flat[i * 2] = verts[i][0];
+    flat[i * 2 + 1] = verts[i][1];
+  }
+  return flat;
+}
+
+function familyAlpha(n: number): number {
+  const raw = 3 / Math.sqrt(Math.max(n, 1));
+  return Math.min(0.75, Math.max(0.15, raw));
+}
+
+function pointRowHasDraggableMarker(compiled: CompiledGraphExpr): boolean {
+  if (!isCompiledPointList(compiled) || compiled.kind !== 'point') return false;
+  return compiled.dragTargets.some((t) => t.kind !== 'fixed');
 }
 
 export interface RenderPlacedEquationsOptions {
@@ -1044,7 +1083,8 @@ export function hitTestGraphExpressionOrigin(
       comp &&
         comp.error === null &&
         comp.kind !== null &&
-        comp.kind !== 'definition'
+        comp.kind !== 'definition' &&
+        !pointRowHasDraggableMarker(comp)
     );
   };
 
@@ -1102,9 +1142,11 @@ export interface RenderGraphExpressionsOptions {
   params: Readonly<Record<string, number>>;
   selectedGraphId?: string | null;
   hoveredGraphId?: string | null;
+  hoveredKeyPoint?: KeyPoint | null;
   isDark: boolean;
   /** Implicit/inequality grid cells per axis (default 120; ~72 while panning/dragging/animating). */
   implicitResolution?: number;
+  interactive?: boolean;
   cache: EquationRenderCache;
 }
 
@@ -1114,6 +1156,14 @@ function formatGraphOriginKindShort(kind: CompiledGraphExpr['kind']): string {
       return 'parametric';
     case 'polar':
       return 'polar';
+    case 'point':
+      return 'point';
+    case 'polyline':
+      return 'polyline';
+    case 'polyline-family':
+      return 'polyline family';
+    case 'geometry':
+      return 'geometry';
     case 'explicit-y':
       return 'y = f(x)';
     case 'explicit-x':
@@ -1248,6 +1298,8 @@ function buildGraphRowCacheKey(
     expr.source,
     expr.tMin ?? '',
     expr.tMax ?? '',
+    String(expr.steps ?? 'auto'),
+    expr.showKeyPoints === false ? '0' : '1',
     ox.toFixed(4),
     oy.toFixed(4),
     compiled.kind ?? '',
@@ -1393,8 +1445,10 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     params,
     selectedGraphId = null,
     hoveredGraphId = null,
+    hoveredKeyPoint = null,
     isDark,
     implicitResolution = 120,
+    interactive = false,
     cache,
   } = opts;
 
@@ -1470,14 +1524,25 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     const isExplicit =
       compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
     const isParametric = isCompiledParametric(compiled);
+    const isPointList = isCompiledPointList(compiled);
+    const isGeometry = isCompiledGeometry(compiled);
+    const isPolyFamily =
+      (isPointList && compiled.kind === 'polyline-family') ||
+      (isGeometry && compiled.closedFamily);
 
     let tMinVal = 0;
     let tMaxVal = Math.PI * 2;
     let rowResolution: number;
+    let familySteps = 24;
 
     if (isExplicit) {
       rowResolution = compiled.kind === 'explicit-x' ? samplesY : samplesX;
     } else if (isParametric) {
+      const stepsCheck = validateStepsInput(
+        compiled.kind === 'polar' ? 'polar' : 'parametric',
+        expr.steps
+      );
+      if (stepsCheck.error !== null) continue;
       const [lo, hi] = compiled.evaluateRange(params);
       if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
         continue;
@@ -1485,7 +1550,26 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       tMinVal = lo;
       tMaxVal = hi;
       const turns = Math.max(1, (tMaxVal - tMinVal) / (2 * Math.PI));
-      rowResolution = Math.min(8000, Math.round(samplesX * Math.min(turns, 12)));
+      const adaptive = Math.min(8000, Math.round(samplesX * Math.min(turns, 12)));
+      rowResolution = stepsCheck.resolved ?? adaptive;
+    } else if (isPolyFamily) {
+      const stepsCheck = validateStepsInput('polyline-family', expr.steps);
+      if (stepsCheck.error !== null) continue;
+      familySteps = stepsCheck.resolved ?? 24;
+      const rangeExpr = compiled as CompiledGraphExpr & {
+        evaluateRange?: (vars: Readonly<Record<string, number>>) => [number, number];
+      };
+      if (typeof rangeExpr.evaluateRange === 'function') {
+        const [lo, hi] = rangeExpr.evaluateRange(params);
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+          continue;
+        }
+        tMinVal = lo;
+        tMaxVal = hi;
+      }
+      rowResolution = familySteps;
+    } else if (isPointList || isGeometry) {
+      rowResolution = 1;
     } else {
       rowResolution = impRes;
     }
@@ -1507,16 +1591,78 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
           explicit: sampleExplicitCurve(compiled, params, localBounds, rowResolution),
         };
       } else if (isParametric) {
+        const parametric = sampleParametricCurve(
+          compiled,
+          params,
+          tMinVal,
+          tMaxVal,
+          localBounds,
+          rowResolution
+        );
         entry = {
           key: rowKey,
-          parametric: sampleParametricCurve(
-            compiled,
-            params,
-            tMinVal,
-            tMaxVal,
-            localBounds,
-            rowResolution
-          ),
+          parametric,
+        };
+        if (expr.steps !== undefined && expr.steps !== 'auto' && rowResolution <= 80) {
+          const dots: number[] = [];
+          const dt = (tMaxVal - tMinVal) / Math.max(rowResolution - 1, 1);
+          for (let s = 0; s < rowResolution; s++) {
+            const t = s === rowResolution - 1 ? tMaxVal : tMinVal + s * dt;
+            const [px, py] = compiled.evaluatePoint(t, params);
+            if (Number.isFinite(px) && Number.isFinite(py)) dots.push(px, py);
+          }
+          entry.sampleDots = Float64Array.from(dots);
+        }
+      } else if (isPointList) {
+        const vertices: Float64Array[] = [];
+        if (compiled.kind === 'polyline-family') {
+          const dt = (tMaxVal - tMinVal) / Math.max(familySteps - 1, 1);
+          for (let s = 0; s < familySteps; s++) {
+            const t = s === familySteps - 1 ? tMaxVal : tMinVal + s * dt;
+            const verts = compiled.evaluateVertices(t, params);
+            if (verts.some((v) => !Number.isFinite(v[0]) || !Number.isFinite(v[1]))) continue;
+            vertices.push(flattenVertices(verts));
+          }
+        } else {
+          vertices.push(flattenVertices(compiled.evaluateVertices(0, params)));
+        }
+        entry = {
+          key: rowKey,
+          points: { vertices, family: compiled.kind === 'polyline-family' },
+        };
+      } else if (isGeometry) {
+        const outlines: Float64Array[] = [];
+        const fills: Float64Array[][] = [];
+        const steps = compiled.closedFamily ? familySteps : 1;
+        const dt = compiled.closedFamily
+          ? (tMaxVal - tMinVal) / Math.max(steps - 1, 1)
+          : 0;
+        for (let s = 0; s < steps; s++) {
+          const t = compiled.closedFamily
+            ? s === steps - 1
+              ? tMaxVal
+              : tMinVal + s * dt
+            : 0;
+          const outs = compiled.evaluateOutline(params, t);
+          for (let o = 0; o < outs.length; o++) {
+            if (outs[o].some((v) => !Number.isFinite(v[0]) || !Number.isFinite(v[1]))) continue;
+            outlines.push(flattenVertices(outs[o]));
+          }
+          if (compiled.filled) {
+            const tris = compiled.evaluateFill(params, t);
+            for (let k = 0; k < tris.length; k++) {
+              fills.push(tris[k].map((p) => Float64Array.from(p)));
+            }
+          }
+        }
+        entry = {
+          key: rowKey,
+          geometry: {
+            outlines,
+            fills,
+            filled: compiled.filled,
+            outline: compiled.outline,
+          },
         };
       } else {
         const implicit = sampleImplicitField(compiled, params, localBounds, rowResolution);
@@ -1527,6 +1673,180 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
         };
       }
       cache.graphEntriesById.set(expr.id, entry);
+    }
+
+    if (isPointList && entry.points) {
+      const family = entry.points.family;
+      const n = entry.points.vertices.length;
+      const alpha = family ? familyAlpha(n) : 1;
+      for (let v = 0; v < entry.points.vertices.length; v++) {
+        const strip = entry.points.vertices[v];
+        if (compiled.kind === 'point') {
+          if (strip.length < 2) continue;
+          const pt = controlToScreenProjected(
+            strip[0] + ox,
+            strip[1] + oy,
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) continue;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 4, 0, Math.PI * 2);
+          ctx.fillStyle = expr.color;
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = isDark ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+          ctx.stroke();
+          continue;
+        }
+
+        ctx.beginPath();
+        let started = false;
+        let prevX = 0;
+        let prevY = 0;
+        let hasSegment = false;
+        for (let p = 0; p < strip.length; p += 2) {
+          const pt = controlToScreenProjected(
+            strip[p] + ox,
+            strip[p + 1] + oy,
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) {
+            started = false;
+            continue;
+          }
+          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+            started = false;
+          }
+          if (!started) {
+            ctx.moveTo(pt[0], pt[1]);
+            started = true;
+          } else {
+            ctx.lineTo(pt[0], pt[1]);
+            hasSegment = true;
+          }
+          prevX = pt[0];
+          prevY = pt[1];
+        }
+        if (hasSegment) {
+          ctx.globalAlpha = alpha;
+          if (!family) {
+            ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+            ctx.lineWidth = 3.8;
+            ctx.stroke();
+          }
+          ctx.strokeStyle = expr.color;
+          ctx.lineWidth = family ? 1.6 : 2.1;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+        if (!family) {
+          for (let p = 0; p < strip.length; p += 2) {
+            const pt = controlToScreenProjected(
+              strip[p] + ox,
+              strip[p + 1] + oy,
+              width,
+              height,
+              controlCenter,
+              orthoScale,
+              viewProj
+            );
+            if (!pt) continue;
+            ctx.beginPath();
+            ctx.arc(pt[0], pt[1], 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = expr.color;
+            ctx.fill();
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isGeometry && entry.geometry) {
+      const geom = entry.geometry;
+      if (geom.filled && geom.fills.length > 0) {
+        ctx.beginPath();
+        let hasTri = false;
+        for (let k = 0; k < geom.fills.length; k++) {
+          const tri = geom.fills[k];
+          if (tri.length < 3) continue;
+          const p0 = controlToScreenProjected(tri[0][0] + ox, tri[0][1] + oy, width, height, controlCenter, orthoScale, viewProj);
+          const p1 = controlToScreenProjected(tri[1][0] + ox, tri[1][1] + oy, width, height, controlCenter, orthoScale, viewProj);
+          const p2 = controlToScreenProjected(tri[2][0] + ox, tri[2][1] + oy, width, height, controlCenter, orthoScale, viewProj);
+          if (!p0 || !p1 || !p2) continue;
+          if (
+            Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxTriEdgePx ||
+            Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > maxTriEdgePx ||
+            Math.hypot(p0[0] - p2[0], p0[1] - p2[1]) > maxTriEdgePx
+          ) {
+            continue;
+          }
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+          ctx.lineTo(p2[0], p2[1]);
+          ctx.closePath();
+          hasTri = true;
+        }
+        if (hasTri) {
+          ctx.fillStyle = expr.color;
+          ctx.globalAlpha = 0.18;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+      }
+      if (geom.outline) {
+        ctx.beginPath();
+        let hasContour = false;
+        for (let pIdx = 0; pIdx < geom.outlines.length; pIdx++) {
+          const poly = geom.outlines[pIdx];
+          let started = false;
+          let prevX = 0;
+          let prevY = 0;
+          for (let p = 0; p < poly.length; p += 2) {
+            const pt = controlToScreenProjected(
+              poly[p] + ox,
+              poly[p + 1] + oy,
+              width,
+              height,
+              controlCenter,
+              orthoScale,
+              viewProj
+            );
+            if (!pt) {
+              started = false;
+              continue;
+            }
+            if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+              started = false;
+            }
+            if (!started) {
+              ctx.moveTo(pt[0], pt[1]);
+              started = true;
+            } else {
+              ctx.lineTo(pt[0], pt[1]);
+              hasContour = true;
+            }
+            prevX = pt[0];
+            prevY = pt[1];
+          }
+        }
+        if (hasContour) {
+          ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+          ctx.lineWidth = 3.8;
+          ctx.stroke();
+          ctx.strokeStyle = expr.color;
+          ctx.lineWidth = 2.1;
+          ctx.stroke();
+        }
+      }
+      continue;
     }
 
     if (isExplicit || isParametric) {
@@ -1581,6 +1901,25 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       ctx.strokeStyle = expr.color;
       ctx.lineWidth = 2.1;
       ctx.stroke();
+
+      if (entry.sampleDots && entry.sampleDots.length >= 2) {
+        for (let p = 0; p < entry.sampleDots.length; p += 2) {
+          const pt = controlToScreenProjected(
+            entry.sampleDots[p] + ox,
+            entry.sampleDots[p + 1] + oy,
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) continue;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = expr.color;
+          ctx.fill();
+        }
+      }
       continue;
     }
 
@@ -1701,6 +2040,131 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     }
   }
 
+  const keyRows = [];
+  const sourcesById = new Map<string, string>();
+  for (let i = 0; i < expressions.length; i++) {
+    const expr = expressions[i];
+    if (!expr.visible) continue;
+    const compiled = compiledMap.get(expr.id);
+    if (!compiled || compiled.error !== null || compiled.kind === null || compiled.kind === 'definition') {
+      continue;
+    }
+    sourcesById.set(expr.id, expr.source);
+    const entry = cache.graphEntriesById.get(expr.id);
+    const ox = expr.origin?.[0] ?? 0;
+    const oy = expr.origin?.[1] ?? 0;
+    const shiftStrips = (strips: Float64Array[] | undefined): Float64Array[] | undefined => {
+      if (!strips) return undefined;
+      if (ox === 0 && oy === 0) return strips;
+      return strips.map((strip) => {
+        const next = new Float64Array(strip.length);
+        for (let p = 0; p < strip.length; p += 2) {
+          next[p] = strip[p] + ox;
+          next[p + 1] = strip[p + 1] + oy;
+        }
+        return next;
+      });
+    };
+    keyRows.push({
+      id: expr.id,
+      expr: compiled,
+      origin: expr.origin,
+      showKeyPoints: expr.showKeyPoints,
+      sampled: entry?.explicit
+        ? { strips: shiftStrips(entry.explicit.strips) ?? [] }
+        : entry?.parametric
+          ? { strips: shiftStrips(entry.parametric.strips) ?? [] }
+          : entry?.polylines
+            ? { polylines: shiftStrips(entry.polylines) }
+            : entry?.points
+              ? { strips: shiftStrips(entry.points.vertices) ?? [] }
+              : entry?.geometry
+                ? { polylines: shiftStrips(entry.geometry.outlines) }
+                : undefined,
+    });
+  }
+  const keyCacheKey = [
+    definitionsFingerprint,
+    bounds.minX.toFixed(4),
+    bounds.maxX.toFixed(4),
+    bounds.minY.toFixed(4),
+    bounds.maxY.toFixed(4),
+    expressions.map((e) => `${e.id}:${e.source}:${e.origin?.[0] ?? 0}:${e.origin?.[1] ?? 0}:${e.showKeyPoints === false ? 0 : 1}:${e.tMin ?? ''}:${e.tMax ?? ''}:${e.steps ?? 'auto'}`).join(';'),
+    compiledMap.size,
+  ].join('|');
+  const now = Date.now();
+  let keyPoints = cache.keyPoints?.points ?? [];
+  if (
+    !cache.keyPoints ||
+    cache.keyPoints.key !== keyCacheKey ||
+    (!interactive && now - cache.keyPoints.at > 0) ||
+    now - cache.keyPoints.at > 100
+  ) {
+    if (!cache.keyPoints || cache.keyPoints.key !== keyCacheKey || now - (cache.keyPoints?.at ?? 0) >= 100 || !interactive) {
+      keyPoints = findKeyPoints(keyRows, params, bounds);
+      cache.keyPoints = { key: keyCacheKey, at: now, points: keyPoints };
+    } else {
+      keyPoints = cache.keyPoints.points;
+    }
+  }
+
+  for (let i = 0; i < keyPoints.length; i++) {
+    const kp = keyPoints[i];
+    const row = expressions.find((e) => e.id === kp.rowIds[0]);
+    if (!row) continue;
+    if (row.showKeyPoints === false && (compiledMap.get(row.id)?.kind === 'explicit-y' || compiledMap.get(row.id)?.kind === 'explicit-x')) {
+      continue;
+    }
+    const pt = controlToScreenProjected(
+      kp.x,
+      kp.y,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj
+    );
+    if (!pt) continue;
+    ctx.beginPath();
+    ctx.arc(pt[0], pt[1], 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = row.color;
+    ctx.fill();
+    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = isDark ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+    ctx.stroke();
+  }
+
+  if (hoveredKeyPoint) {
+    const kp = hoveredKeyPoint;
+    const pt = controlToScreenProjected(
+      kp.x,
+      kp.y,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj
+    );
+    if (pt) {
+      const label = formatKeyPointLabel(kp, sourcesById);
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const metrics = ctx.measureText(label);
+      const padX = 5;
+      const tagW = metrics.width + padX * 2;
+      const tagH = 16;
+      ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.84)' : 'rgba(248, 250, 252, 0.92)';
+      ctx.strokeStyle = isDark ? 'rgba(148, 163, 184, 0.3)' : 'rgba(15, 23, 42, 0.18)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pt[0] + 8, pt[1] - 20, tagW, tagH, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = isDark ? '#f1f5f9' : '#0f172a';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, pt[0] + 8 + padX, pt[1] - 20 + tagH * 0.5 + 0.5);
+    }
+  }
+
   // Pass 2: Draw draggable origin reticles on top of all curves so handles remain easy to grab
   for (let i = 0; i < expressions.length; i++) {
     const expr = expressions[i];
@@ -1710,7 +2174,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       !compiled ||
       compiled.error !== null ||
       compiled.kind === null ||
-      compiled.kind === 'definition'
+      compiled.kind === 'definition' ||
+      pointRowHasDraggableMarker(compiled)
     ) {
       continue;
     }
@@ -1730,5 +2195,111 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
   }
 
   ctx.restore();
+}
+
+export function hitTestGraphKeyPoint(
+  sx: number,
+  sy: number,
+  keyPoints: readonly KeyPoint[],
+  width: number,
+  height: number,
+  controlCenter: readonly [number, number],
+  orthoScale: number,
+  viewProj: Mat3RowMajor,
+  hitRadiusPx: number = 8
+): KeyPoint | null {
+  let best: KeyPoint | null = null;
+  let bestDist = hitRadiusPx;
+  for (let i = 0; i < keyPoints.length; i++) {
+    const kp = keyPoints[i];
+    const pt = controlToScreenProjected(
+      kp.x,
+      kp.y,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj
+    );
+    if (!pt) continue;
+    const dist = Math.hypot(pt[0] - sx, pt[1] - sy);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = kp;
+    }
+  }
+  return best;
+}
+
+export interface DraggablePointHit {
+  expr: GraphExpression;
+  tupleIndex: number;
+  xTarget: DragTarget;
+  yTarget: DragTarget;
+  localX: number;
+  localY: number;
+}
+
+export function hitTestGraphDraggablePoint(
+  sx: number,
+  sy: number,
+  expressions: readonly GraphExpression[],
+  compiledMap: ReadonlyMap<string, CompiledGraphExpr>,
+  params: Readonly<Record<string, number>>,
+  width: number,
+  height: number,
+  controlCenter: readonly [number, number],
+  orthoScale: number,
+  viewProj: Mat3RowMajor,
+  hitRadiusPx: number = 10
+): DraggablePointHit | null {
+  for (let i = expressions.length - 1; i >= 0; i--) {
+    const expr = expressions[i];
+    if (!expr.visible) continue;
+    const compiled = compiledMap.get(expr.id);
+    if (!compiled || compiled.error !== null) continue;
+    const targets =
+      isCompiledPointList(compiled) && compiled.kind !== 'polyline-family'
+        ? compiled.dragTargets
+        : isCompiledGeometry(compiled) && !compiled.closedFamily
+          ? compiled.dragTargets
+          : null;
+    if (!targets || targets.length === 0) continue;
+    const verts = isCompiledPointList(compiled)
+      ? compiled.evaluateVertices(0, params)
+      : isCompiledGeometry(compiled)
+        ? (compiled.evaluateOutline(params, 0)[0] ?? []).slice(0, -1)
+        : [];
+    const ox = expr.origin?.[0] ?? 0;
+    const oy = expr.origin?.[1] ?? 0;
+    for (let v = 0; v < verts.length; v++) {
+      const xTarget = targets[v * 2];
+      const yTarget = targets[v * 2 + 1];
+      if (!xTarget || !yTarget) continue;
+      if (xTarget.kind === 'fixed' && yTarget.kind === 'fixed') continue;
+      if (!Number.isFinite(verts[v][0]) || !Number.isFinite(verts[v][1])) continue;
+      const pt = controlToScreenProjected(
+        verts[v][0] + ox,
+        verts[v][1] + oy,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      if (!pt) continue;
+      if (Math.hypot(pt[0] - sx, pt[1] - sy) <= hitRadiusPx) {
+        return {
+          expr,
+          tupleIndex: v,
+          xTarget,
+          yTarget,
+          localX: verts[v][0],
+          localY: verts[v][1],
+        };
+      }
+    }
+  }
+  return null;
 }
 

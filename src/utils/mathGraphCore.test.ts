@@ -5,11 +5,21 @@ import test from 'node:test';
 import { evaluate as globalEvaluate } from 'mathjs';
 import {
   compileGraphList,
+  isCompiledGeometry,
   isCompiledParametric,
+  isCompiledPointList,
   mathjsEvaluator,
+  resolveSteps,
   sampleExplicitCurve,
   sampleParametricCurve,
 } from './mathGraphCore/graphCore.ts';
+import { findKeyPoints } from './mathGraphCore/keypoints.ts';
+import {
+  dragTargetsFromSource,
+  rewriteLiteralInSource,
+  splitTupleList,
+} from './mathGraphCore/tuples.ts';
+import { rewriteGraphSyntax } from './mathGraphCore/rewrite.ts';
 import {
   sampleImplicitContours,
   sampleImplicitField,
@@ -1132,6 +1142,207 @@ test('Phase 3C review: polar classification looks through referenced definitions
   assert.equal(stillConst.get('rad')!.kind, 'definition');
 });
 
+test('Phase 3D: tuple rows classify as points, polylines, and envelope families', () => {
+  const circle = mathjsEvaluator.compile('(cos(t), sin(t))');
+  assert.equal(circle.kind, 'parametric');
+  assert.equal(circle.error, null);
+
+  const viaDef = compileGraphList([
+    { id: 'k', source: 'k = t' },
+    { id: 'p', source: '(k, 1)' },
+  ]);
+  assert.equal(viaDef.get('p')!.kind, 'parametric');
+  assert.equal(viaDef.get('p')!.error, null);
+
+  const point = mathjsEvaluator.compile('(1, 1)');
+  assert.equal(point.error, null);
+  assert.equal(point.kind, 'point');
+  assert.ok(isCompiledPointList(point));
+  assert.deepEqual(point.evaluateVertices(0, {}), [[1, 1]]);
+
+  const sliderPoint = mathjsEvaluator.compile('(a, b)');
+  assert.equal(sliderPoint.kind, 'point');
+  assert.deepEqual(sliderPoint.symbols, ['a', 'b']);
+  assert.ok(isCompiledPointList(sliderPoint));
+  assert.deepEqual(sliderPoint.evaluateVertices(0, { a: 2, b: -3 }), [[2, -3]]);
+
+  const poly = mathjsEvaluator.compile('(0, 0), (1, 2), (3, 1)');
+  assert.equal(poly.error, null);
+  assert.equal(poly.kind, 'polyline');
+  assert.ok(isCompiledPointList(poly));
+  assert.deepEqual(poly.evaluateVertices(0, {}), [
+    [0, 0],
+    [1, 2],
+    [3, 1],
+  ]);
+
+  const sliderPoly = mathjsEvaluator.compile('(0, 0), (a, b)');
+  assert.equal(sliderPoly.kind, 'polyline');
+  assert.deepEqual(sliderPoly.symbols, ['a', 'b']);
+
+  const family = compileGraphList([
+    { id: 'f', source: '(t, 0), (0, 1 - t)', tMin: '0', tMax: '1' },
+  ]).get('f')!;
+  assert.equal(family.error, null);
+  assert.equal(family.kind, 'polyline-family');
+  assert.ok(isCompiledPointList(family));
+  assert.deepEqual(family.evaluateVertices(0, {}), [
+    [0, 0],
+    [0, 1],
+  ]);
+  assert.deepEqual(family.evaluateVertices(1, {}), [
+    [1, 0],
+    [0, 0],
+  ]);
+  assert.deepEqual(family.symbols, []);
+
+  const familyDef = compileGraphList([
+    { id: 'k', source: 'k = t' },
+    { id: 'f', source: '(k, 0), (0, 1 - k)', tMin: '0', tMax: '1' },
+  ]);
+  assert.equal(familyDef.get('f')!.kind, 'polyline-family');
+
+  const leak = mathjsEvaluator.compile('(x, 1)');
+  assert.equal(leak.error, 'Point and polyline coordinates cannot use x or y');
+
+  const badPair = splitTupleList('(1, 2, 3)');
+  assert.equal(badPair.matched, true);
+  if (badPair.matched) {
+    assert.equal(badPair.error, 'Each point must have exactly two coordinates (x, y)');
+  }
+  const trailing = mathjsEvaluator.compile('(1, 1),');
+  assert.equal(trailing.error, "Expected a point (x, y) after ','");
+
+  assert.equal(resolveSteps('parametric', 'auto'), null);
+  assert.equal(resolveSteps('polyline-family', undefined), 24);
+  assert.equal(resolveSteps('parametric', 9000), 8000);
+  assert.equal(resolveSteps('polyline-family', 900), 500);
+});
+
+test('Phase 3D: indexed sum/prod and inline diff compile symbolically', () => {
+  const rewritten = rewriteGraphSyntax('sum(k=1, 10)[k]');
+  assert.equal(rewritten.error, null);
+  assert.equal(rewritten.text, '__gsum(1, 10, k, k)');
+
+  const sumComma = mathjsEvaluator.compile('y = sum(k = 1, 3, k)');
+  assert.equal(sumComma.error, null);
+  assert.equal(sumComma.evaluate({ x: 0 }), 6);
+  assert.deepEqual(sumComma.symbols, []);
+
+  const sumBracket = mathjsEvaluator.compile('y = sum(k=1, 10)[k]');
+  assert.equal(sumBracket.evaluate({ x: 1 }), 55);
+
+  const arraySum = mathjsEvaluator.compile('y = sum(1, 2, 3)');
+  assert.equal(arraySum.error, null);
+  assert.equal(arraySum.evaluate({ x: 0 }), 6);
+
+  const prod = mathjsEvaluator.compile('y = prod(k=1, 5)[k]');
+  assert.equal(prod.evaluate({ x: 0 }), 120);
+
+  const inverted = mathjsEvaluator.compile('y = sum(k=5, 1)[k]');
+  assert.equal(inverted.evaluate({ x: 0 }), 0);
+  const invertedProd = mathjsEvaluator.compile('y = prod(k=5, 1)[k]');
+  assert.equal(invertedProd.evaluate({ x: 0 }), 1);
+
+  const capped = mathjsEvaluator.compile('y = sum(k=1, 501)[k]');
+  assert.equal(capped.error, 'sum/prod iteration limit (500) exceeded');
+
+  const withSlider = mathjsEvaluator.compile('y = sum(k=1, 3)[k + a]');
+  assert.deepEqual(withSlider.symbols, ['a']);
+  assert.equal(withSlider.evaluate({ x: 0, a: 1 }), 9);
+
+  const fourier = mathjsEvaluator.compile('y = sum(k=1, 9)[sin((2k - 1) x) / (2k - 1)]');
+  assert.equal(fourier.error, null);
+  assert.ok(Math.abs(fourier.evaluate({ x: Math.PI / 2 }) - 0.8130914836797192) < 1e-9);
+
+  const diffComma = mathjsEvaluator.compile('y = diff(sin(x^2), x)');
+  assert.equal(diffComma.error, null);
+  assert.ok(Math.abs(diffComma.evaluate({ x: 2 }) - 4 * Math.cos(4)) < 1e-9);
+
+  const diffBracket = mathjsEvaluator.compile('y = diff(x)[sin(x^2)]');
+  assert.equal(diffBracket.error, null);
+  assert.ok(Math.abs(diffBracket.evaluate({ x: 2 }) - 4 * Math.cos(4)) < 1e-9);
+
+  const unsupported = mathjsEvaluator.compile('y = diff(floor(x), x)');
+  assert.equal(unsupported.error, 'Cannot differentiate this expression');
+
+  const badOrder = mathjsEvaluator.compile('y = diff(sin(x), x, 9)');
+  assert.equal(badOrder.error, 'Derivative order must be between 0 and 5');
+});
+
+test('Phase 3D: key points, geometry primitives, and draggable literal offsets', () => {
+  const parabola = mathjsEvaluator.compile('y = x^2 - 1');
+  const line = mathjsEvaluator.compile('y = x/2');
+  const keys = findKeyPoints(
+    [
+      { id: 'p', expr: parabola },
+      { id: 'l', expr: line },
+    ],
+    {},
+    { minX: -3, maxX: 3, minY: -3, maxY: 3 }
+  );
+  assert.ok(keys.some((k) => k.kind === 'root' && Math.abs(k.x + 1) < 1e-3));
+  assert.ok(keys.some((k) => k.kind === 'root' && Math.abs(k.x - 1) < 1e-3));
+  assert.ok(keys.some((k) => k.kind === 'extremum' && Math.abs(k.x) < 1e-3 && Math.abs(k.y + 1) < 1e-3));
+  assert.ok(keys.some((k) => k.kind === 'intersection'));
+
+  const circ = mathjsEvaluator.compile('%circ 1 @ (0, 0)');
+  assert.equal(circ.error, null);
+  assert.equal(circ.kind, 'geometry');
+  assert.ok(isCompiledGeometry(circ));
+  const outline = circ.evaluateOutline({});
+  assert.equal(outline[0].length, 129);
+  assert.ok(Math.abs(outline[0][0][0] - 1) < 1e-9);
+
+  const filled = mathjsEvaluator.compile('%fcirc 1 @ (0, 0)');
+  assert.ok(isCompiledGeometry(filled) && filled.filled && filled.outline);
+  const fillOnly = mathjsEvaluator.compile('%Fcirc 1 @ (0, 0)');
+  assert.ok(isCompiledGeometry(fillOnly) && fillOnly.filled && !fillOnly.outline);
+
+  const rect = mathjsEvaluator.compile('%rect (0, 0) (2, 1)');
+  assert.ok(isCompiledGeometry(rect));
+  assert.deepEqual(rect.evaluateOutline({})[0][2], [2, 1]);
+
+  const rectCall = mathjsEvaluator.compile('%rect(0, 0, 2, 1)');
+  assert.ok(isCompiledGeometry(rectCall));
+  assert.deepEqual(rectCall.evaluateOutline({})[0][2], [2, 1]);
+
+  const poly = mathjsEvaluator.compile('%poly (0, 0), (1, 0), (0, 1)');
+  assert.equal(poly.error, null);
+  assert.ok(isCompiledGeometry(poly));
+  assert.equal(poly.evaluateOutline({})[0].length, 4);
+
+  const tooFew = mathjsEvaluator.compile('%poly (0, 0), (1, 0)');
+  assert.equal(tooFew.error, '%poly needs at least 3 points');
+
+  const unknown = mathjsEvaluator.compile('%foo 1');
+  assert.ok(unknown.error !== null && unknown.error.startsWith('Unknown geometry command'));
+
+  const neg = mathjsEvaluator.compile('%circ -1 @ (0, 0)');
+  assert.equal(neg.error, 'Circle radius must be non-negative');
+
+  const point = mathjsEvaluator.compile('(1, 2)');
+  assert.ok(isCompiledPointList(point));
+  assert.equal(point.dragTargets[0].kind, 'literal');
+  assert.equal(rewriteLiteralInSource('(1, 2)', 1, 2, 1.5), '(1.5, 2)');
+  const moved = rewriteLiteralInSource('(1, 2)', 1, 2, 1.596);
+  const movedTargets = dragTargetsFromSource(moved);
+  assert.equal(movedTargets[0].kind, 'literal');
+  if (movedTargets[0].kind === 'literal' && movedTargets[1].kind === 'literal') {
+    const next = rewriteLiteralInSource(moved, movedTargets[1].start, movedTargets[1].end, 0.5);
+    assert.equal(next, '(1.596, 0.5)');
+  }
+
+  const slider = mathjsEvaluator.compile('(a, 2)');
+  assert.ok(isCompiledPointList(slider));
+  assert.equal(slider.dragTargets[0].kind, 'symbol');
+  assert.equal(slider.dragTargets[1].kind, 'literal');
+
+  const compound = mathjsEvaluator.compile('(a + 1, 2)');
+  assert.ok(isCompiledPointList(compound));
+  assert.equal(compound.dragTargets[0].kind, 'fixed');
+});
+
 test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrophe* imports', () => {
   const allowedTargets: Record<string, Set<string>> = {
     'graphCore.ts': new Set([
@@ -1142,6 +1353,12 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
       './definitions.ts',
       './parametric',
       './parametric.ts',
+      './rewrite',
+      './rewrite.ts',
+      './tuples',
+      './tuples.ts',
+      './geometry',
+      './geometry.ts',
     ]),
     'functions.ts': new Set(['mathjs']),
     'definitions.ts': new Set(['mathjs']),
@@ -1154,6 +1371,39 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
     ]),
     'implicit.ts': new Set(['./graphCore', './graphCore.ts']),
     'presets.ts': new Set([]),
+    'rewrite.ts': new Set([]),
+    'tuples.ts': new Set([
+      'mathjs',
+      './definitions',
+      './definitions.ts',
+      './graphCore',
+      './graphCore.ts',
+      './parametric',
+      './parametric.ts',
+    ]),
+    'geometry.ts': new Set([
+      'mathjs',
+      './definitions',
+      './definitions.ts',
+      './graphCore',
+      './graphCore.ts',
+      './parametric',
+      './parametric.ts',
+      './tuples',
+      './tuples.ts',
+    ]),
+    'keypoints.ts': new Set([
+      './graphCore',
+      './graphCore.ts',
+      './parametric',
+      './parametric.ts',
+      './tuples',
+      './tuples.ts',
+      './geometry',
+      './geometry.ts',
+      './implicit',
+      './implicit.ts',
+    ]),
   };
 
   for (const [file, allowed] of Object.entries(allowedTargets)) {
