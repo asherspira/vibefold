@@ -1556,11 +1556,7 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
             started = false;
             continue;
           }
-          if (
-            isParametric &&
-            started &&
-            Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx
-          ) {
+          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
             started = false;
           }
           if (!started) {

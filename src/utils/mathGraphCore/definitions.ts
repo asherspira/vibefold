@@ -51,6 +51,8 @@ export interface ResolveDefinitionsHelpers {
   builtinConstants: Readonly<Record<string, number>>;
   coerceReal(v: unknown): number;
   isNumericOrComplex(v: unknown): boolean;
+  /** Optional compile-time AST validation (e.g. call arity across all branches). */
+  validateAst?(ast: MathNode): string | null;
 }
 
 export interface ResolvedDefinitions {
@@ -61,6 +63,10 @@ export interface ResolvedDefinitions {
   definedNames: Set<string>;
   expandedSymbolsByName: Map<string, readonly string[]>;
   expandedSymbolsByRowId: Map<string, readonly string[]>;
+  /** True when the definition reads outer `x` or `y` directly or through a dependency. */
+  leaksOuterXYByName: Map<string, boolean>;
+  /** Parameter counts for successfully compiled user-defined functions. */
+  paramCountByName: Map<string, number>;
   scope: GraphScope;
   /** Evaluates all defined constants (including slider-dependent ones) for the current `vars` into `target`. */
   applyLiveScope(vars: Readonly<Record<string, number>>, target: Record<string, unknown>): void;
@@ -135,6 +141,8 @@ export function resolveDefinitions(
   const definedNames = new Set<string>();
   const expandedSymbolsByName = new Map<string, readonly string[]>();
   const expandedSymbolsByRowId = new Map<string, readonly string[]>();
+  const leaksOuterXYByName = new Map<string, boolean>();
+  const paramCountByName = new Map<string, number>();
 
   interface ActiveDef {
     candidate: DefinitionCandidate;
@@ -176,6 +184,15 @@ export function resolveDefinitions(
       errorsByRowId.set(c.rowId, 'Unsupported expression form');
       failedNames.add(c.name);
       continue;
+    }
+
+    if (helpers.validateAst) {
+      const astError = helpers.validateAst(parsed.ast);
+      if (astError !== null) {
+        errorsByRowId.set(c.rowId, astError);
+        failedNames.add(c.name);
+        continue;
+      }
     }
 
     const paramSet = new Set<string>(c.params);
@@ -280,6 +297,37 @@ export function resolveDefinitions(
       errorsByRowId.set(def.candidate.rowId, `Circular definition: ${cyclePath.join(' → ')}`);
     }
     failedNames.add(name);
+  }
+
+  const leakVisit = new Set<string>();
+  const definitionLeaksOuterXY = (name: string): boolean => {
+    const cached = leaksOuterXYByName.get(name);
+    if (cached !== undefined) return cached;
+    if (leakVisit.has(name)) return false;
+    const def = activeByName.get(name);
+    if (!def) {
+      leaksOuterXYByName.set(name, false);
+      return false;
+    }
+    leakVisit.add(name);
+    let leaks =
+      (def.info.usesX && !def.paramSet.has('x')) ||
+      (def.info.usesY && !def.paramSet.has('y'));
+    if (!leaks) {
+      for (let i = 0; i < def.dependsOn.length; i++) {
+        if (definitionLeaksOuterXY(def.dependsOn[i])) {
+          leaks = true;
+          break;
+        }
+      }
+    }
+    leakVisit.delete(name);
+    leaksOuterXYByName.set(name, leaks);
+    return leaks;
+  };
+
+  for (const name of activeByName.keys()) {
+    definitionLeaksOuterXY(name);
   }
 
   // Pass 4: Compile definitions in topological order into live-parameterized scope
@@ -464,6 +512,7 @@ export function resolveDefinitions(
       };
 
       liveFunctions[name] = fnImpl;
+      paramCountByName.set(name, expectedCount);
     }
   }
 
@@ -494,6 +543,8 @@ export function resolveDefinitions(
     definedNames,
     expandedSymbolsByName,
     expandedSymbolsByRowId,
+    leaksOuterXYByName,
+    paramCountByName,
     scope: {
       constants: staticConstants,
       functions: liveFunctions,

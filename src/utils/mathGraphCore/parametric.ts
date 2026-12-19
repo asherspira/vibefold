@@ -61,6 +61,8 @@ export interface ParametricCompileHelpers {
   ) => { symbols: string[]; unavailableName: string | null };
   builtinConstants: Readonly<Record<string, number>>;
   coerceReal: (v: unknown) => number;
+  validateAst?: (ast: MathNode) => string | null;
+  expressionLeaksOuterXY?: (info: ParametricAstInspection) => boolean;
 }
 
 export type SplitTupleResult =
@@ -193,6 +195,12 @@ function parseAndInspectRangeBound(
       error: `${label} cannot depend on x, y, t, or theta`,
     };
   }
+  if (helpers.validateAst) {
+    const arityError = helpers.validateAst(parsed.ast);
+    if (arityError !== null) {
+      return { ast: null, info: null, error: `Invalid ${label}: ${arityError}` };
+    }
+  }
   return { ast: parsed.ast, info, error: null };
 }
 
@@ -242,6 +250,13 @@ function prepareParametricRange(
   const symRes = helpers.resolveRowSymbols(mergedRaw, mergedFns, resolvedDefs);
   if (symRes.unavailableName !== null) {
     return { error: `'${symRes.unavailableName}' is not available` };
+  }
+  if (
+    helpers.expressionLeaksOuterXY &&
+    (helpers.expressionLeaksOuterXY(minParsed.info) ||
+      helpers.expressionLeaksOuterXY(maxParsed.info))
+  ) {
+    return { error: 't min/t max cannot depend on x or y' };
   }
   const rangeSymbols = symRes.symbols;
 
@@ -327,16 +342,32 @@ export function compileParametricTuple(
   if (xInfo.unsupported || yInfo.unsupported) {
     return makeParametricError('parametric', 'Unsupported expression form');
   }
-  if (xInfo.usesX || xInfo.usesY || yInfo.usesX || yInfo.usesY) {
+  if (
+    xInfo.usesX ||
+    xInfo.usesY ||
+    yInfo.usesX ||
+    yInfo.usesY ||
+    (helpers.expressionLeaksOuterXY &&
+      (helpers.expressionLeaksOuterXY(xInfo) || helpers.expressionLeaksOuterXY(yInfo)))
+  ) {
     return makeParametricError(
       'parametric',
       'Parametric expressions cannot use x or y'
     );
   }
 
-  const rawBodySyms = stripCurveParams(
-    Array.from(new Set<string>([...xInfo.symbols, ...yInfo.symbols]))
-  );
+  if (helpers.validateAst) {
+    const xArity = helpers.validateAst(xParsed.ast);
+    if (xArity !== null) {
+      return makeParametricError('parametric', xArity);
+    }
+    const yArity = helpers.validateAst(yParsed.ast);
+    if (yArity !== null) {
+      return makeParametricError('parametric', yArity);
+    }
+  }
+
+  const rawBodySyms = Array.from(new Set<string>([...xInfo.symbols, ...yInfo.symbols]));
   const bodyFns = Array.from(
     new Set<string>([...xInfo.calledFunctions, ...yInfo.calledFunctions])
   );
@@ -347,6 +378,7 @@ export function compileParametricTuple(
       `'${bodySymRes.unavailableName}' is not available`
     );
   }
+  bodySymRes.symbols = stripCurveParams(bodySymRes.symbols);
 
   const rangeRes = prepareParametricRange(tMinRaw, tMaxRaw, resolvedDefs, helpers);
   if (rangeRes.error !== null || !('minCompiled' in rangeRes)) {
@@ -357,7 +389,7 @@ export function compileParametricTuple(
     new Set<string>([...bodySymRes.symbols, ...rangeRes.rangeSymbols])
   ).sort();
 
-  const probeVars: Record<string, number> = {};
+  const probeVars: Record<string, number> = { t: 1, theta: 1 };
   for (let i = 0; i < symbols.length; i++) probeVars[symbols[i]] = 1;
   resolvedDefs.setActiveVars(probeVars);
 
@@ -401,13 +433,14 @@ export function compileParametricTuple(
       vars: Readonly<Record<string, number>>
     ): [number, number] {
       if (!Number.isFinite(t)) return [NaN, NaN];
-      resolvedDefs.setActiveVars(vars);
+      const liveVars: Record<string, number> = { ...vars, t, theta: t };
+      resolvedDefs.setActiveVars(liveVars);
       for (let i = 0; i < symbols.length; i++) {
         const name = symbols[i];
         const val = vars[name];
         evalScope[name] = typeof val === 'number' ? val : 0;
       }
-      resolvedDefs.applyLiveScope(vars, evalScope);
+      resolvedDefs.applyLiveScope(liveVars, evalScope);
       evalScope.t = t;
       evalScope.theta = t;
       try {
@@ -466,10 +499,22 @@ export function compilePolarRow(
   if (rhsInfo.unsupported) {
     return makeParametricError('polar', 'Unsupported expression form');
   }
+  if (
+    rhsInfo.usesX ||
+    rhsInfo.usesY ||
+    (helpers.expressionLeaksOuterXY && helpers.expressionLeaksOuterXY(rhsInfo))
+  ) {
+    return makeParametricError('polar', 'Polar expressions cannot use x or y');
+  }
+  if (helpers.validateAst) {
+    const arityError = helpers.validateAst(rhsAst);
+    if (arityError !== null) {
+      return makeParametricError('polar', arityError);
+    }
+  }
 
-  const rawBodySyms = stripCurveParams(rhsInfo.symbols);
   const bodySymRes = helpers.resolveRowSymbols(
-    rawBodySyms,
+    rhsInfo.symbols,
     rhsInfo.calledFunctions,
     resolvedDefs
   );
@@ -479,6 +524,7 @@ export function compilePolarRow(
       `'${bodySymRes.unavailableName}' is not available`
     );
   }
+  bodySymRes.symbols = stripCurveParams(bodySymRes.symbols);
 
   const rangeRes = prepareParametricRange(tMinRaw, tMaxRaw, resolvedDefs, helpers);
   if (rangeRes.error !== null || !('minCompiled' in rangeRes)) {
@@ -489,7 +535,7 @@ export function compilePolarRow(
     new Set<string>([...bodySymRes.symbols, ...rangeRes.rangeSymbols])
   ).sort();
 
-  const probeVars: Record<string, number> = {};
+  const probeVars: Record<string, number> = { t: 1, theta: 1 };
   for (let i = 0; i < symbols.length; i++) probeVars[symbols[i]] = 1;
   resolvedDefs.setActiveVars(probeVars);
 
@@ -522,13 +568,14 @@ export function compilePolarRow(
     vars: Readonly<Record<string, number>>
   ): number => {
     if (!Number.isFinite(t)) return NaN;
-    resolvedDefs.setActiveVars(vars);
+    const liveVars: Record<string, number> = { ...vars, t, theta: t };
+    resolvedDefs.setActiveVars(liveVars);
     for (let i = 0; i < symbols.length; i++) {
       const name = symbols[i];
       const val = vars[name];
       evalScope[name] = typeof val === 'number' ? val : 0;
     }
-    resolvedDefs.applyLiveScope(vars, evalScope);
+    resolvedDefs.applyLiveScope(liveVars, evalScope);
     evalScope.t = t;
     evalScope.theta = t;
     try {
