@@ -1,0 +1,292 @@
+Catastrophe Lab Graphing — Phase 3 Spec
+Brings Catastrophe Lab's expression list up to Nivalis-level power: standard math aliases and constants, small helpers, razorgrid's shader functions, piecewise and user-defined functions, parametric and polar curves, indexed sums, inline derivatives, key points and geometry. Split into four sub-parts, 3A to 3D.
+On this page
+Goal and baseline
+3A — Aliases, constants, helpers, shader functions
+3B — Piecewise, user functions, assignments
+3C — Parametric and polar curves
+3D — Sum/prod, diff, key points, geometry
+Rules and edge cases
+Acceptance checklist
+Goal and baseline
+Phase 3 makes the Catastrophe Lab expression list as capable as sxyu/nivalis, and adds the shader-style helpers from razorgrid. It builds on Phase 1 and 2, which are on vibefold main at commit 4312b4f. Each sub-part can ship as its own PR, in order 3A, 3B, 3C, 3D, or all four can go in one PR.
+What is on main today, and what this spec relies on:
+
+| File                                           | Relevant contents                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| src/utils/mathGraphCore/graphCore.ts           | Imports parse from the global mathjs. Holds RESERVED_SYMBOLS (x, y, pi, PI, e, E, tau, phi, i, Infinity, NaN, true, false), BUILTIN_CONSTANTS, and UNSUPPORTED_NODE_TYPES (which includes AssignmentNode, FunctionAssignmentNode and ArrayNode). Also splitRelation (regex /<=\|>=\|!=\|==\|[<>=]/g, which reports "Chained or mixed relations are not supported"), inspectAst, compileAndProbe, mathjsEvaluator.compile, and sampleExplicitCurve. |
+| src/utils/mathGraphCore/graphCore.ts types     | GraphPlotKind = 'explicit-y' \| 'explicit-x' \| 'implicit' \| 'inequality'. GraphExpression { id, source, visible, color }. CompiledGraphExpr { kind, op, symbols, error, evaluate(vars) }. MathEvaluator, GraphBounds, SampledCurve { strips }.                                                                                                                                                                                                   |
+| src/utils/mathGraphCore/implicit.ts            | sampleImplicitContours and sampleImplicitField, which return ImplicitSampleResult { segments, dashed, fill }.                                                                                                                                                                                                                                                                                                                                      |
+| src/utils/catastropheEquationRenderer.ts       | renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOptions), buildGraphRowCacheKey, chainSegmentsToPolylines, CachedGraphEntry { key, explicit?, implicit?, polylines? }, and EquationRenderCache.graphEntriesById. It projects every point through controlToScreenProjected.                                                                                                                                                               |
+| src/components/WormholeTab.tsx                 | Holds the graphExpressions state, compiledGraphExpressionsMap (calls mathjsEvaluator.compile per row), the slider discovery effect (uses compiled.symbols), handleAddGraphExpression / handleUpdateGraphExpression / handleDeleteGraphExpression, and two renderGraphExpressionsOverlay calls.                                                                                                                                                     |
+| src/components/CatastropheEquationsSection.tsx | Draws the expression rows: colour swatch, text input, eye toggle, delete, and the row error line.                                                                                                                                                                                                                                                                                                                                                  |
+| src/utils/catastropheEquations.ts              | controlToScreenProjected, screenToControlProjected, syncMathParameters, EQUATION_COLOR_PALETTE.                                                                                                                                                                                                                                                                                                                                                    |
+| src/utils/mathGraphCore.test.ts                | The existing node:test suite, already listed in the npm test script.                                                                                                                                                                                                                                                                                                                                                                               |
+
+Invariants for every sub-part:
+mathGraphCore/ stays pure: it may import only mathjs and its own sibling files, with no React, DOM, Canvas or app imports. New functions go into a private mathjs instance so the global mathjs used by the matrix equations and View Projection is never changed. Existing Phase 1 and 2 rows must keep behaving exactly as they do now.
+3A — Standard aliases, constants, tiny helpers and shader functions
+Files to create or edit:
+
+| File                                       | Change                                                                                                                                                                                                                           |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| src/utils/mathGraphCore/functions.ts (new) | Pure TS implementations of the helpers, the constant values, and the future-idea comment.                                                                                                                                        |
+| src/utils/mathGraphCore/graphCore.ts       | Create a private instance: const graphMath = create(all, {}); then graphMath.import(GRAPH_FUNCTIONS, { override: true }). Replace parse(...) with graphMath.parse(...), and add euler to RESERVED_SYMBOLS and BUILTIN_CONSTANTS. |
+| src/utils/mathGraphCore.test.ts            | Add function, alias and constant tests.                                                                                                                                                                                          |
+
+// functions.ts
+export const EULER_MASCHERONI = 0.5772156649015329;
+
+export const GRAPH_CONSTANTS: Readonly<Record<string, number>> = {
+euler: EULER_MASCHERONI,
+};
+
+/** Plain JS functions/constants registered on the private mathjs instance. */
+export const GRAPH_FUNCTIONS: Record<string, unknown>;
+
+// TODO / future idea: digamma, trigamma and polygamma(n, x)
+// (psi functions; Nivalis gets them from Boost). Could be added later via
+// @stdlib/math-base-special-digamma / -trigamma / -polygamma, or in pure TS.
+// Out of scope for Phase 3.
+Copy
+Community-standard aliases and constants (names follow Nivalis and common maths notation):
+
+| Name                   | Meaning                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| ln(x)                  | log(x), the natural logarithm                                                                                                   |
+| arcsin, arccos, arctan | asin, acos, atan (also accept arctan2(y, x) as atan2)                                                                           |
+| Gamma(x)               | gamma(x)                                                                                                                        |
+| sgn(x)                 | sign(x)                                                                                                                         |
+| exp2(x)                | 2^x                                                                                                                             |
+| fact(x), ifact(x)      | x!, which is gamma(x + 1) for real x; returns NaN at negative integers                                                          |
+| choose(n, k)           | Real-valued binomial: gamma(n+1) / (gamma(k+1) · gamma(n−k+1)). Use mathjs combinations when n and k are non-negative integers. |
+| N(x), gausspdf(x)      | Standard normal density: exp(−x²/2) / sqrt(2π)                                                                                  |
+| B(a, b)                | Alias for beta(a, b), as in Nivalis                                                                                             |
+| lg(x)                  | log10(x), as in razorgrid                                                                                                       |
+| euler                  | 0.5772156649015329. It is a reserved constant, so it must never create a slider.                                                |
+
+Tiny helpers, each under about 30 lines:
+
+| Name                                   | Definition and edge cases                                                                                                                                                                      |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| beta(a, b)                             | sign(Γ(a)·Γ(b)/Γ(a+b)) · exp(lgamma(a) + lgamma(b) − lgamma(a+b)). Note that mathjs lgamma returns NaN for negative arguments, so compute the sign from gamma. Return NaN at poles.            |
+| erfc(x)                                | 1 − erf(x)                                                                                                                                                                                     |
+| sigmoid(x)                             | 1 / (1 + exp(−x)). Compute it as exp(x) / (1 + exp(x)) when x < 0, to avoid overflow.                                                                                                          |
+| softplus(x)                            | log(1 + exp(x)). Return x when x > 15, to avoid overflow.                                                                                                                                      |
+| fafact(n, k)                           | Falling factorial n·(n−1)···(n−k+1) = gamma(n+1)/gamma(n−k+1)                                                                                                                                  |
+| rifact(n, k)                           | Rising factorial n·(n+1)···(n+k−1) = gamma(n+k)/gamma(n)                                                                                                                                       |
+| and(a, b), or(a, b), xor(a, b), not(a) | Numeric logic: non-zero counts as true, and the result is 1 or 0. These override mathjs's boolean-returning versions on the private instance only, which also lets y = and(x > 0, x < 1) plot. |
+
+Shader-style functions from razorgrid (src/main.js, helper list at lines 4534–4560 and implementations at 11840–12022). Use GLSL argument order, which razorgrid already follows. razorgrid's mod is written as ((x % n) + n) % n, which gives the same result as GLSL's x − y·floor(x/y). mathjs mod already behaves this way: mod(−1, 3) = 2.
+
+| Name                                             | Definition                                  | Notes                                                                       |
+| ------------------------------------------------ | ------------------------------------------- | --------------------------------------------------------------------------- |
+| clamp(x, lo, hi)                                 | min(max(x, lo), hi)                         | Not in mathjs. Do not swap lo and hi silently.                              |
+| saturate(x)                                      | clamp(x, 0, 1)                              |                                                                             |
+| lerp(a, b, t), mix(a, b, t)                      | a + (b − a) · t                             | GLSL mix order; t is not clamped                                            |
+| step(edge, x)                                    | x < edge ? 0 : 1                            | GLSL order                                                                  |
+| smoothstep(e0, e1, x)                            | t = clamp((x−e0)/(e1−e0), 0, 1); t²(3−2t)   | If e0 = e1, return a hard step                                              |
+| fract(x), frac(x)                                | x − floor(x)                                | Always in [0, 1), even for negative x                                       |
+| mod(x, y)                                        | x − y · floor(x / y)                        | Keep mathjs mod; add a test for negative inputs                             |
+| inverseLerp(a, b, x)                             | (x − a) / (b − a)                           | 0 if a = b, as in razorgrid                                                 |
+| remap(x, in0, in1, out0, out1)                   | lerp(out0, out1, inverseLerp(in0, in1, x))  |                                                                             |
+| pingpong(x, len = 1)                             | m = mod(x, 2·len); m ≤ len ? m : 2·len − m  | 0 if len = 0                                                                |
+| quant(x, levels = 4)                             | Posterises x in [0, 1] into levels steps    | Same as razorgrid, including its clamp to [0, 1]                            |
+| hash(x), hash2(x, y)                             | Deterministic pseudo-random value in [0, 1) | Port razorgrid's integer hash; hash2 is hash with two arguments             |
+| radians(d), degrees(r)                           | Degree and radian conversion                |                                                                             |
+| mandel(x, y, maxIter = 12)                       | Escape iterations ÷ maxIter, in [0, 1]      | razorgrid clamps maxIter to 4–32; allow up to 256 here but keep the default |
+| julia(x, y, cx = −0.8, cy = 0.156, maxIter = 12) | Same escape count for the Julia set         |                                                                             |
+
+razorgrid also has vector helpers length, distance, dot and normalize. They return or expect arrays, and graph rows must evaluate to a number, so leave them out of Phase 3. Scalar stand-ins already exist: hypot(x, y) and mathjs dot over arrays.
+Argument-count errors should show on the row (for example "clamp expects 3 arguments") rather than quietly returning NaN. Where it helps, set the function's rawArgs or typed overloads through graphMath.import.
+3B — Piecewise expressions and user-defined functions / assignments
+Files to create or edit:
+
+| File                                           | Change                                                                                                                                                               |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| src/utils/mathGraphCore/graphCore.ts           | Make splitRelation ignore relation characters inside ternary ?: branches and inside Nivalis-style {...} piecewise groups. Stop treating ConditionalNode as an error. |
+| src/utils/mathGraphCore/definitions.ts (new)   | Detect definition rows, resolve the shared scope, and check for cycles.                                                                                              |
+| src/utils/mathGraphCore/graphCore.ts           | Add compileGraphList(rows), which returns a Map<string, CompiledGraphExpr> with definitions applied. Add 'definition' to GraphPlotKind.                              |
+| src/components/WormholeTab.tsx                 | In compiledGraphExpressionsMap, compile the whole list with compileGraphList(graphExpressions) instead of compiling each row on its own.                             |
+| src/components/CatastropheEquationsSection.tsx | Show definition rows with a small "def" marker and no curve, and show their errors on the row.                                                                       |
+
+Piecewise rules:
+
+| Input                              | Expected                                                                                                                                                                               |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| x < 0 ? -x : x^2                   | explicit-y that plots \|x\| for x < 0 and x² otherwise. Today it fails with "Chained or mixed relations".                                                                              |
+| y = x > 1 ? 1 : x < -1 ? -1 : x    | Nested ternaries work; scan with parenthesis, bracket and brace depth tracking.                                                                                                        |
+| {x < 0: -x, x^2}                   | Nivalis piecewise sugar. Rewrite it to a ternary before parsing, because mathjs rejects it ("Colon : expected after object key"). The last entry with no condition is the else branch. |
+| {x < 0: x, x >= 0: x^2}            | elif chains become nested ternaries. If no branch matches and there is no else, the value is NaN, which breaks the strip.                                                              |
+| x^2 < y < x + 1 (outside ?: or {}) | Still reports "Chained or mixed relations are not supported".                                                                                                                          |
+
+Conditions such as x < 0 evaluate to booleans inside a ConditionalNode, which is fine. The top-level row relation is still the only one that decides the row's kind.
+Definitions and assignments:
+export type GraphPlotKind =
+| 'explicit-y' | 'explicit-x' | 'implicit' | 'inequality'
+| 'definition'; // 3C adds 'parametric' | 'polar'; 3D adds 'geometry' | 'points'
+
+export interface GraphDefinition {
+name: string;
+params: readonly string[]; // [] for a named constant: a = 3
+body: string;
+dependsOn: readonly string[];
+}
+
+export interface GraphScope {
+constants: Readonly<Record<string, number>>;
+functions: Readonly<Record<string, (...args: number[]) => number>>;
+}
+
+/** Compiles all rows together so definitions are visible to later AND earlier rows. */
+export function compileGraphList(
+rows: readonly Pick<GraphExpression, 'id' | 'source'>[]
+): Map<string, CompiledGraphExpr>;
+Copy
+
+| Row                       | Behaviour                                                                                                                                       |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| f(x) = x^2 + a            | Defines f. The row is kind 'definition' and draws nothing. a stays a slider.                                                                    |
+| g(x, y) = sin(x) + cos(y) | Defines a function of two arguments, usable inside implicit rows.                                                                               |
+| a = 3                     | Named constant, as in Nivalis. a no longer creates a slider. A slider named a that the user already set is ignored while the definition exists. |
+| y = f(x - a)              | Calls the definition. Symbols are the free symbols of the expanded dependencies, minus defined names and function parameters.                   |
+
+Definition errors, all shown on the offending row:
+
+| Case                                                                              | Row error                                                    |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Cycle, e.g. a = b + 1 and b = a, or f(x) = f(x)                                   | "Circular definition: a → b → a"                             |
+| Redefining a reserved name or built-in, e.g. x = 2, pi = 3, euler = 1, sin(x) = x | "'x' is reserved"                                            |
+| Two rows defining the same name                                                   | "'f' is defined more than once" (on the second row)          |
+| Wrong number of arguments, e.g. f(1, 2) when f takes one                          | "f expects 1 argument"                                       |
+| Definition body has an error                                                      | The body error; rows that use it show "'f' is not available" |
+
+Resolve definitions in dependency order (topological sort), so a definition can refer to one written further down the list. Rows that are hidden (visible = false) still define their names, so hiding a definition does not break its users. Hidden rows still do not contribute sliders, as today.
+3C — Parametric and polar curves
+Files to create or edit:
+
+| File                                                 | Change                                                                                                                                                                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| src/utils/mathGraphCore/parametric.ts (new)          | Detect (x(t), y(t)) tuples, compile both components, and add sampleParametricCurve.                                                                                                                    |
+| src/utils/mathGraphCore/graphCore.ts                 | Route tuple rows and r = ... rows before the implicit fallback. Add 'parametric' \| 'polar' to GraphPlotKind, and add optional t and theta handling.                                                   |
+| src/utils/mathGraphCore/graphCore.ts GraphExpression | Add optional tMin?: string and tMax?: string (expression text; defaults '0' and '2*pi').                                                                                                               |
+| src/utils/catastropheEquationRenderer.ts             | Add parametric?: SampledCurve to CachedGraphEntry. Sample and stroke parametric and polar rows like explicit strips, through controlToScreenProjected. Include tMin and tMax in buildGraphRowCacheKey. |
+| src/components/CatastropheEquationsSection.tsx       | For parametric and polar rows, show two small inputs labelled t min and t max.                                                                                                                         |
+| src/components/WormholeTab.tsx                       | Slider discovery must ignore t (and theta) for parametric and polar rows.                                                                                                                              |
+
+| Row                            |       Kind | Notes                                                                                                                                                                                         |
+| ------------------------------ | ---------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (cos(t), sin(t))               | parametric | mathjs cannot parse a top-level comma, so split on the top-level comma inside the outer parentheses before calling parse. Each part must be free of x and y, or the row is a points row (3D). |
+| (4sin(4t), 3sin(3t))           | parametric | Nivalis example; Lissajous curve                                                                                                                                                              |
+| r = 1 - cos(t)                 |      polar | lhs is exactly r and the rhs has no r. Today this becomes an implicit curve with sliders r and t.                                                                                             |
+| r = 1 - cos(theta)             |      polar | theta is treated as the angle, the same as t                                                                                                                                                  |
+| r = 2x (rhs uses x or y, no t) |   implicit | Keep the Phase 2 behaviour for rows that are clearly not polar                                                                                                                                |
+
+export interface CompiledParametric extends CompiledGraphExpr {
+kind: 'parametric' | 'polar';
+/** Control-plane point at parameter t. Returns [NaN, NaN] when undefined. */
+evaluatePoint(t: number, vars: Readonly<Record<string, number>>): [number, number];
+}
+
+export function sampleParametricCurve(
+expr: CompiledParametric,
+params: Readonly<Record<string, number>>,
+tMin: number,
+tMax: number,
+bounds: GraphBounds,
+samples: number
+): SampledCurve;
+Copy
+Polar curves convert with (r·cos(t), r·sin(t)). Use the same discontinuity rule as sampleExplicitCurve: break the strip at non-finite values, and where a jump is larger than 35% of the visible span and the midpoint does not fall between the two samples. Apply that check to both x and y. Sample at least as densely as explicit curves (samplesX), and scale up for long t ranges. tMin and tMax accept expressions such as pi/2 or 2*a. If either is invalid, or tMax ≤ tMin, show a row error. Parametric and polar curves are drawn in the row colour and project through the View Projection, so they warp like every other curve.
+3D — Indexed sum/prod, inline diff, key points and geometry
+Files to create or edit:
+
+| File                                           | Change                                                                                                                                                |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| src/utils/mathGraphCore/rewrite.ts (new)       | Compile-time AST rewrites for indexed sum/prod and diff, run before inspectAst. Remove ArrayNode from the unsupported list only after these rewrites. |
+| src/utils/mathGraphCore/keypoints.ts (new)     | Pure key-point finder that returns KeyPoint[] in control coordinates.                                                                                 |
+| src/utils/mathGraphCore/geometry.ts (new)      | Parse %circ, %rect, %poly and point or polyline rows into control-space polylines and points.                                                         |
+| src/utils/catastropheEquationRenderer.ts       | Draw geometry and points, and draw key-point dots. Export hitTestGraphKeyPoint(...) for hover.                                                        |
+| src/components/WormholeTab.tsx                 | Hover tooltip for key points, and pointer dragging for draggable point rows.                                                                          |
+| src/components/CatastropheEquationsSection.tsx | Optional per-row toggle for key points (default on for explicit rows).                                                                                |
+
+Indexed sum and prod:
+
+| Syntax               | Meaning                                                                                        |
+| -------------------- | ---------------------------------------------------------------------------------------------- |
+| sum(k = 1, 10, expr) | Σ expr for k = 1..10, inclusive. Parsed as FunctionNode with an AssignmentNode first argument. |
+| prod(k = 1, 5, expr) | Π, inclusive                                                                                   |
+| sum(k=1,10)[expr]    | Optional Nivalis form; rewrite it to the comma form if easy, otherwise skip                    |
+| sum(1, 2, 3)         | Existing mathjs array sum keeps working                                                        |
+
+The index name is local and never becomes a slider. Bounds are rounded to integers. If the upper bound is below the lower bound, follow Nivalis: sum gives 0 and prod gives 1. Cap each sum or prod at 500 iterations, and cap nested totals at 2,000 evaluations per sample. Past the cap, the row shows "sum/prod iteration limit (500) exceeded". Evaluate with a loop in a compiled closure rather than unrolling, so large bounds cannot freeze the UI. Example: y = sum(k = 1, 9, sin((2k−1)x)/(2k−1)) draws a square-wave Fourier partial sum.
+Inline derivative:
+
+| Syntax           | Meaning                                                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------- |
+| diff(expr, x)    | Symbolic derivative from graphMath.derivative, substituted at compile time. y = diff(sin(x^2), x) plots 2x·cos(x²). |
+| diff(expr, x, 2) | Higher order, up to 5                                                                                               |
+| diff(x)[expr]    | Optional Nivalis form; accept it if the rewrite is simple                                                           |
+
+The second argument must be a symbol. If mathjs cannot differentiate the expression (for example it contains hash or mandel), show "Cannot differentiate this expression" on the row. Nested diff calls are allowed.
+Hoverable key points:
+export type KeyPointKind = 'root' | 'y-intercept' | 'extremum' | 'intersection';
+
+export interface KeyPoint {
+x: number;
+y: number;
+kind: KeyPointKind;
+rowIds: readonly string[];
+}
+
+export function findKeyPoints(
+rows: readonly { id: string; expr: CompiledGraphExpr }[],
+params: Readonly<Record<string, number>>,
+bounds: GraphBounds
+): KeyPoint[];
+Copy
+For explicit-y rows, scan the sampled strips for sign changes and refine each with bisection, then Newton. Find extrema where f′ changes sign, using diff or a central difference. Find the y-intercept at x = 0. For explicit-x rows, do the same with the axes swapped. Find intersections between two explicit-y rows from sign changes of f − g. Merge duplicates closer than about 1e-6 of the view span, and cap the result at 200 points per view. Draw small dots in the row colour with a light outline. On hover within about 8 px, show a label such as "root (−1.41, 0)" or "intersection y = sin(x), y = x/2". Skip key points for implicit, inequality, parametric and polar rows in Phase 3. Put the toggle and hover state in the UI layer only; keypoints.ts returns data.
+Geometry primitives. Nivalis writes %circ radius @ (cx, cy) and %rect (ax, ay), (bx, by). Accept those Nivalis forms as aliases, and use the call forms below as the primary syntax:
+
+| Row                        | Draws                                                                                                                                                                  |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| %circ(cx, cy, r)           | Circle outline, sampled as a 128-segment polyline in control space, so it becomes an ellipse or curve under the View Projection. %circle is an alias. %fcirc fills it. |
+| %rect(x, y, w, h)          | Rectangle from corner (x, y) with width w and height h. %rectangle is an alias. %frect fills it.                                                                       |
+| %poly(x1, y1, x2, y2, ...) | Closed polygon through the listed points. Needs at least 3 points; otherwise show a row error. %fpoly fills it.                                                        |
+| (px, py)                   | A single point. If px and py are plain symbol names, the point is draggable.                                                                                           |
+| (1, 1), (2, 2), (a, b)     | Polyline through the points, as in Nivalis                                                                                                                             |
+
+Detect geometry rows by a leading % before splitRelation, because mathjs cannot parse %circ. Every coordinate is an expression and can use sliders and definitions. Project all vertices and fill triangles through controlToScreenProjected, and skip points behind the horizon. To drag a point, convert the pointer with screenToControlProjected and write the new values into the matching mathParameters entries (px, py), so the sliders move with the point. Dragging changes the parameters globally, as moving a slider does.
+Rules and edge cases
+
+| Rule               | Detail                                                                                                                                                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Reserved symbols   | Add euler in 3A. t and theta are bound only inside parametric and polar rows; elsewhere t stays a free slider symbol. r is the polar lhs only when the rhs has no r and uses t or theta. Index names in sum/prod and parameters of user functions are local. |
+| No silent failures | Every parse, definition, range or cap problem sets CompiledGraphExpr.error, which the row already displays. Nothing falls back to 0.                                                                                                                         |
+| Cycles             | Definitions are sorted by dependency. Any cycle is reported with its path, and rows that depend on it do not draw.                                                                                                                                           |
+| Iteration caps     | sum/prod allow 500 iterations each and 2,000 nested evaluations per sample. mandel/julia allow at most 256 iterations.                                                                                                                                       |
+| mod sign           | Use floor-based mod, where the result takes the sign of the divisor, as in GLSL, razorgrid and mathjs. Do not use JS %, which takes the sign of the dividend.                                                                                                |
+| Private mathjs     | All overrides (numeric and/or/xor/not, aliases, helpers) are registered on the private graphMath instance only. Global mathjs behaviour elsewhere in the app is unchanged.                                                                                   |
+| Zero UI            | functions.ts, definitions.ts, parametric.ts, rewrite.ts, keypoints.ts and geometry.ts import only mathjs and sibling mathGraphCore files. All drawing, hover and drag handling lives in catastropheEquationRenderer.ts and the components.                   |
+| Cache              | Row cache keys must include tMin/tMax, and must change when any definition a row depends on changes. The simplest fix is to add a definitions fingerprint to the key.                                                                                        |
+| Movies and export  | Graph rows are drawn on the Catastrophe Lab overlay canvas. Check whether movie export and vectorLayerExport capture that canvas; if they do not, note it in the PR rather than expanding scope.                                                             |
+
+Acceptance checklist
+Status as of writing: nothing implemented yet.
+3A: ln, arcsin/arccos/arctan, Gamma, sgn, exp2, fact/ifact, choose, N/gausspdf, B and lg evaluate correctly
+3A: euler = 0.5772… is a constant and creates no slider
+3A: beta, erfc, sigmoid, softplus (stable for x > 15), fafact, rifact and numeric and/or/xor/not work
+3A: shader functions clamp, saturate, lerp/mix, step, smoothstep, fract/frac, mod (negative inputs), inverseLerp, remap, pingpong, quant, hash/hash2, radians, degrees, mandel and julia match GLSL/razorgrid results
+3A: functions.ts contains the future-idea comment for digamma, trigamma and polygamma, and they are not implemented
+3A: global mathjs is unchanged (matrix equations and View Projection behave as before)
+3B: x < 0 ? -x : x^2 and {x < 0: -x, x^2} plot; real chained relations are still rejected
+3B: f(x) = ..., g(x, y) = ... and a = 3 work across rows; cycles, reserved names, duplicates and wrong arity show row errors
+3C: (cos(t), sin(t)) draws a circle over t ∈ [0, 2π] by default, with editable t min and t max
+3C: r = 1 - cos(t) draws a cardioid with no r or t sliders
+3D: sum/prod with index ranges work, are capped, and keep array sum/prod working
+3D: y = diff(sin(x^2), x) plots the exact derivative; unsupported cases show a row error
+3D: roots, y-intercepts, extrema and intersections show as dots with hover labels
+3D: %circ, %rect, %poly and point/polyline rows draw and warp with the View Projection; symbol points can be dragged
+mathGraphCore/ still has no React, DOM, Canvas or app imports
+Existing Phase 1 and 2 tests still pass; new tests cover 3A–3D
+npm run lint and npm test pass

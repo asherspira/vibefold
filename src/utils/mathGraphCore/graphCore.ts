@@ -1,15 +1,37 @@
 /**
  * Pure, framework-agnostic mathematical graphing core for explicit 2D curves
  * (`y = f(x)`, bare `f(x)`, `x = g(y)`), implicit equations (`F(x, y) = 0`),
- * and 2D inequalities (`<`, `<=`, `>`, `>=`, including Unicode `≤` and `≥`).
+ * 2D inequalities (`<`, `<=`, `>`, `>=`, including Unicode `≤` and `≥`),
+ * piecewise expressions (ternaries & Nivalis `{...}` sugar), and user-defined
+ * functions/constants (`f(x) = ...`, `g(x, y) = ...`, `a = 3`).
  *
- * Intentionally depends ONLY on `mathjs` — zero React, DOM, Canvas, or
- * application-specific imports so it can be extracted into a shared library.
+ * Intentionally depends ONLY on `mathjs` and sibling `mathGraphCore` files —
+ * zero React, DOM, Canvas, or application-specific imports so it can be
+ * extracted into a shared library.
  */
 
-import { parse, type EvalFunction, type MathNode } from 'mathjs';
+import { all, create, type EvalFunction, type MathNode } from 'mathjs';
+import { GRAPH_CONSTANTS, GRAPH_FUNCTIONS } from './functions.ts';
+import {
+  detectDefinitionHeader,
+  resolveDefinitions,
+  type DefinitionCandidate,
+  type GraphDefinition,
+  type GraphScope,
+  type ResolvedDefinitions,
+} from './definitions.ts';
 
-export type GraphPlotKind = 'explicit-y' | 'explicit-x' | 'implicit' | 'inequality';
+export type { GraphDefinition, GraphScope };
+
+const graphMath = create(all, {});
+graphMath.import(GRAPH_FUNCTIONS, { override: true });
+
+export type GraphPlotKind =
+  | 'explicit-y'
+  | 'explicit-x'
+  | 'implicit'
+  | 'inequality'
+  | 'definition';
 export type InequalityOp = '<' | '<=' | '>' | '>=';
 
 export interface GraphExpression {
@@ -53,6 +75,7 @@ const RESERVED_SYMBOLS = new Set<string>([
   'E',
   'tau',
   'phi',
+  'euler',
   'i',
   'Infinity',
   'NaN',
@@ -67,6 +90,7 @@ const BUILTIN_CONSTANTS: Readonly<Record<string, number>> = {
   E: Math.E,
   tau: Math.PI * 2,
   phi: 1.618033988749895,
+  ...GRAPH_CONSTANTS,
 };
 
 const UNSUPPORTED_NODE_TYPES = new Set<string>([
@@ -78,9 +102,21 @@ const UNSUPPORTED_NODE_TYPES = new Set<string>([
   'RangeNode',
 ]);
 
-function makeErrorExpr(error: string | null): CompiledGraphExpr {
+const graphMathRecord = graphMath as unknown as Record<string, unknown>;
+
+function isReservedDefinitionName(name: string): boolean {
+  if (RESERVED_SYMBOLS.has(name)) return true;
+  if (Object.prototype.hasOwnProperty.call(GRAPH_FUNCTIONS, name)) return true;
+  const val = graphMathRecord[name];
+  return typeof val === 'function' || typeof val === 'number';
+}
+
+function makeErrorExpr(
+  error: string | null,
+  kind: GraphPlotKind | null = null
+): CompiledGraphExpr {
   return {
-    kind: null,
+    kind,
     op: null,
     symbols: [],
     error,
@@ -95,7 +131,64 @@ interface ParsedRelation {
   error: string | null;
 }
 
-const RELATION_OP_REGEX = /<=|>=|!=|==|[<>=]/g;
+interface DepthZeroScan {
+  relations: { op: string; index: number }[];
+  hasQuestion: boolean;
+}
+
+function scanDepthZeroTokens(src: string): DepthZeroScan {
+  const relations: { op: string; index: number }[] = [];
+  let hasQuestion = false;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth++;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth--;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      continue;
+    }
+    if (parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) continue;
+
+    if (ch === '?') {
+      hasQuestion = true;
+      continue;
+    }
+
+    const two = src.slice(i, i + 2);
+    if (two === '<=' || two === '>=' || two === '!=' || two === '==') {
+      relations.push({ op: two, index: i });
+      i++;
+      continue;
+    }
+    if (ch === '<' || ch === '>' || ch === '=') {
+      relations.push({ op: ch, index: i });
+    }
+  }
+
+  return { relations, hasQuestion };
+}
 
 function splitRelation(source: string): ParsedRelation {
   const trimmed = source.trim();
@@ -106,12 +199,58 @@ function splitRelation(source: string): ParsedRelation {
   // Normalise Unicode inequality operators ≤ and ≥
   const normalized = trimmed.replace(/≤/g, '<=').replace(/≥/g, '>=');
 
-  const matches = Array.from(normalized.matchAll(RELATION_OP_REGEX));
-  if (matches.length === 0) {
+  const scan = scanDepthZeroTokens(normalized);
+
+  if (scan.hasQuestion) {
+    // Expressions with top-level ternary `? :` may contain comparison operators
+    // (`<`, `<=`, `>`, `>=`, `==`, `!=`) inside ternary conditions/branches.
+    // A single `=` at depth 0 is still the top-level row equation separator.
+    const eqMatches = scan.relations.filter((r) => r.op === '=');
+    if (eqMatches.length > 1) {
+      return {
+        op: null,
+        lhs: null,
+        rhs: '',
+        error: 'Chained or mixed relations are not supported',
+      };
+    }
+
+    if (eqMatches.length === 1) {
+      const idx = eqMatches[0].index;
+      const lhs = normalized.slice(0, idx).trim();
+      const rhs = normalized.slice(idx + 1).trim();
+      if (!lhs) {
+        return { op: null, lhs: null, rhs: '', error: 'Missing expression before =' };
+      }
+      if (!rhs) {
+        return { op: null, lhs: null, rhs: '', error: 'Missing expression after =' };
+      }
+      // Reject stray non-ternary relational operators on a side that has no `?`
+      const lhsScan = scanDepthZeroTokens(lhs);
+      const rhsScan = scanDepthZeroTokens(rhs);
+      if (
+        (!lhsScan.hasQuestion && lhsScan.relations.length > 0) ||
+        (!rhsScan.hasQuestion && rhsScan.relations.length > 0)
+      ) {
+        return {
+          op: null,
+          lhs: null,
+          rhs: '',
+          error: 'Chained or mixed relations are not supported',
+        };
+      }
+      return { op: '=', lhs, rhs, error: null };
+    }
+
+    // No top-level `=`: bare ternary expression (e.g. `x < 0 ? -x : x^2`)
     return { op: '=', lhs: null, rhs: normalized, error: null };
   }
 
-  if (matches.length > 1) {
+  if (scan.relations.length === 0) {
+    return { op: '=', lhs: null, rhs: normalized, error: null };
+  }
+
+  if (scan.relations.length > 1) {
     return {
       op: null,
       lhs: null,
@@ -120,8 +259,8 @@ function splitRelation(source: string): ParsedRelation {
     };
   }
 
-  const match = matches[0];
-  const rawOp = match[0];
+  const match = scan.relations[0];
+  const rawOp = match.op;
   if (rawOp === '!=' || rawOp === '==') {
     return {
       op: null,
@@ -132,7 +271,7 @@ function splitRelation(source: string): ParsedRelation {
   }
 
   const op = rawOp as '=' | InequalityOp;
-  const idx = match.index ?? 0;
+  const idx = match.index;
   const lhs = normalized.slice(0, idx).trim();
   const rhs = normalized.slice(idx + rawOp.length).trim();
 
@@ -144,6 +283,163 @@ function splitRelation(source: string): ParsedRelation {
   }
 
   return { op, lhs, rhs, error: null };
+}
+
+/**
+ * Rewrites Nivalis-style piecewise groups `{cond1: val1, cond2: val2, fallback}`
+ * into nested ternary expressions before mathjs parsing.
+ * When no unconditional else branch is provided, the default branch is `NaN`,
+ * which cleanly breaks curve strips outside defined regions.
+ */
+function rewritePiecewiseBraces(src: string): { text: string; error: string | null } {
+  if (!src.includes('{') && !src.includes('}')) {
+    return { text: src, error: null };
+  }
+
+  let out = '';
+  let i = 0;
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '}') {
+      return { text: '', error: 'Unmatched closing brace in piecewise expression' };
+    }
+    if (ch !== '{') {
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // Find matching '}' tracking nested braces
+    let depth = 1;
+    let j = i + 1;
+    while (j < src.length && depth > 0) {
+      if (src[j] === '{') depth++;
+      else if (src[j] === '}') depth--;
+      j++;
+    }
+    if (depth !== 0) {
+      return { text: '', error: 'Unmatched opening brace in piecewise expression' };
+    }
+
+    const inner = src.slice(i + 1, j - 1).trim();
+    if (!inner) {
+      return { text: '', error: 'Empty piecewise expression' };
+    }
+
+    // Split inner on top-level commas
+    const entries: string[] = [];
+    let pDepth = 0;
+    let bDepth = 0;
+    let cDepth = 0;
+    let start = 0;
+    for (let k = 0; k < inner.length; k++) {
+      const c = inner[k];
+      if (c === '(') pDepth++;
+      else if (c === ')') pDepth = Math.max(0, pDepth - 1);
+      else if (c === '[') bDepth++;
+      else if (c === ']') bDepth = Math.max(0, bDepth - 1);
+      else if (c === '{') cDepth++;
+      else if (c === '}') cDepth = Math.max(0, cDepth - 1);
+      else if (c === ',' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+        entries.push(inner.slice(start, k).trim());
+        start = k + 1;
+      }
+    }
+    entries.push(inner.slice(start).trim());
+
+    const branches: { cond: string | null; val: string }[] = [];
+    for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+      const rawEntry = entries[eIdx];
+      if (!rawEntry) {
+        return { text: '', error: 'Invalid piecewise branch' };
+      }
+
+      // Find top-level ':' outside (), [], {} and not paired with an inner '?'
+      let epDepth = 0;
+      let ebDepth = 0;
+      let ecDepth = 0;
+      let ternaryDepth = 0;
+      let colonIdx = -1;
+      for (let k = 0; k < rawEntry.length; k++) {
+        const c = rawEntry[k];
+        if (c === '(') epDepth++;
+        else if (c === ')') epDepth = Math.max(0, epDepth - 1);
+        else if (c === '[') ebDepth++;
+        else if (c === ']') ebDepth = Math.max(0, ebDepth - 1);
+        else if (c === '{') ecDepth++;
+        else if (c === '}') ecDepth = Math.max(0, ecDepth - 1);
+        else if (epDepth === 0 && ebDepth === 0 && ecDepth === 0) {
+          if (c === '?') {
+            ternaryDepth++;
+          } else if (c === ':') {
+            if (ternaryDepth > 0) {
+              ternaryDepth--;
+            } else {
+              colonIdx = k;
+              break;
+            }
+          }
+        }
+      }
+
+      if (colonIdx !== -1) {
+        const condRaw = rawEntry.slice(0, colonIdx).trim();
+        const valRaw = rawEntry.slice(colonIdx + 1).trim();
+        if (!condRaw || !valRaw) {
+          return { text: '', error: 'Invalid piecewise branch' };
+        }
+        const condRewritten = rewritePiecewiseBraces(condRaw);
+        if (condRewritten.error !== null) return condRewritten;
+        const valRewritten = rewritePiecewiseBraces(valRaw);
+        if (valRewritten.error !== null) return valRewritten;
+        branches.push({ cond: condRewritten.text, val: valRewritten.text });
+      } else {
+        if (eIdx !== entries.length - 1) {
+          return { text: '', error: 'Piecewise else branch must be last' };
+        }
+        const valRewritten = rewritePiecewiseBraces(rawEntry);
+        if (valRewritten.error !== null) return valRewritten;
+        branches.push({ cond: null, val: valRewritten.text });
+      }
+    }
+
+    let acc: string;
+    let lastCondIdx: number;
+    const lastBranch = branches[branches.length - 1];
+    if (lastBranch.cond === null) {
+      acc = `(${lastBranch.val})`;
+      lastCondIdx = branches.length - 2;
+    } else {
+      acc = 'NaN';
+      lastCondIdx = branches.length - 1;
+    }
+
+    for (let b = lastCondIdx; b >= 0; b--) {
+      const br = branches[b];
+      acc = `((${br.cond}) ? (${br.val}) : ${acc})`;
+    }
+
+    out += `(${acc})`;
+    i = j;
+  }
+
+  return { text: out, error: null };
+}
+
+function parseWithPiecewise(src: string): { ast: MathNode | null; error: string | null } {
+  const rewritten = rewritePiecewiseBraces(src);
+  if (rewritten.error !== null) {
+    return { ast: null, error: rewritten.error };
+  }
+  try {
+    return { ast: graphMath.parse(rewritten.text), error: null };
+  } catch (err) {
+    return {
+      ast: null,
+      error: err instanceof Error ? err.message : 'Invalid expression',
+    };
+  }
 }
 
 function coerceRealNumber(v: unknown): number {
@@ -176,6 +472,7 @@ function isNumericOrComplexValue(v: unknown): boolean {
 
 interface AstInspection {
   symbols: string[];
+  calledFunctions: string[];
   usesX: boolean;
   usesY: boolean;
   unsupported: boolean;
@@ -183,6 +480,7 @@ interface AstInspection {
 
 function inspectAst(node: MathNode): AstInspection {
   const found = new Set<string>();
+  const calledFns = new Set<string>();
   let usesX = false;
   let usesY = false;
   let unsupported = false;
@@ -199,9 +497,13 @@ function inspectAst(node: MathNode): AstInspection {
     }
     const anyParent = parent as unknown as { isFunctionNode?: boolean; fn?: unknown } | null;
     if (!anyChild.isSymbolNode || typeof anyChild.name !== 'string') return;
-    if (anyParent && anyParent.isFunctionNode && anyParent.fn === child) return;
 
     const name = anyChild.name;
+    if (anyParent && anyParent.isFunctionNode && anyParent.fn === child) {
+      calledFns.add(name);
+      return;
+    }
+
     if (name === 'x') {
       usesX = true;
       return;
@@ -216,6 +518,7 @@ function inspectAst(node: MathNode): AstInspection {
 
   return {
     symbols: Array.from(found).sort(),
+    calledFunctions: Array.from(calledFns).sort(),
     usesX,
     usesY,
     unsupported,
@@ -224,7 +527,7 @@ function inspectAst(node: MathNode): AstInspection {
 
 function compileAndProbe(
   ast: MathNode,
-  probeScope: Record<string, number>
+  probeScope: Record<string, unknown>
 ): { compiled: EvalFunction | null; error: string | null } {
   let compiled: EvalFunction;
   try {
@@ -251,61 +554,245 @@ function compileAndProbe(
   return { compiled, error: null };
 }
 
-export const mathjsEvaluator: MathEvaluator = {
-  compile(source: string): CompiledGraphExpr {
-    const rel = splitRelation(source);
+function resolveRowSymbols(
+  rawSymbols: readonly string[],
+  calledFunctions: readonly string[],
+  resolvedDefs: ResolvedDefinitions
+): { symbols: string[]; unavailableName: string | null } {
+  for (let i = 0; i < rawSymbols.length; i++) {
+    if (resolvedDefs.failedNames.has(rawSymbols[i])) {
+      return { symbols: [], unavailableName: rawSymbols[i] };
+    }
+  }
+  for (let i = 0; i < calledFunctions.length; i++) {
+    if (resolvedDefs.failedNames.has(calledFunctions[i])) {
+      return { symbols: [], unavailableName: calledFunctions[i] };
+    }
+  }
+
+  const expanded = new Set<string>();
+  for (let i = 0; i < rawSymbols.length; i++) {
+    const sym = rawSymbols[i];
+    if (resolvedDefs.definedNames.has(sym)) {
+      const deps = resolvedDefs.expandedSymbolsByName.get(sym);
+      if (deps) {
+        for (let k = 0; k < deps.length; k++) expanded.add(deps[k]);
+      }
+    } else {
+      expanded.add(sym);
+    }
+  }
+  for (let i = 0; i < calledFunctions.length; i++) {
+    const fnName = calledFunctions[i];
+    if (resolvedDefs.definedNames.has(fnName)) {
+      const deps = resolvedDefs.expandedSymbolsByName.get(fnName);
+      if (deps) {
+        for (let k = 0; k < deps.length; k++) expanded.add(deps[k]);
+      }
+    }
+  }
+
+  return {
+    symbols: Array.from(expanded).sort(),
+    unavailableName: null,
+  };
+}
+
+interface PreclassifiedRow {
+  id: string;
+  rel: ParsedRelation;
+  isDefinitionRow: boolean;
+  headerError?: string;
+}
+
+/**
+ * Compiles all rows in a graph expression list together so user-defined
+ * functions (`f(x) = ...`, `g(x, y) = ...`) and named constants (`a = 3`)
+ * are visible to both earlier and later rows.
+ */
+export function compileGraphList(
+  rows: readonly Pick<GraphExpression, 'id' | 'source'>[]
+): Map<string, CompiledGraphExpr> {
+  const result = new Map<string, CompiledGraphExpr>();
+  if (rows.length === 0) return result;
+
+  const preclassified: PreclassifiedRow[] = [];
+  const defCandidates: DefinitionCandidate[] = [];
+
+  // Phase 1: Split relations and detect definition rows
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const rel = splitRelation(row.source);
+
+    if (rel.error !== null || rel.op === null || rel.op !== '=' || rel.lhs === null) {
+      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      continue;
+    }
+
+    const header = detectDefinitionHeader(rel.lhs);
+    if (header === null) {
+      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      continue;
+    }
+
+    if ('error' in header) {
+      preclassified.push({
+        id: row.id,
+        rel,
+        isDefinitionRow: true,
+        headerError: header.error,
+      });
+      continue;
+    }
+
+    if (header.isFunction) {
+      defCandidates.push({
+        rowId: row.id,
+        name: header.name,
+        params: header.params,
+        isFunction: true,
+        body: rel.rhs,
+      });
+      preclassified.push({ id: row.id, rel, isDefinitionRow: true });
+      continue;
+    }
+
+    // Single-identifier LHS with '=': distinguish explicit curves (`y = ...`, `x = g(y)`)
+    // and implicit equations (`a = x^2 + y^2`) from named constant definitions (`a = 3`, `pi = 3`, `x = 2`).
+    if (header.name === 'y') {
+      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      continue;
+    }
+
+    const rhsParsed = parseWithPiecewise(rel.rhs);
+    if (rhsParsed.error === null && rhsParsed.ast) {
+      const rhsInfo = inspectAst(rhsParsed.ast);
+      if (rhsInfo.usesX || rhsInfo.usesY) {
+        // RHS references x or y (e.g. `x = y^2`, `x = x^2`, `a = x^2 + y^2`) -> plotted equation
+        preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+        continue;
+      }
+    } else if (header.name === 'x') {
+      // Malformed RHS on `x = ...` (e.g. `x = sqrt(`) -> report parse error as explicit/plotted row
+      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      continue;
+    }
+
+    // Constant assignment (e.g. `a = 3`, `b = a + 1`, `pi = 3`, `euler = 1`, `x = 2`)
+    defCandidates.push({
+      rowId: row.id,
+      name: header.name,
+      params: [],
+      isFunction: false,
+      body: rel.rhs,
+    });
+    preclassified.push({ id: row.id, rel, isDefinitionRow: true });
+  }
+
+  // Phase 2: Resolve all definitions in topological order
+  const resolvedDefs = resolveDefinitions(defCandidates, {
+    parseExpr: parseWithPiecewise,
+    inspectAst,
+    isReservedName: isReservedDefinitionName,
+    builtinConstants: BUILTIN_CONSTANTS,
+    coerceReal: coerceRealNumber,
+    isNumericOrComplex: isNumericOrComplexValue,
+  });
+
+  // Phase 3: Build CompiledGraphExpr for every row
+  for (let i = 0; i < preclassified.length; i++) {
+    const item = preclassified[i];
+    const { id, rel, isDefinitionRow, headerError } = item;
+
+    if (isDefinitionRow) {
+      if (headerError) {
+        result.set(id, makeErrorExpr(headerError, null));
+        continue;
+      }
+      const defErr = resolvedDefs.errorsByRowId.get(id) ?? null;
+      if (defErr !== null) {
+        result.set(id, makeErrorExpr(defErr, null));
+        continue;
+      }
+      const defSyms = resolvedDefs.expandedSymbolsByRowId.get(id) ?? [];
+      result.set(id, {
+        kind: 'definition',
+        op: '=',
+        symbols: defSyms,
+        error: null,
+        evaluate: () => NaN,
+      });
+      continue;
+    }
+
     if (rel.error !== null || rel.op === null) {
-      return makeErrorExpr(rel.error);
+      result.set(id, makeErrorExpr(rel.error));
+      continue;
     }
 
-    let rhsAst: MathNode;
-    try {
-      rhsAst = parse(rel.rhs);
-    } catch (err) {
-      return makeErrorExpr(err instanceof Error ? err.message : 'Invalid expression');
+    const rhsParsed = parseWithPiecewise(rel.rhs);
+    if (rhsParsed.error !== null || !rhsParsed.ast) {
+      result.set(id, makeErrorExpr(rhsParsed.error));
+      continue;
     }
-
+    const rhsAst = rhsParsed.ast;
     const rhsInfo = inspectAst(rhsAst);
     if (rhsInfo.unsupported) {
-      return makeErrorExpr('Unsupported expression form');
+      result.set(id, makeErrorExpr('Unsupported expression form'));
+      continue;
     }
 
-    // Bare expression (no relational operator): explicit-y f(x)
+    // Bare expression (no top-level relational operator): explicit-y f(x)
     if (rel.lhs === null) {
       if (rhsInfo.usesY) {
-        return makeErrorExpr('Use = or an inequality for expressions with y');
+        result.set(id, makeErrorExpr('Use = or an inequality for expressions with y'));
+        continue;
       }
 
-      const symbols = rhsInfo.symbols;
-      const probeScope: Record<string, number> = {
+      const symRes = resolveRowSymbols(
+        rhsInfo.symbols,
+        rhsInfo.calledFunctions,
+        resolvedDefs
+      );
+      if (symRes.unavailableName !== null) {
+        result.set(id, makeErrorExpr(`'${symRes.unavailableName}' is not available`));
+        continue;
+      }
+      const symbols = symRes.symbols;
+
+      const probeVars: Record<string, number> = { x: 1, y: 1 };
+      for (let k = 0; k < symbols.length; k++) probeVars[symbols[k]] = 1;
+      resolvedDefs.setActiveVars(probeVars);
+
+      const probeScope: Record<string, unknown> = {
         ...BUILTIN_CONSTANTS,
         x: 1,
         y: 1,
       };
-      for (let k = 0; k < symbols.length; k++) {
-        probeScope[symbols[k]] = 1;
-      }
+      for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
+      resolvedDefs.applyLiveScope(probeVars, probeScope);
 
       const { compiled, error } = compileAndProbe(rhsAst, probeScope);
       if (error !== null || !compiled) {
-        return makeErrorExpr(error);
+        result.set(id, makeErrorExpr(error));
+        continue;
       }
 
-      const evalScope: Record<string, number> = {
+      const evalScope: Record<string, unknown> = {
         ...BUILTIN_CONSTANTS,
         x: NaN,
         y: NaN,
       };
-      for (let k = 0; k < symbols.length; k++) {
-        evalScope[symbols[k]] = 0;
-      }
+      for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
+      resolvedDefs.applyLiveScope({}, evalScope);
 
-      return {
+      result.set(id, {
         kind: 'explicit-y',
         op: '=',
         symbols,
         error: null,
         evaluate(vars: Readonly<Record<string, number>>): number {
+          resolvedDefs.setActiveVars(vars);
           evalScope.x = vars.x ?? NaN;
           evalScope.y = vars.y ?? NaN;
           for (let k = 0; k < symbols.length; k++) {
@@ -313,26 +800,28 @@ export const mathjsEvaluator: MathEvaluator = {
             const val = vars[name];
             evalScope[name] = typeof val === 'number' ? val : 0;
           }
+          resolvedDefs.applyLiveScope(vars, evalScope);
           try {
             return coerceRealNumber(compiled.evaluate(evalScope));
           } catch {
             return NaN;
           }
         },
-      };
+      });
+      continue;
     }
 
     // Two-sided relation: parse and inspect LHS as well
-    let lhsAst: MathNode;
-    try {
-      lhsAst = parse(rel.lhs);
-    } catch (err) {
-      return makeErrorExpr(err instanceof Error ? err.message : 'Invalid expression');
+    const lhsParsed = parseWithPiecewise(rel.lhs);
+    if (lhsParsed.error !== null || !lhsParsed.ast) {
+      result.set(id, makeErrorExpr(lhsParsed.error));
+      continue;
     }
-
+    const lhsAst = lhsParsed.ast;
     const lhsInfo = inspectAst(lhsAst);
     if (lhsInfo.unsupported) {
-      return makeErrorExpr('Unsupported expression form');
+      result.set(id, makeErrorExpr('Unsupported expression form'));
+      continue;
     }
 
     // Fast explicit path for y = f(x) (no y on RHS) and x = g(y) (no x on RHS)
@@ -340,37 +829,51 @@ export const mathjsEvaluator: MathEvaluator = {
     const isExplicitX = rel.op === '=' && rel.lhs === 'x' && !rhsInfo.usesX;
 
     if (isExplicitY || isExplicitX) {
-      const symbols = rhsInfo.symbols;
-      const probeScope: Record<string, number> = {
+      const symRes = resolveRowSymbols(
+        rhsInfo.symbols,
+        rhsInfo.calledFunctions,
+        resolvedDefs
+      );
+      if (symRes.unavailableName !== null) {
+        result.set(id, makeErrorExpr(`'${symRes.unavailableName}' is not available`));
+        continue;
+      }
+      const symbols = symRes.symbols;
+
+      const probeVars: Record<string, number> = { x: 1, y: 1 };
+      for (let k = 0; k < symbols.length; k++) probeVars[symbols[k]] = 1;
+      resolvedDefs.setActiveVars(probeVars);
+
+      const probeScope: Record<string, unknown> = {
         ...BUILTIN_CONSTANTS,
         x: 1,
         y: 1,
       };
-      for (let k = 0; k < symbols.length; k++) {
-        probeScope[symbols[k]] = 1;
-      }
+      for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
+      resolvedDefs.applyLiveScope(probeVars, probeScope);
 
       const { compiled, error } = compileAndProbe(rhsAst, probeScope);
       if (error !== null || !compiled) {
-        return makeErrorExpr(error);
+        result.set(id, makeErrorExpr(error));
+        continue;
       }
 
-      const evalScope: Record<string, number> = {
+      const evalScope: Record<string, unknown> = {
         ...BUILTIN_CONSTANTS,
         x: NaN,
         y: NaN,
       };
-      for (let k = 0; k < symbols.length; k++) {
-        evalScope[symbols[k]] = 0;
-      }
+      for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
+      resolvedDefs.applyLiveScope({}, evalScope);
 
       const kind: GraphPlotKind = isExplicitY ? 'explicit-y' : 'explicit-x';
-      return {
+      result.set(id, {
         kind,
         op: '=',
         symbols,
         error: null,
         evaluate(vars: Readonly<Record<string, number>>): number {
+          resolvedDefs.setActiveVars(vars);
           evalScope.x = vars.x ?? NaN;
           evalScope.y = vars.y ?? NaN;
           for (let k = 0; k < symbols.length; k++) {
@@ -378,61 +881,73 @@ export const mathjsEvaluator: MathEvaluator = {
             const val = vars[name];
             evalScope[name] = typeof val === 'number' ? val : 0;
           }
+          resolvedDefs.applyLiveScope(vars, evalScope);
           try {
             return coerceRealNumber(compiled.evaluate(evalScope));
           } catch {
             return NaN;
           }
         },
-      };
+      });
+      continue;
     }
 
     // Implicit equation (lhs = rhs) or 2D inequality (lhs < / <= / > / >= rhs)
     // Sign convention: F(x, y) = lhs - rhs
-    const mergedSet = new Set<string>(lhsInfo.symbols);
-    for (let k = 0; k < rhsInfo.symbols.length; k++) {
-      mergedSet.add(rhsInfo.symbols[k]);
+    const mergedRawSyms = Array.from(new Set<string>([...lhsInfo.symbols, ...rhsInfo.symbols]));
+    const mergedCalledFns = Array.from(
+      new Set<string>([...lhsInfo.calledFunctions, ...rhsInfo.calledFunctions])
+    );
+    const symRes = resolveRowSymbols(mergedRawSyms, mergedCalledFns, resolvedDefs);
+    if (symRes.unavailableName !== null) {
+      result.set(id, makeErrorExpr(`'${symRes.unavailableName}' is not available`));
+      continue;
     }
-    const symbols = Array.from(mergedSet).sort();
+    const symbols = symRes.symbols;
 
-    const probeScope: Record<string, number> = {
+    const probeVars: Record<string, number> = { x: 1, y: 1 };
+    for (let k = 0; k < symbols.length; k++) probeVars[symbols[k]] = 1;
+    resolvedDefs.setActiveVars(probeVars);
+
+    const probeScope: Record<string, unknown> = {
       ...BUILTIN_CONSTANTS,
       x: 1,
       y: 1,
     };
-    for (let k = 0; k < symbols.length; k++) {
-      probeScope[symbols[k]] = 1;
-    }
+    for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
+    resolvedDefs.applyLiveScope(probeVars, probeScope);
 
     const lhsRes = compileAndProbe(lhsAst, probeScope);
     if (lhsRes.error !== null || !lhsRes.compiled) {
-      return makeErrorExpr(lhsRes.error);
+      result.set(id, makeErrorExpr(lhsRes.error));
+      continue;
     }
     const rhsRes = compileAndProbe(rhsAst, probeScope);
     if (rhsRes.error !== null || !rhsRes.compiled) {
-      return makeErrorExpr(rhsRes.error);
+      result.set(id, makeErrorExpr(rhsRes.error));
+      continue;
     }
 
     const lhsCompiled = lhsRes.compiled;
     const rhsCompiled = rhsRes.compiled;
 
-    const evalScope: Record<string, number> = {
+    const evalScope: Record<string, unknown> = {
       ...BUILTIN_CONSTANTS,
       x: NaN,
       y: NaN,
     };
-    for (let k = 0; k < symbols.length; k++) {
-      evalScope[symbols[k]] = 0;
-    }
+    for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
+    resolvedDefs.applyLiveScope({}, evalScope);
 
     const kind: GraphPlotKind = rel.op === '=' ? 'implicit' : 'inequality';
     const op = rel.op;
-    return {
+    result.set(id, {
       kind,
       op,
       symbols,
       error: null,
       evaluate(vars: Readonly<Record<string, number>>): number {
+        resolvedDefs.setActiveVars(vars);
         evalScope.x = vars.x ?? NaN;
         evalScope.y = vars.y ?? NaN;
         for (let k = 0; k < symbols.length; k++) {
@@ -440,6 +955,7 @@ export const mathjsEvaluator: MathEvaluator = {
           const val = vars[name];
           evalScope[name] = typeof val === 'number' ? val : 0;
         }
+        resolvedDefs.applyLiveScope(vars, evalScope);
         try {
           const lv = coerceRealNumber(lhsCompiled.evaluate(evalScope));
           if (!Number.isFinite(lv)) return NaN;
@@ -451,7 +967,18 @@ export const mathjsEvaluator: MathEvaluator = {
           return NaN;
         }
       },
-    };
+    });
+  }
+
+  return result;
+}
+
+export const mathjsEvaluator: MathEvaluator = {
+  compile(source: string): CompiledGraphExpr {
+    return (
+      compileGraphList([{ id: '_single', source }]).get('_single') ??
+      makeErrorExpr(null)
+    );
   },
 };
 

@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Library,
   MapPin,
   Pause,
   Play,
@@ -39,6 +40,7 @@ import type {
   CompiledGraphExpr,
   GraphExpression,
 } from '../utils/mathGraphCore/graphCore';
+import type { PresetObjectTypeId } from '../utils/catastrophePresetLibrary';
 
 interface Matrix3x3GridEditorProps {
   matrix: Matrix3x3Exprs;
@@ -141,6 +143,8 @@ export interface CatastropheEquationsSectionProps {
   graphExpressions: readonly GraphExpression[];
   compiledGraphExpressions: ReadonlyMap<string, CompiledGraphExpr>;
   onAddGraphExpression: () => void;
+  presetLibraryOpen?: boolean;
+  onOpenPresetLibrary: (objectType: PresetObjectTypeId) => void;
   onUpdateGraphExpression: (id: string, patch: Partial<GraphExpression>) => void;
   onDeleteGraphExpression: (id: string) => void;
 }
@@ -169,6 +173,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   graphExpressions,
   compiledGraphExpressions,
   onAddGraphExpression,
+  presetLibraryOpen = false,
+  onOpenPresetLibrary,
   onUpdateGraphExpression,
   onDeleteGraphExpression,
 }) => {
@@ -981,9 +987,22 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
             </span>
             <button
               type="button"
+              onClick={() => onOpenPresetLibrary('graph-expressions')}
+              className={`flex items-center gap-0.5 whitespace-nowrap rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                presetLibraryOpen
+                  ? 'border-cyan-400/90 bg-cyan-950/60 text-cyan-100'
+                  : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+              }`}
+              title="Open the Preset Library popup with categorized equations and live preview"
+            >
+              <Library className="h-2.5 w-2.5 shrink-0" />
+              <span>Presets</span>
+            </button>
+            <button
+              type="button"
               onClick={onAddGraphExpression}
               className="flex items-center gap-0.5 whitespace-nowrap rounded border border-cyan-500/60 bg-cyan-950/50 px-1.5 py-0.5 text-[9.5px] font-medium text-cyan-100 transition hover:border-cyan-400"
-              title="Add a new explicit graph expression row (y = f(x), f(x), or x = g(y))"
+              title="Add a new graph expression row (explicit, implicit, inequality, or piecewise)"
             >
               <Plus className="h-2.5 w-2.5 shrink-0" />
               <span>Add</span>
@@ -995,16 +1014,15 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
           <div className="flex flex-col gap-1.5">
             {graphExpressions.length === 0 ? (
               <div className="rounded border border-slate-800/80 bg-slate-950/40 px-2.5 py-2 text-[10px] leading-relaxed text-slate-400">
-                No graph curves yet. Click <span className="font-medium text-cyan-300">Add</span> to plot{' '}
-                <span className="font-mono text-slate-200">y = sin(a x)</span>,{' '}
-                <span className="font-mono text-slate-200">x^2</span>, or{' '}
-                <span className="font-mono text-slate-200">x = y^2</span> with shared parameter sliders.
+                No graph curves yet. Click <span className="font-medium text-cyan-300">Add</span> or open{' '}
+                <span className="font-medium text-slate-200">Presets</span> to browse categorized formulas with a live preview.
               </div>
             ) : (
               <div className="flex flex-col gap-1">
                 {graphExpressions.map((expr, idx) => {
                   const compiled = compiledGraphExpressions.get(expr.id);
                   const rowError = compiled?.error ?? null;
+                  const isDefinition = compiled?.kind === 'definition';
                   return (
                     <div
                       key={expr.id}
@@ -1015,17 +1033,26 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                       }`}
                     >
                       <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleCycleGraphColor(expr)}
-                          title="Click to cycle curve color"
-                          aria-label={`Change color for expression ${idx + 1}`}
-                          className="h-3.5 w-3.5 shrink-0 rounded-sm border border-white/25 transition hover:scale-110"
-                          style={{
-                            backgroundColor: expr.color,
-                            opacity: expr.visible ? 1 : 0.35,
-                          }}
-                        />
+                        {isDefinition ? (
+                          <span
+                            title="Definition row (draws no curve; available to all other rows)"
+                            className="shrink-0 rounded-sm border border-amber-500/40 bg-amber-950/40 px-1 py-0.5 font-mono text-[8.5px] font-semibold leading-none uppercase tracking-wider text-amber-300/90 select-none"
+                          >
+                            def
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleCycleGraphColor(expr)}
+                            title="Click to cycle curve color"
+                            aria-label={`Change color for expression ${idx + 1}`}
+                            className="h-3.5 w-3.5 shrink-0 rounded-sm border border-white/25 transition hover:scale-110"
+                            style={{
+                              backgroundColor: expr.color,
+                              opacity: expr.visible ? 1 : 0.35,
+                            }}
+                          />
+                        )}
 
                         <input
                           type="text"

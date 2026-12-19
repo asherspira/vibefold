@@ -31,6 +31,7 @@ import {
   type CatastropheLayersState,
 } from './CatastrophePanel';
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
+import { CatastrophePresetLibraryModal } from './CatastrophePresetLibraryModal';
 import { MathTelemetryHud } from './MathTelemetryHud';
 import {
   WORMHOLE_SHAPES,
@@ -144,10 +145,12 @@ import {
   type EquationRenderCache,
 } from '../utils/catastropheEquationRenderer';
 import {
-  mathjsEvaluator,
+  compileGraphList,
   type CompiledGraphExpr,
   type GraphExpression,
 } from '../utils/mathGraphCore/graphCore';
+import { findGraphExpressionPreset } from '../utils/mathGraphCore/presets';
+import type { PresetObjectTypeId } from '../utils/catastrophePresetLibrary';
 import {
   DEFAULT_ISO_LAYER_VISIBILITY,
   ISO_GAP_CSS_PX,
@@ -601,6 +604,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     ...DEFAULT_CATASTROPHE_ARROWHEADS,
   }));
   const [catastropheSpreadsheetOpen, setCatastropheSpreadsheetOpen] = useState<boolean>(false);
+  const [presetLibraryTab, setPresetLibraryTab] = useState<PresetObjectTypeId | null>(null);
   const [catastropheViewportSize, setCatastropheViewportSize] = useState<{
     width: number;
     height: number;
@@ -680,13 +684,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     return map;
   }, [matrixEquations]);
 
-  const compiledGraphExpressionsMap = useMemo<Map<string, CompiledGraphExpr>>(() => {
-    const map = new Map<string, CompiledGraphExpr>();
-    for (const expr of graphExpressions) {
-      map.set(expr.id, mathjsEvaluator.compile(expr.source));
-    }
-    return map;
-  }, [graphExpressions]);
+  const compiledGraphExpressionsMap = useMemo<Map<string, CompiledGraphExpr>>(
+    () => compileGraphList(graphExpressions),
+    [graphExpressions]
+  );
 
   const mathParamValues = useMemo(
     () => parameterValuesMap(mathParameters),
@@ -5666,6 +5667,71 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     particleOverlayDirtyRef.current = true;
   };
 
+  const handleAddGraphPreset = (
+    presetId: string,
+    paramOverrides?: Readonly<Record<string, number>>
+  ) => {
+    const preset = findGraphExpressionPreset(presetId);
+    if (!preset || preset.expressions.length === 0) return;
+
+    setGraphExpressions((prev) => {
+      const replaceSoleEmpty =
+        prev.length === 1 && prev[0].source.trim() === '';
+      const base = replaceSoleEmpty ? [] : prev;
+      const startColorIdx = replaceSoleEmpty
+        ? Math.max(0, EQUATION_COLOR_PALETTE.indexOf(prev[0].color))
+        : prev.length;
+
+      const added: GraphExpression[] = preset.expressions.map((source, idx) => ({
+        id: `graph-${++nextGraphExprIdRef.current}`,
+        source,
+        visible: true,
+        color:
+          EQUATION_COLOR_PALETTE[
+            (startColorIdx + idx) % EQUATION_COLOR_PALETTE.length
+          ],
+      }));
+
+      const next: GraphExpression[] = [...base, ...added];
+      graphExpressionsRef.current = next;
+      return next;
+    });
+
+    const effectiveParams = paramOverrides ?? preset.defaultParams;
+    if (effectiveParams && Object.keys(effectiveParams).length > 0) {
+      const presetCompiled = compileGraphList(
+        preset.expressions.map((source, idx) => ({
+          id: `preset-${idx}`,
+          source,
+        }))
+      );
+      setMathParameters((prev) => {
+        const discovered = new Set<string>(compiledViewProjRef.current.symbols);
+        for (const c of compiledEquationsRef.current.values()) {
+          for (const s of c.symbols) discovered.add(s);
+        }
+        for (const expr of graphExpressionsRef.current) {
+          if (!expr.visible) continue;
+          const comp = compiledGraphExpressionsRef.current.get(expr.id);
+          if (comp && comp.error === null) {
+            for (const s of comp.symbols) discovered.add(s);
+          }
+        }
+        for (const comp of presetCompiled.values()) {
+          if (comp.error === null) {
+            for (const s of comp.symbols) discovered.add(s);
+          }
+        }
+        for (const key of Object.keys(effectiveParams)) {
+          discovered.add(key);
+        }
+        return syncMathParameters(prev, Array.from(discovered), effectiveParams);
+      });
+    }
+
+    particleOverlayDirtyRef.current = true;
+  };
+
   const handleUpdateGraphExpression = (id: string, patch: Partial<GraphExpression>) => {
     setGraphExpressions((prev) => {
       const next = prev.map((expr) => (expr.id === id ? { ...expr, ...patch } : expr));
@@ -6570,6 +6636,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             graphExpressions,
             compiledGraphExpressions: compiledGraphExpressionsMap,
             onAddGraphExpression: handleAddGraphExpression,
+            presetLibraryOpen: presetLibraryTab !== null,
+            onOpenPresetLibrary: (tab) => setPresetLibraryTab(tab),
             onUpdateGraphExpression: handleUpdateGraphExpression,
             onDeleteGraphExpression: handleDeleteGraphExpression,
           }}
@@ -6633,6 +6701,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           viewportSize={catastropheViewportSize}
           onResetControlView={handleResetControlView}
           onCreateBlankSetup={handleCreateBlankCatastropheSetup}
+        />
+      )}
+
+      {/* Catastrophe Lab Preset Library Popup (Graphs, Matrix Equations, future Particles & Manifolds) */}
+      {isCatastropheMode && (
+        <CatastrophePresetLibraryModal
+          open={presetLibraryTab !== null}
+          initialObjectType={presetLibraryTab ?? 'graph-expressions'}
+          onClose={() => setPresetLibraryTab(null)}
+          onAddGraphPreset={handleAddGraphPreset}
+          onAddMatrixEquationPreset={(presetId) => handleAddEquationAt(presetId)}
         />
       )}
 

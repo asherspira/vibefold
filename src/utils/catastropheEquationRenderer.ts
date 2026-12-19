@@ -1039,7 +1039,8 @@ function buildGraphRowCacheKey(
   compiled: CompiledGraphExpr,
   params: Readonly<Record<string, number>>,
   bounds: { minX: number; maxX: number; minY: number; maxY: number },
-  resolution: number
+  resolution: number,
+  definitionsFingerprint: string
 ): string {
   const parts: string[] = [
     expr.source,
@@ -1050,6 +1051,7 @@ function buildGraphRowCacheKey(
     bounds.maxX.toFixed(4),
     bounds.minY.toFixed(4),
     bounds.maxY.toFixed(4),
+    definitionsFingerprint,
   ];
 
   for (let i = 0; i < compiled.symbols.length; i++) {
@@ -1220,6 +1222,17 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     }
   }
 
+  // Fingerprint active definition rows (including hidden ones, since hidden definitions stay active)
+  const defParts: string[] = [];
+  for (let i = 0; i < expressions.length; i++) {
+    const e = expressions[i];
+    const c = compiledMap.get(e.id);
+    if (c && c.kind === 'definition') {
+      defParts.push(`${e.id}:${e.source}`);
+    }
+  }
+  const definitionsFingerprint = defParts.join(';');
+
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
@@ -1228,7 +1241,14 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     const expr = expressions[i];
     if (!expr.visible) continue;
     const compiled = compiledMap.get(expr.id);
-    if (!compiled || compiled.error !== null || compiled.kind === null) continue;
+    if (
+      !compiled ||
+      compiled.error !== null ||
+      compiled.kind === null ||
+      compiled.kind === 'definition'
+    ) {
+      continue;
+    }
 
     const isExplicit =
       compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
@@ -1243,7 +1263,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       compiled,
       params,
       bounds,
-      rowResolution
+      rowResolution,
+      definitionsFingerprint
     );
 
     let entry = cache.graphEntriesById.get(expr.id);

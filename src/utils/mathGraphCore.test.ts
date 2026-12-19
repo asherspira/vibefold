@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { evaluate as globalEvaluate } from 'mathjs';
 import {
+  compileGraphList,
   mathjsEvaluator,
   sampleExplicitCurve,
 } from './mathGraphCore/graphCore.ts';
@@ -10,6 +12,13 @@ import {
   sampleImplicitContours,
   sampleImplicitField,
 } from './mathGraphCore/implicit.ts';
+import { EULER_MASCHERONI } from './mathGraphCore/functions.ts';
+import {
+  GRAPH_EXPRESSION_PRESETS,
+  GRAPH_PRESET_CATEGORIES,
+  findGraphExpressionPreset,
+  groupGraphPresetsByCategory,
+} from './mathGraphCore/presets.ts';
 
 test('mathjsEvaluator classifies explicit, implicit, inequality, and rejects invalid/chained forms', () => {
   const sinExpr = mathjsEvaluator.compile('y = sin(a x)');
@@ -93,14 +102,13 @@ test('mathjsEvaluator classifies explicit, implicit, inequality, and rejects inv
   assert.equal(empty.error, null);
   assert.ok(Number.isNaN(empty.evaluate({ x: 1 })));
 
-  // Chained, mixed, invalid operators, undefined functions, bare y expressions
+  // Chained, mixed, invalid operators, bare y expressions
   for (const invalid of [
     '0 < y < 1',
     'y = x = 1',
     'x <= y = 1',
     'x != 0',
     'x == 1',
-    'f(x) = x^2',
     'x + y',
   ]) {
     const res = mathjsEvaluator.compile(invalid);
@@ -369,23 +377,470 @@ test('sampleImplicitField fills on the correct side and sets dashed flag for str
   }
 });
 
-test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrophe* imports', () => {
-  const corePath = path.resolve(process.cwd(), 'src/utils/mathGraphCore/graphCore.ts');
-  const coreSrc = fs.readFileSync(corePath, 'utf8');
-  const coreImports = Array.from(coreSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm));
-  assert.equal(coreImports.length, 1, 'expected exactly one import statement in graphCore.ts');
-  assert.equal(coreImports[0][1], 'mathjs', 'graphCore.ts may only import mathjs');
-
-  const implicitPath = path.resolve(process.cwd(), 'src/utils/mathGraphCore/implicit.ts');
-  const implicitSrc = fs.readFileSync(implicitPath, 'utf8');
-  const implicitImports = Array.from(
-    implicitSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)
-  );
-  for (const m of implicitImports) {
-    const target = m[1];
+test('Phase 3A: community-standard aliases, euler constant, and tiny helpers evaluate accurately', () => {
+  const approx = (actual: number, expected: number, tol = 1e-9, label = '') => {
     assert.ok(
-      target === './graphCore' || target === './graphCore.ts',
-      `implicit.ts may only import from ./graphCore, found "${target}"`
+      Math.abs(actual - expected) <= tol,
+      `${label ? label + ': ' : ''}expected ${expected}, got ${actual}`
     );
+  };
+
+  // euler constant is reserved and creates no slider
+  const eulerExpr = mathjsEvaluator.compile('y = x + euler');
+  assert.equal(eulerExpr.error, null);
+  assert.deepEqual(eulerExpr.symbols, []);
+  approx(eulerExpr.evaluate({ x: 1 }), 1 + EULER_MASCHERONI, 1e-12, 'euler');
+
+  // Aliases
+  approx(mathjsEvaluator.compile('ln(x)').evaluate({ x: Math.E }), 1, 1e-12, 'ln');
+  assert.ok(Number.isNaN(mathjsEvaluator.compile('ln(x)').evaluate({ x: -1 })));
+  approx(mathjsEvaluator.compile('arcsin(x)').evaluate({ x: 0.5 }), Math.PI / 6, 1e-12, 'arcsin');
+  approx(mathjsEvaluator.compile('arccos(x)').evaluate({ x: 0.5 }), Math.PI / 3, 1e-12, 'arccos');
+  approx(mathjsEvaluator.compile('arctan(x)').evaluate({ x: 1 }), Math.PI / 4, 1e-12, 'arctan');
+  approx(
+    mathjsEvaluator.compile('arctan2(1, x)').evaluate({ x: -1 }),
+    (3 * Math.PI) / 4,
+    1e-12,
+    'arctan2'
+  );
+  approx(mathjsEvaluator.compile('Gamma(x)').evaluate({ x: 5 }), 24, 1e-9, 'Gamma(5)');
+  approx(
+    mathjsEvaluator.compile('Gamma(x)').evaluate({ x: 0.5 }),
+    Math.sqrt(Math.PI),
+    1e-9,
+    'Gamma(0.5)'
+  );
+  assert.ok(Number.isNaN(mathjsEvaluator.compile('Gamma(x)').evaluate({ x: -1 })));
+
+  assert.equal(mathjsEvaluator.compile('sgn(x)').evaluate({ x: -4 }), -1);
+  assert.equal(mathjsEvaluator.compile('sgn(x)').evaluate({ x: 0 }), 0);
+  assert.equal(mathjsEvaluator.compile('sgn(x)').evaluate({ x: 7 }), 1);
+
+  approx(mathjsEvaluator.compile('exp2(x)').evaluate({ x: 3 }), 8, 1e-12, 'exp2');
+  approx(mathjsEvaluator.compile('fact(x)').evaluate({ x: 5 }), 120, 1e-9, 'fact');
+  approx(mathjsEvaluator.compile('ifact(x)').evaluate({ x: 5 }), 120, 1e-9, 'ifact');
+  approx(
+    mathjsEvaluator.compile('fact(x)').evaluate({ x: 0.5 }),
+    Math.sqrt(Math.PI) / 2,
+    1e-9,
+    'fact(0.5)'
+  );
+  assert.ok(Number.isNaN(mathjsEvaluator.compile('fact(x)').evaluate({ x: -1 })));
+  assert.ok(Number.isNaN(mathjsEvaluator.compile('ifact(x)').evaluate({ x: -3 })));
+
+  assert.equal(mathjsEvaluator.compile('choose(x, 2)').evaluate({ x: 5 }), 10);
+  assert.equal(mathjsEvaluator.compile('choose(x, 7)').evaluate({ x: 5 }), 0);
+  approx(
+    mathjsEvaluator.compile('choose(x, 2)').evaluate({ x: 4.5 }),
+    (4.5 * 3.5) / 2,
+    1e-9,
+    'choose real'
+  );
+
+  approx(
+    mathjsEvaluator.compile('N(x)').evaluate({ x: 0 }),
+    1 / Math.sqrt(2 * Math.PI),
+    1e-12,
+    'N(0)'
+  );
+  approx(
+    mathjsEvaluator.compile('gausspdf(x)').evaluate({ x: 1 }),
+    Math.exp(-0.5) / Math.sqrt(2 * Math.PI),
+    1e-12,
+    'gausspdf(1)'
+  );
+  approx(mathjsEvaluator.compile('B(x, 3)').evaluate({ x: 2 }), 1 / 12, 1e-9, 'B(2,3)');
+  approx(mathjsEvaluator.compile('lg(x)').evaluate({ x: 1000 }), 3, 1e-12, 'lg(1000)');
+
+  // Tiny helpers: beta, erfc, sigmoid, softplus, fafact, rifact, numeric logic
+  approx(mathjsEvaluator.compile('beta(x, 3)').evaluate({ x: 2 }), 1 / 12, 1e-9, 'beta(2,3)');
+  approx(mathjsEvaluator.compile('beta(x, 2)').evaluate({ x: -0.5 }), -4, 1e-9, 'beta(-0.5,2)');
+  assert.ok(Number.isNaN(mathjsEvaluator.compile('beta(x, 2)').evaluate({ x: -1 })));
+  assert.ok(Number.isFinite(mathjsEvaluator.compile('beta(x, x)').evaluate({ x: 100 })));
+
+  approx(mathjsEvaluator.compile('erfc(x)').evaluate({ x: 0 }), 1, 1e-12, 'erfc(0)');
+  approx(mathjsEvaluator.compile('erfc(x)').evaluate({ x: 1 }), 0.15729920705028513, 1e-6, 'erfc(1)');
+
+  approx(mathjsEvaluator.compile('sigmoid(x)').evaluate({ x: 0 }), 0.5, 1e-12, 'sigmoid(0)');
+  assert.equal(mathjsEvaluator.compile('sigmoid(x)').evaluate({ x: -1000 }), 0);
+  assert.equal(mathjsEvaluator.compile('sigmoid(x)').evaluate({ x: 1000 }), 1);
+
+  approx(mathjsEvaluator.compile('softplus(x)').evaluate({ x: 0 }), Math.LN2, 1e-12, 'softplus(0)');
+  assert.equal(mathjsEvaluator.compile('softplus(x)').evaluate({ x: 20 }), 20);
+  assert.equal(mathjsEvaluator.compile('softplus(x)').evaluate({ x: 1000 }), 1000);
+
+  approx(mathjsEvaluator.compile('fafact(x, 3)').evaluate({ x: 5 }), 60, 1e-9, 'fafact(5,3)');
+  approx(mathjsEvaluator.compile('fafact(x, 2)').evaluate({ x: 4.5 }), 4.5 * 3.5, 1e-9, 'fafact real');
+  approx(mathjsEvaluator.compile('rifact(x, 3)').evaluate({ x: 3 }), 60, 1e-9, 'rifact(3,3)');
+  approx(mathjsEvaluator.compile('rifact(x, 2)').evaluate({ x: 0.5 }), 0.75, 1e-9, 'rifact real');
+
+  // Numeric logic & plotting y = and(x > 0, x < 1)
+  assert.equal(mathjsEvaluator.compile('and(x, 2)').evaluate({ x: 3 }), 1);
+  assert.equal(mathjsEvaluator.compile('and(x, 0)').evaluate({ x: 3 }), 0);
+  assert.equal(mathjsEvaluator.compile('or(x, 0)').evaluate({ x: -2 }), 1);
+  assert.equal(mathjsEvaluator.compile('or(x, 0)').evaluate({ x: 0 }), 0);
+  assert.equal(mathjsEvaluator.compile('xor(x, 1)').evaluate({ x: 2 }), 0);
+  assert.equal(mathjsEvaluator.compile('xor(x, 0)').evaluate({ x: 2 }), 1);
+  assert.equal(mathjsEvaluator.compile('not(x)').evaluate({ x: 0 }), 1);
+  assert.equal(mathjsEvaluator.compile('not(x)').evaluate({ x: 5 }), 0);
+
+  const boxcar = mathjsEvaluator.compile('y = and(x > 0, x < 1)');
+  assert.equal(boxcar.error, null);
+  assert.equal(boxcar.kind, 'explicit-y');
+  assert.equal(boxcar.evaluate({ x: -0.5 }), 0);
+  assert.equal(boxcar.evaluate({ x: 0.5 }), 1);
+  assert.equal(boxcar.evaluate({ x: 1.5 }), 0);
+});
+
+test('Phase 3A: shader-style functions match GLSL/razorgrid results and report arity errors', () => {
+  const approx = (actual: number, expected: number, tol = 1e-9, label = '') => {
+    assert.ok(
+      Math.abs(actual - expected) <= tol,
+      `${label ? label + ': ' : ''}expected ${expected}, got ${actual}`
+    );
+  };
+
+  assert.equal(mathjsEvaluator.compile('clamp(x, 0, 2)').evaluate({ x: 5 }), 2);
+  assert.equal(mathjsEvaluator.compile('clamp(x, 0, 2)').evaluate({ x: -3 }), 0);
+  // Does not swap lo/hi silently: min(max(1, 5), 2) = 2
+  assert.equal(mathjsEvaluator.compile('clamp(x, 5, 2)').evaluate({ x: 1 }), 2);
+
+  assert.equal(mathjsEvaluator.compile('saturate(x)').evaluate({ x: -1 }), 0);
+  approx(mathjsEvaluator.compile('saturate(x)').evaluate({ x: 0.4 }), 0.4);
+  assert.equal(mathjsEvaluator.compile('saturate(x)').evaluate({ x: 2 }), 1);
+
+  approx(mathjsEvaluator.compile('lerp(2, 10, x)').evaluate({ x: 0.25 }), 4);
+  approx(mathjsEvaluator.compile('mix(2, 10, x)').evaluate({ x: 1.5 }), 14);
+
+  assert.equal(mathjsEvaluator.compile('step(0.5, x)').evaluate({ x: 0.49 }), 0);
+  assert.equal(mathjsEvaluator.compile('step(0.5, x)').evaluate({ x: 0.5 }), 1);
+  assert.equal(mathjsEvaluator.compile('step(0.5, x)').evaluate({ x: 0.8 }), 1);
+
+  assert.equal(mathjsEvaluator.compile('smoothstep(0, 1, x)').evaluate({ x: -0.5 }), 0);
+  approx(mathjsEvaluator.compile('smoothstep(0, 1, x)').evaluate({ x: 0.5 }), 0.5);
+  assert.equal(mathjsEvaluator.compile('smoothstep(0, 1, x)').evaluate({ x: 1.5 }), 1);
+  assert.equal(mathjsEvaluator.compile('smoothstep(1, 1, x)').evaluate({ x: 0.5 }), 0);
+  assert.equal(mathjsEvaluator.compile('smoothstep(1, 1, x)').evaluate({ x: 1.5 }), 1);
+
+  approx(mathjsEvaluator.compile('fract(x)').evaluate({ x: 1.25 }), 0.25);
+  approx(mathjsEvaluator.compile('frac(x)').evaluate({ x: -0.25 }), 0.75);
+  assert.equal(mathjsEvaluator.compile('mod(x, 3)').evaluate({ x: -1 }), 2);
+  assert.equal(mathjsEvaluator.compile('mod(x, -3)').evaluate({ x: 1 }), -2);
+
+  approx(mathjsEvaluator.compile('inverseLerp(2, 6, x)').evaluate({ x: 3 }), 0.25);
+  assert.equal(mathjsEvaluator.compile('inverseLerp(2, 2, x)').evaluate({ x: 5 }), 0);
+  approx(mathjsEvaluator.compile('remap(x, 0, 10, -1, 1)').evaluate({ x: 5 }), 0);
+
+  approx(mathjsEvaluator.compile('pingpong(x)').evaluate({ x: 0.5 }), 0.5);
+  approx(mathjsEvaluator.compile('pingpong(x)').evaluate({ x: 1.5 }), 0.5);
+  approx(mathjsEvaluator.compile('pingpong(x, 2)').evaluate({ x: 2.5 }), 1.5);
+  assert.equal(mathjsEvaluator.compile('pingpong(x, 0)').evaluate({ x: 1 }), 0);
+
+  assert.equal(mathjsEvaluator.compile('quant(x)').evaluate({ x: -0.5 }), 0);
+  assert.equal(mathjsEvaluator.compile('quant(x)').evaluate({ x: 1.5 }), 1);
+  const qMid = mathjsEvaluator.compile('quant(x, 4)').evaluate({ x: 0.6 });
+  assert.ok(qMid >= 0 && qMid <= 1);
+
+  const hashExpr = mathjsEvaluator.compile('hash(x)');
+  const h1 = hashExpr.evaluate({ x: 1.25 });
+  assert.equal(h1, hashExpr.evaluate({ x: 1.25 }), 'hash must be deterministic');
+  assert.ok(h1 >= 0 && h1 < 1, `hash must be in [0, 1), got ${h1}`);
+  assert.notEqual(h1, hashExpr.evaluate({ x: 2.25 }));
+
+  const hash2Expr = mathjsEvaluator.compile('hash2(x, 3.5)');
+  const h2 = hash2Expr.evaluate({ x: 1.25 });
+  assert.equal(h2, hash2Expr.evaluate({ x: 1.25 }), 'hash2 must be deterministic');
+  assert.ok(h2 >= 0 && h2 < 1, `hash2 must be in [0, 1), got ${h2}`);
+  assert.notEqual(h2, hash2Expr.evaluate({ x: 2.25 }));
+
+  approx(mathjsEvaluator.compile('radians(x)').evaluate({ x: 180 }), Math.PI, 1e-12);
+  approx(mathjsEvaluator.compile('degrees(x)').evaluate({ x: Math.PI }), 180, 1e-12);
+
+  assert.equal(mathjsEvaluator.compile('mandel(x, 0)').evaluate({ x: 0 }), 1);
+  assert.equal(mathjsEvaluator.compile('mandel(x, 0)').evaluate({ x: 3 }), 0);
+  const mHigh = mathjsEvaluator.compile('mandel(x, 0, 500)').evaluate({ x: 0 });
+  assert.equal(mHigh, 1);
+
+  assert.equal(mathjsEvaluator.compile('julia(x, 0)').evaluate({ x: 3 }), 0);
+  const jCenter = mathjsEvaluator.compile('julia(x, 0)').evaluate({ x: 0 });
+  assert.ok(jCenter > 0 && jCenter <= 1, `expected julia(0, 0) in (0, 1], got ${jCenter}`);
+
+  // Argument-count errors surface on the row rather than silently returning NaN
+  const badClamp = mathjsEvaluator.compile('y = clamp(x, 0)');
+  assert.equal(badClamp.kind, null);
+  assert.ok(
+    badClamp.error !== null && badClamp.error.includes('clamp expects 3 arguments'),
+    `expected arity error for clamp, got "${badClamp.error}"`
+  );
+
+  const badLerp = mathjsEvaluator.compile('y = lerp(x, 1)');
+  assert.equal(badLerp.kind, null);
+  assert.ok(
+    badLerp.error !== null && badLerp.error.includes('lerp expects 3 arguments'),
+    `expected arity error for lerp, got "${badLerp.error}"`
+  );
+});
+
+test('Phase 3A: global mathjs is unchanged and digamma/trigamma/polygamma remain unimplemented with TODO comment', () => {
+  // Global mathjs still returns boolean from and(...) and does not have private clamp(...)
+  assert.strictEqual(globalEvaluate('and(1, 2)'), true);
+  assert.throws(() => globalEvaluate('clamp(1, 0, 2)'));
+
+  // digamma, trigamma, polygamma are not implemented in Phase 3
+  for (const name of ['digamma(x)', 'trigamma(x)', 'polygamma(1, x)']) {
+    const res = mathjsEvaluator.compile(`y = ${name}`);
+    assert.equal(res.kind, null);
+    assert.ok(res.error !== null && res.error.toLowerCase().includes('undefined function'));
+  }
+
+  // functions.ts contains the future-idea comment
+  const fnPath = path.resolve(process.cwd(), 'src/utils/mathGraphCore/functions.ts');
+  const fnSrc = fs.readFileSync(fnPath, 'utf8');
+  assert.ok(fnSrc.includes('digamma') && fnSrc.includes('trigamma') && fnSrc.includes('polygamma'));
+});
+
+test('Phase 3B: piecewise ternaries and Nivalis brace sugar plot cleanly while chained relations still error', () => {
+  // Bare ternary x < 0 ? -x : x^2
+  const absOrSq = mathjsEvaluator.compile('x < 0 ? -x : x^2');
+  assert.equal(absOrSq.error, null);
+  assert.equal(absOrSq.kind, 'explicit-y');
+  assert.equal(absOrSq.evaluate({ x: -3 }), 3);
+  assert.equal(absOrSq.evaluate({ x: 0 }), 0);
+  assert.equal(absOrSq.evaluate({ x: 2 }), 4);
+
+  // Nested ternary y = x > 1 ? 1 : x < -1 ? -1 : x
+  const clamped = mathjsEvaluator.compile('y = x > 1 ? 1 : x < -1 ? -1 : x');
+  assert.equal(clamped.error, null);
+  assert.equal(clamped.kind, 'explicit-y');
+  assert.equal(clamped.evaluate({ x: -2.5 }), -1);
+  assert.equal(clamped.evaluate({ x: 0.25 }), 0.25);
+  assert.equal(clamped.evaluate({ x: 4 }), 1);
+
+  // Nivalis piecewise sugar with else branch
+  const braceElse = mathjsEvaluator.compile('{x < 0: -x, x^2}');
+  assert.equal(braceElse.error, null);
+  assert.equal(braceElse.kind, 'explicit-y');
+  assert.equal(braceElse.evaluate({ x: -4 }), 4);
+  assert.equal(braceElse.evaluate({ x: 3 }), 9);
+
+  // Nivalis elif chain without else returns NaN outside branches and breaks strips
+  const braceElif = mathjsEvaluator.compile('{x < -1: -1, x > 1: 1}');
+  assert.equal(braceElif.error, null);
+  assert.equal(braceElif.kind, 'explicit-y');
+  assert.equal(braceElif.evaluate({ x: -2 }), -1);
+  assert.ok(Number.isNaN(braceElif.evaluate({ x: 0 })), 'unmatched piecewise branch must yield NaN');
+  assert.equal(braceElif.evaluate({ x: 2 }), 1);
+  const strips = sampleExplicitCurve(braceElif, {}, { minX: -3, maxX: 3, minY: -2, maxY: 2 }, 121);
+  assert.equal(strips.strips.length, 2, 'NaN gap between -1 and 1 must split curve into 2 strips');
+
+  // Nivalis covering chain {x < 0: x, x >= 0: x^2}
+  const braceCover = mathjsEvaluator.compile('{x < 0: x, x >= 0: x^2}');
+  assert.equal(braceCover.error, null);
+  assert.equal(braceCover.evaluate({ x: -2 }), -2);
+  assert.equal(braceCover.evaluate({ x: 0 }), 0);
+  assert.equal(braceCover.evaluate({ x: 3 }), 9);
+
+  // Real chained relations outside ?: and {} still fail
+  const chained = mathjsEvaluator.compile('x^2 < y < x + 1');
+  assert.equal(chained.kind, null);
+  assert.equal(chained.error, 'Chained or mixed relations are not supported');
+});
+
+test('Phase 3B: user-defined functions and named constants resolve across rows in any order', () => {
+  // Caller placed BEFORE definitions; includes 1-arg function, 2-arg function, and named constant
+  const compiled = compileGraphList([
+    { id: 'call', source: 'y = f(x - a) + k' },
+    { id: 'implicitCall', source: 'g(x, y) - 0.5 = 0' },
+    { id: 'defF', source: 'f(x) = x^2 + b' },
+    { id: 'defG', source: 'g(x, y) = sin(x) + cos(y)' },
+    { id: 'defA', source: 'a = 3' },
+  ]);
+
+  const defF = compiled.get('defF')!;
+  assert.equal(defF.error, null);
+  assert.equal(defF.kind, 'definition');
+  assert.deepEqual(defF.symbols, ['b']);
+
+  const defG = compiled.get('defG')!;
+  assert.equal(defG.error, null);
+  assert.equal(defG.kind, 'definition');
+  assert.deepEqual(defG.symbols, []);
+
+  const defA = compiled.get('defA')!;
+  assert.equal(defA.error, null);
+  assert.equal(defA.kind, 'definition');
+  assert.deepEqual(defA.symbols, []);
+
+  // y = f(x - a) + k expands free symbols to ['b', 'k'] (excluding defined a and param x)
+  const call = compiled.get('call')!;
+  assert.equal(call.error, null);
+  assert.equal(call.kind, 'explicit-y');
+  assert.deepEqual(call.symbols, ['b', 'k']);
+  // Even if an external slider value for 'a' is passed in vars, named constant a = 3 wins
+  assert.equal(call.evaluate({ x: 5, a: 99, b: 1, k: 2 }), (5 - 3) ** 2 + 1 + 2);
+
+  // 2-arg function usable inside implicit rows
+  const imp = compiled.get('implicitCall')!;
+  assert.equal(imp.error, null);
+  assert.equal(imp.kind, 'implicit');
+  assert.ok(Math.abs(imp.evaluate({ x: 0, y: 0 }) - (0 + 1 - 0.5)) < 1e-12);
+});
+
+test('Phase 3B: definition errors cover cycles, reserved names, duplicates, wrong arity, and broken bodies', () => {
+  // Cycles: mutual (a <-> b) and self (f -> f), plus downstream caller
+  const cycleMap = compileGraphList([
+    { id: 'a', source: 'a = b + 1' },
+    { id: 'b', source: 'b = a' },
+    { id: 'self', source: 'f(x) = f(x)' },
+    { id: 'useA', source: 'y = a * x' },
+  ]);
+  assert.equal(cycleMap.get('a')!.error, 'Circular definition: a → b → a');
+  assert.equal(cycleMap.get('b')!.error, 'Circular definition: b → a → b');
+  assert.equal(cycleMap.get('self')!.error, 'Circular definition: f → f');
+  assert.equal(cycleMap.get('useA')!.kind, null);
+  assert.equal(cycleMap.get('useA')!.error, "'a' is not available");
+
+  // Reserved names and built-ins
+  const reservedMap = compileGraphList([
+    { id: 'rx', source: 'x = 2' },
+    { id: 'rpi', source: 'pi = 3' },
+    { id: 'reuler', source: 'euler = 1' },
+    { id: 'rsin', source: 'sin(x) = x' },
+  ]);
+  assert.equal(reservedMap.get('rx')!.error, "'x' is reserved");
+  assert.equal(reservedMap.get('rpi')!.error, "'pi' is reserved");
+  assert.equal(reservedMap.get('reuler')!.error, "'euler' is reserved");
+  assert.equal(reservedMap.get('rsin')!.error, "'sin' is reserved");
+
+  // Duplicate definitions: first succeeds, second reports error
+  const dupMap = compileGraphList([
+    { id: 'f1', source: 'f(x) = x^2' },
+    { id: 'f2', source: 'f(x) = x^3' },
+  ]);
+  assert.equal(dupMap.get('f1')!.error, null);
+  assert.equal(dupMap.get('f1')!.kind, 'definition');
+  assert.equal(dupMap.get('f2')!.error, "'f' is defined more than once");
+
+  // Wrong number of arguments
+  const arityMap = compileGraphList([
+    { id: 'f', source: 'f(x) = x^2' },
+    { id: 'bad', source: 'y = f(1, 2)' },
+  ]);
+  assert.equal(arityMap.get('f')!.error, null);
+  assert.equal(arityMap.get('bad')!.kind, null);
+  assert.equal(arityMap.get('bad')!.error, 'f expects 1 argument');
+
+  // Errored definition body propagates "'f' is not available" to callers
+  const brokenMap = compileGraphList([
+    { id: 'f', source: 'f(x) = bogusFn(x)' },
+    { id: 'useF', source: 'y = f(x)' },
+  ]);
+  assert.ok(brokenMap.get('f')!.error !== null);
+  assert.equal(brokenMap.get('useF')!.kind, null);
+  assert.equal(brokenMap.get('useF')!.error, "'f' is not available");
+});
+
+test('predefined graph expression presets compile cleanly with valid default parameters', () => {
+  assert.ok(GRAPH_EXPRESSION_PRESETS.length >= 3);
+  const seenIds = new Set<string>();
+
+  for (const preset of GRAPH_EXPRESSION_PRESETS) {
+    assert.ok(preset.id.length > 0);
+    assert.ok(!seenIds.has(preset.id), `duplicate preset id "${preset.id}"`);
+    seenIds.add(preset.id);
+    assert.equal(findGraphExpressionPreset(preset.id), preset);
+    assert.ok(preset.expressions.length > 0);
+
+    const compiled = compileGraphList(
+      preset.expressions.map((source, idx) => ({
+        id: `${preset.id}-${idx}`,
+        source,
+      }))
+    );
+
+    const allSymbols = new Set<string>();
+    for (const [rowId, expr] of compiled.entries()) {
+      assert.equal(
+        expr.error,
+        null,
+        `preset "${preset.id}" row "${rowId}" failed to compile: ${expr.error}`
+      );
+      assert.ok(expr.kind !== null, `preset "${preset.id}" row "${rowId}" has null kind`);
+      for (const s of expr.symbols) allSymbols.add(s);
+    }
+
+    if (preset.defaultParams) {
+      for (const param of Object.keys(preset.defaultParams)) {
+        assert.ok(
+          allSymbols.has(param),
+          `preset "${preset.id}" defines defaultParam "${param}" not present in compiled symbols`
+        );
+      }
+    }
+
+    if (preset.previewBounds) {
+      const { xMin, xMax, yMin, yMax } = preset.previewBounds;
+      assert.ok(xMax > xMin && yMax > yMin, `preset "${preset.id}" has invalid previewBounds`);
+    }
+  }
+
+  assert.equal(findGraphExpressionPreset('does-not-exist'), undefined);
+
+  // Category grouping returns non-empty categories by default and all categories when requested
+  const populatedGroups = groupGraphPresetsByCategory();
+  assert.ok(populatedGroups.length >= 3);
+  const groupedCount = populatedGroups.reduce((n, g) => n + g.presets.length, 0);
+  assert.equal(groupedCount, GRAPH_EXPRESSION_PRESETS.length);
+  assert.equal(
+    groupGraphPresetsByCategory(GRAPH_EXPRESSION_PRESETS, true).length,
+    GRAPH_PRESET_CATEGORIES.length
+  );
+
+  // Spot-check the featured initial presets
+  const capsules = findGraphExpressionPreset('sawtooth-capsules')!;
+  const capsulesCompiled = compileGraphList([{ id: 'c', source: capsules.expressions[0] }]);
+  assert.equal(capsulesCompiled.get('c')!.kind, 'implicit');
+  assert.deepEqual(capsulesCompiled.get('c')!.symbols, ['a']);
+
+  const filled = findGraphExpressionPreset('sawtooth-capsules-filled')!;
+  const filledCompiled = compileGraphList([{ id: 'f', source: filled.expressions[0] }]);
+  assert.equal(filledCompiled.get('f')!.kind, 'inequality');
+  assert.equal(filledCompiled.get('f')!.op, '>');
+  assert.deepEqual(filledCompiled.get('f')!.symbols, ['a']);
+
+  const fan = findGraphExpressionPreset('radiating-sawtooth-fan')!;
+  const fanCompiled = compileGraphList([{ id: 'r', source: fan.expressions[0] }]);
+  assert.equal(fanCompiled.get('r')!.kind, 'implicit');
+  assert.deepEqual(fanCompiled.get('r')!.symbols, ['a']);
+});
+
+test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrophe* imports', () => {
+  const allowedTargets: Record<string, Set<string>> = {
+    'graphCore.ts': new Set([
+      'mathjs',
+      './functions',
+      './functions.ts',
+      './definitions',
+      './definitions.ts',
+    ]),
+    'functions.ts': new Set(['mathjs']),
+    'definitions.ts': new Set(['mathjs']),
+    'implicit.ts': new Set(['./graphCore', './graphCore.ts']),
+    'presets.ts': new Set([]),
+  };
+
+  for (const [file, allowed] of Object.entries(allowedTargets)) {
+    const fullPath = path.resolve(process.cwd(), 'src/utils/mathGraphCore', file);
+    const src = fs.readFileSync(fullPath, 'utf8');
+    const imports = Array.from(
+      src.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)
+    );
+    for (const m of imports) {
+      const target = m[1];
+      assert.ok(
+        allowed.has(target),
+        `${file} has disallowed import "${target}"`
+      );
+    }
   }
 });
