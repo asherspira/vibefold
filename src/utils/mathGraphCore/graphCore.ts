@@ -20,8 +20,27 @@ import {
   type GraphScope,
   type ResolvedDefinitions,
 } from './definitions.ts';
+import {
+  DEFAULT_PARAMETRIC_T_MAX,
+  DEFAULT_PARAMETRIC_T_MIN,
+  compileParametricTuple,
+  compilePolarRow,
+  isCompiledParametric,
+  isPolarRhsInfo,
+  sampleParametricCurve,
+  splitParametricTuple,
+  type CompiledParametric,
+  type ParametricCompileHelpers,
+  type SplitTupleResult,
+} from './parametric.ts';
 
-export type { GraphDefinition, GraphScope };
+export type { GraphDefinition, GraphScope, CompiledParametric };
+export {
+  DEFAULT_PARAMETRIC_T_MIN,
+  DEFAULT_PARAMETRIC_T_MAX,
+  isCompiledParametric,
+  sampleParametricCurve,
+};
 
 const graphMath = create(all, {});
 graphMath.import(GRAPH_FUNCTIONS, { override: true });
@@ -31,7 +50,9 @@ export type GraphPlotKind =
   | 'explicit-x'
   | 'implicit'
   | 'inequality'
-  | 'definition';
+  | 'definition'
+  | 'parametric'
+  | 'polar';
 export type InequalityOp = '<' | '<=' | '>' | '>=';
 
 export interface GraphExpression {
@@ -39,6 +60,12 @@ export interface GraphExpression {
   source: string; // raw text as typed
   visible: boolean;
   color: string; // from EQUATION_COLOR_PALETTE
+  /** Optional control-plane origin offset `[ox, oy]` for dragging the curve (default `[0, 0]`). */
+  origin?: [number, number];
+  /** Optional parameter lower bound expression for parametric/polar rows (default '0'). */
+  tMin?: string;
+  /** Optional parameter upper bound expression for parametric/polar rows (default '2*pi'). */
+  tMax?: string;
 }
 
 export interface CompiledGraphExpr {
@@ -600,18 +627,22 @@ function resolveRowSymbols(
 
 interface PreclassifiedRow {
   id: string;
+  tMin?: string;
+  tMax?: string;
   rel: ParsedRelation;
   isDefinitionRow: boolean;
+  isPolarRow?: boolean;
+  parametricTuple?: SplitTupleResult;
   headerError?: string;
 }
 
 /**
  * Compiles all rows in a graph expression list together so user-defined
  * functions (`f(x) = ...`, `g(x, y) = ...`) and named constants (`a = 3`)
- * are visible to both earlier and later rows.
+ * are visible to both earlier and later rows, including parametric and polar curves.
  */
 export function compileGraphList(
-  rows: readonly Pick<GraphExpression, 'id' | 'source'>[]
+  rows: readonly Pick<GraphExpression, 'id' | 'source' | 'tMin' | 'tMax'>[]
 ): Map<string, CompiledGraphExpr> {
   const result = new Map<string, CompiledGraphExpr>();
   if (rows.length === 0) return result;
@@ -619,25 +650,41 @@ export function compileGraphList(
   const preclassified: PreclassifiedRow[] = [];
   const defCandidates: DefinitionCandidate[] = [];
 
-  // Phase 1: Split relations and detect definition rows
+  // Phase 1: Detect parametric tuples, split relations, detect polar rows and definition rows
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+
+    const tuple = splitParametricTuple(row.source);
+    if (tuple.matched) {
+      preclassified.push({
+        id: row.id,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
+        isDefinitionRow: false,
+        parametricTuple: tuple,
+      });
+      continue;
+    }
+
     const rel = splitRelation(row.source);
 
     if (rel.error !== null || rel.op === null || rel.op !== '=' || rel.lhs === null) {
-      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
       continue;
     }
 
     const header = detectDefinitionHeader(rel.lhs);
     if (header === null) {
-      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
       continue;
     }
 
     if ('error' in header) {
       preclassified.push({
         id: row.id,
+        tMin: row.tMin,
+        tMax: row.tMax,
         rel,
         isDefinitionRow: true,
         headerError: header.error,
@@ -653,28 +700,40 @@ export function compileGraphList(
         isFunction: true,
         body: rel.rhs,
       });
-      preclassified.push({ id: row.id, rel, isDefinitionRow: true });
+      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: true });
       continue;
     }
 
-    // Single-identifier LHS with '=': distinguish explicit curves (`y = ...`, `x = g(y)`)
-    // and implicit equations (`a = x^2 + y^2`) from named constant definitions (`a = 3`, `pi = 3`, `x = 2`).
+    // Single-identifier LHS with '=': distinguish explicit curves (`y = ...`, `x = g(y)`),
+    // polar curves (`r = f(t)` / `r = f(theta)`), and implicit equations (`a = x^2 + y^2`,
+    // `r = 2x`) from named constant definitions (`a = 3`, `pi = 3`, `x = 2`).
     if (header.name === 'y') {
-      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
       continue;
     }
 
     const rhsParsed = parseWithPiecewise(rel.rhs);
     if (rhsParsed.error === null && rhsParsed.ast) {
       const rhsInfo = inspectAst(rhsParsed.ast);
-      if (rhsInfo.usesX || rhsInfo.usesY) {
-        // RHS references x or y (e.g. `x = y^2`, `x = x^2`, `a = x^2 + y^2`) -> plotted equation
-        preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      if (header.name === 'r' && isPolarRhsInfo(rhsInfo)) {
+        preclassified.push({
+          id: row.id,
+          tMin: row.tMin,
+          tMax: row.tMax,
+          rel,
+          isDefinitionRow: false,
+          isPolarRow: true,
+        });
         continue;
       }
-    } else if (header.name === 'x') {
-      // Malformed RHS on `x = ...` (e.g. `x = sqrt(`) -> report parse error as explicit/plotted row
-      preclassified.push({ id: row.id, rel, isDefinitionRow: false });
+      if (rhsInfo.usesX || rhsInfo.usesY) {
+        // RHS references x or y (e.g. `x = y^2`, `x = x^2`, `r = 2x`, `a = x^2 + y^2`) -> plotted equation
+        preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
+        continue;
+      }
+    } else if (header.name === 'x' || header.name === 'r') {
+      // Malformed RHS on `x = ...` or `r = ...` -> report parse error as plotted row
+      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
       continue;
     }
 
@@ -686,7 +745,7 @@ export function compileGraphList(
       isFunction: false,
       body: rel.rhs,
     });
-    preclassified.push({ id: row.id, rel, isDefinitionRow: true });
+    preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: true });
   }
 
   // Phase 2: Resolve all definitions in topological order
@@ -699,10 +758,38 @@ export function compileGraphList(
     isNumericOrComplex: isNumericOrComplexValue,
   });
 
+  const parametricHelpers: ParametricCompileHelpers = {
+    parseExpr: parseWithPiecewise,
+    inspectAst,
+    compileAndProbe,
+    resolveRowSymbols,
+    builtinConstants: BUILTIN_CONSTANTS,
+    coerceReal: coerceRealNumber,
+  };
+
   // Phase 3: Build CompiledGraphExpr for every row
   for (let i = 0; i < preclassified.length; i++) {
     const item = preclassified[i];
     const { id, rel, isDefinitionRow, headerError } = item;
+
+    if (item.parametricTuple?.matched) {
+      if (item.parametricTuple.error !== null) {
+        result.set(id, makeErrorExpr(item.parametricTuple.error, null));
+        continue;
+      }
+      result.set(
+        id,
+        compileParametricTuple(
+          item.parametricTuple.xExpr,
+          item.parametricTuple.yExpr,
+          item.tMin,
+          item.tMax,
+          resolvedDefs,
+          parametricHelpers
+        )
+      );
+      continue;
+    }
 
     if (isDefinitionRow) {
       if (headerError) {
@@ -739,6 +826,21 @@ export function compileGraphList(
     const rhsInfo = inspectAst(rhsAst);
     if (rhsInfo.unsupported) {
       result.set(id, makeErrorExpr('Unsupported expression form'));
+      continue;
+    }
+
+    if (item.isPolarRow) {
+      result.set(
+        id,
+        compilePolarRow(
+          rhsAst,
+          rhsInfo,
+          item.tMin,
+          item.tMax,
+          resolvedDefs,
+          parametricHelpers
+        )
+      );
       continue;
     }
 

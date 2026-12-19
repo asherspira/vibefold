@@ -140,6 +140,7 @@ import { MATH_GLYPH_CATALOG, type MathGlyphEntry } from '../utils/mathGlyphCatal
 import {
   createEquationRenderCache,
   hitTestEquationOrigin,
+  hitTestGraphExpressionOrigin,
   renderGraphExpressionsOverlay,
   renderPlacedEquationsOverlay,
   type EquationRenderCache,
@@ -667,6 +668,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
   }, []);
   const [selectedEquationId, setSelectedEquationId] = useState<string | null>(null);
+  const [selectedGraphExpressionId, setSelectedGraphExpressionId] = useState<string | null>(null);
   const [isDraggingGlyph, setIsDraggingGlyph] = useState<boolean>(false);
   const [particleForceSource, setParticleForceSource] =
     useState<ParticleForceSource>('combined');
@@ -724,7 +726,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (!expr.visible) continue;
       const compiled = compiledGraphExpressionsMap.get(expr.id);
       if (!compiled || compiled.error !== null) continue;
+      const isParametricOrPolar =
+        compiled.kind === 'parametric' || compiled.kind === 'polar';
       for (const sym of compiled.symbols) {
+        if (isParametricOrPolar && (sym === 't' || sym === 'theta')) continue;
         discovered.add(sym);
       }
     }
@@ -753,10 +758,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     compiledGraphExpressionsMap
   );
   const selectedEquationIdRef = useRef<string | null>(selectedEquationId);
+  const selectedGraphExpressionIdRef = useRef<string | null>(selectedGraphExpressionId);
   const particleForceSourceRef = useRef<ParticleForceSource>(particleForceSource);
   const equationRenderCacheRef = useRef<EquationRenderCache>(createEquationRenderCache());
   const placeEquationAtRef = useRef<(wx: number, wy: number) => void>(() => {});
   const updateEquationOriginRef = useRef<(id: string, ox: number, oy: number) => void>(() => {});
+  const updateGraphExpressionOriginRef = useRef<(id: string, ox: number, oy: number) => void>(() => {});
 
   // Catastrophe Lab vector grooming brush & live inverse SDF solver state
   const [brushRadius, setBrushRadius] = useState<number>(1.35);
@@ -900,7 +907,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     mathParamValues !== mathParamValuesRef.current;
 
   const graphExpressionsChanged =
-    graphExpressions !== graphExpressionsRef.current;
+    graphExpressions !== graphExpressionsRef.current ||
+    selectedGraphExpressionId !== selectedGraphExpressionIdRef.current;
 
   const shaderStateChanged =
     themeChanged ||
@@ -993,6 +1001,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   graphExpressionsRef.current = graphExpressions;
   compiledGraphExpressionsRef.current = compiledGraphExpressionsMap;
   selectedEquationIdRef.current = selectedEquationId;
+  selectedGraphExpressionIdRef.current = selectedGraphExpressionId;
   particleForceSourceRef.current = particleForceSource;
   particlesRunningRef.current = particlesRunning;
   particleSpeedRef.current = particleSpeed;
@@ -1443,6 +1452,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       offsetY: number;
     } | null = null;
     let hoveredEquationId: string | null = null;
+    let graphDragState: {
+      pointerId: number;
+      exprId: string;
+      offsetX: number;
+      offsetY: number;
+    } | null = null;
+    let hoveredGraphId: string | null = null;
 
     const clientToControlWorld = (clientX: number, clientY: number): [number, number] | null => {
       const rect = container.getBoundingClientRect();
@@ -1551,6 +1567,28 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         orthoScaleRef.current,
         evaluatedViewProjRef.current.mat,
         17
+      );
+    };
+
+    const hitTestGraphExpr = (clientX: number, clientY: number): GraphExpression | null => {
+      if (catastropheIsoRef.current || graphExpressionsRef.current.length === 0) return null;
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(rect.width, 1);
+      const h = Math.max(rect.height, 1);
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      return hitTestGraphExpressionOrigin(
+        lx,
+        ly,
+        graphExpressionsRef.current,
+        compiledGraphExpressionsRef.current,
+        selectedGraphExpressionIdRef.current,
+        w,
+        h,
+        controlCenterRef.current,
+        orthoScaleRef.current,
+        evaluatedViewProjRef.current.mat,
+        16
       );
     };
 
@@ -1841,7 +1879,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
-      // In Pan mode (both SDF & Metric): clicking a placed matrix equation origin selects & drags it
+      // In Pan mode (both SDF & Metric): clicking a placed matrix equation or graph expression origin selects & drags it
       if (catastropheInteractionModeRef.current === 'pan') {
         const hitEq = hitTestEquation(event.clientX, event.clientY);
         if (hitEq) {
@@ -1856,6 +1894,28 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             equationId: hitEq.id,
             offsetX: hitEq.origin[0] - wx,
             offsetY: hitEq.origin[1] - wy,
+          };
+          renderer.domElement.style.cursor = 'grabbing';
+          renderer.domElement.setPointerCapture(event.pointerId);
+          particleOverlayDirtyRef.current = true;
+          return;
+        }
+
+        const hitGraph = hitTestGraphExpr(event.clientX, event.clientY);
+        if (hitGraph) {
+          const world = clientToControlWorld(event.clientX, event.clientY);
+          if (!world) return;
+          const [wx, wy] = world;
+          const ox = hitGraph.origin?.[0] ?? 0;
+          const oy = hitGraph.origin?.[1] ?? 0;
+          selectedGraphExpressionIdRef.current = hitGraph.id;
+          setSelectedGraphExpressionId(hitGraph.id);
+          hoveredGraphId = hitGraph.id;
+          graphDragState = {
+            pointerId: event.pointerId,
+            exprId: hitGraph.id,
+            offsetX: ox - wx,
+            offsetY: oy - wy,
           };
           renderer.domElement.style.cursor = 'grabbing';
           renderer.domElement.setPointerCapture(event.pointerId);
@@ -2081,6 +2141,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      if (graphDragState && event.pointerId === graphDragState.pointerId) {
+        const world = clientToControlWorld(event.clientX, event.clientY);
+        if (!world) return;
+        const nx = clamp(world[0] + graphDragState.offsetX, -14, 14);
+        const ny = clamp(world[1] + graphDragState.offsetY, -14, 14);
+        updateGraphExpressionOriginRef.current(graphDragState.exprId, nx, ny);
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
       if (isSdfPipeline && generatorDragState && event.pointerId === generatorDragState.pointerId) {
         const world = clientToControlWorld(event.clientX, event.clientY);
         if (!world) return;
@@ -2189,29 +2259,55 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       if (overHex) {
-        if (hoveredGeneratorId !== null || hoveredEquationId !== null) {
+        if (
+          hoveredGeneratorId !== null ||
+          hoveredEquationId !== null ||
+          hoveredGraphId !== null
+        ) {
           hoveredGeneratorId = null;
           hoveredEquationId = null;
+          hoveredGraphId = null;
           particleOverlayDirtyRef.current = true;
         }
         renderer.domElement.style.cursor = 'grab';
       } else if (catastropheInteractionModeRef.current === 'pan') {
         const hitEq = hitTestEquation(event.clientX, event.clientY);
         const nextEqHoverId = hitEq?.id ?? null;
-        const hitGen = !hitEq && isSdfPipeline ? hitTestGenerator(event.clientX, event.clientY) : null;
+        const hitGraph = !hitEq ? hitTestGraphExpr(event.clientX, event.clientY) : null;
+        const nextGraphHoverId = hitGraph?.id ?? null;
+        const hitGen =
+          !hitEq && !hitGraph && isSdfPipeline
+            ? hitTestGenerator(event.clientX, event.clientY)
+            : null;
         const nextGenHoverId = hitGen?.id ?? null;
-        if (nextEqHoverId !== hoveredEquationId || nextGenHoverId !== hoveredGeneratorId) {
+        if (
+          nextEqHoverId !== hoveredEquationId ||
+          nextGraphHoverId !== hoveredGraphId ||
+          nextGenHoverId !== hoveredGeneratorId
+        ) {
           hoveredEquationId = nextEqHoverId;
+          hoveredGraphId = nextGraphHoverId;
           hoveredGeneratorId = nextGenHoverId;
-          renderer.domElement.style.cursor = nextEqHoverId || nextGenHoverId ? 'grab' : '';
+          renderer.domElement.style.cursor =
+            nextEqHoverId || nextGraphHoverId || nextGenHoverId ? 'grab' : '';
           particleOverlayDirtyRef.current = true;
-        } else if (!nextEqHoverId && !nextGenHoverId && renderer.domElement.style.cursor === 'grab') {
+        } else if (
+          !nextEqHoverId &&
+          !nextGraphHoverId &&
+          !nextGenHoverId &&
+          renderer.domElement.style.cursor === 'grab'
+        ) {
           renderer.domElement.style.cursor = '';
         }
       } else {
-        if (hoveredGeneratorId !== null || hoveredEquationId !== null) {
+        if (
+          hoveredGeneratorId !== null ||
+          hoveredEquationId !== null ||
+          hoveredGraphId !== null
+        ) {
           hoveredGeneratorId = null;
           hoveredEquationId = null;
+          hoveredGraphId = null;
           particleOverlayDirtyRef.current = true;
         }
         if (renderer.domElement.style.cursor === 'grab') {
@@ -2252,6 +2348,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
       if (hoveredEquationId !== null && !equationDragState) {
         hoveredEquationId = null;
+        renderer.domElement.style.cursor = '';
+        particleOverlayDirtyRef.current = true;
+      }
+      if (hoveredGraphId !== null && !graphDragState) {
+        hoveredGraphId = null;
         renderer.domElement.style.cursor = '';
         particleOverlayDirtyRef.current = true;
       }
@@ -2359,6 +2460,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         hoveredEquationId = stillHoverEq?.id ?? null;
         renderer.domElement.style.cursor = stillHoverEq ? 'grab' : '';
         evaluateMathTelemetryAtCurrentHex();
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
+      if (graphDragState && event.pointerId === graphDragState.pointerId) {
+        graphDragState = null;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        const stillHoverGraph = hitTestGraphExpr(event.clientX, event.clientY);
+        hoveredGraphId = stillHoverGraph?.id ?? null;
+        renderer.domElement.style.cursor = stillHoverGraph ? 'grab' : '';
         particleOverlayDirtyRef.current = true;
         return;
       }
@@ -2777,7 +2890,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         }
         if (graphExpressionsRef.current.length > 0) {
           const isGraphInteractive =
-            Boolean(equationDragState || isPanningCatastrophe) ||
+            Boolean(equationDragState || graphDragState || isPanningCatastrophe) ||
             mathParametersRef.current.some((p) => p.animated) ||
             performance.now() - lastParamSliderChangeAtRef.current < 160;
           renderGraphExpressionsOverlay({
@@ -2791,6 +2904,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             expressions: graphExpressionsRef.current,
             compiledMap: compiledGraphExpressionsRef.current,
             params: mathParamValuesRef.current,
+            selectedGraphId: selectedGraphExpressionIdRef.current,
+            hoveredGraphId,
             isDark: activeThemeNow.isDark,
             implicitResolution: isGraphInteractive ? 72 : 120,
             cache: equationRenderCacheRef.current,
@@ -3304,7 +3419,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       // 2.3. Explicit & Implicit Graph Expressions Overlay
       if (graphExpressionsRef.current.length > 0) {
         const isGraphInteractive =
-          Boolean(equationDragState || isPanningCatastrophe) ||
+          Boolean(equationDragState || graphDragState || isPanningCatastrophe) ||
           mathParametersRef.current.some((p) => p.animated) ||
           performance.now() - lastParamSliderChangeAtRef.current < 160;
         renderGraphExpressionsOverlay({
@@ -3318,6 +3433,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           expressions: graphExpressionsRef.current,
           compiledMap: compiledGraphExpressionsRef.current,
           params: mathParamValuesRef.current,
+          selectedGraphId: selectedGraphExpressionIdRef.current,
+          hoveredGraphId,
           isDark: activeThemeNow.isDark,
           implicitResolution: isGraphInteractive ? 72 : 120,
           cache: equationRenderCacheRef.current,
@@ -5560,6 +5677,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     telemetryDirtyRef.current = true;
   };
 
+  updateGraphExpressionOriginRef.current = (id: string, ox: number, oy: number) => {
+    setGraphExpressions((prev) => {
+      const next = prev.map((expr) =>
+        expr.id === id ? { ...expr, origin: [ox, oy] as [number, number] } : expr
+      );
+      graphExpressionsRef.current = next;
+      return next;
+    });
+    particleOverlayDirtyRef.current = true;
+  };
+
   const handleDuplicateEquation = (id: string) => {
     const src = matrixEquationsRef.current.find((e) => e.id === id);
     if (!src) return;
@@ -5659,11 +5787,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const color = EQUATION_COLOR_PALETTE[prev.length % EQUATION_COLOR_PALETTE.length];
       const next: GraphExpression[] = [
         ...prev,
-        { id, source: '', visible: true, color },
+        { id, source: '', visible: true, color, origin: [0, 0] },
       ];
       graphExpressionsRef.current = next;
       return next;
     });
+    selectedGraphExpressionIdRef.current = id;
+    setSelectedGraphExpressionId(id);
     particleOverlayDirtyRef.current = true;
   };
 
@@ -5674,6 +5804,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const preset = findGraphExpressionPreset(presetId);
     if (!preset || preset.expressions.length === 0) return;
 
+    let lastAddedId: string | null = null;
     setGraphExpressions((prev) => {
       const replaceSoleEmpty =
         prev.length === 1 && prev[0].source.trim() === '';
@@ -5682,20 +5813,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ? Math.max(0, EQUATION_COLOR_PALETTE.indexOf(prev[0].color))
         : prev.length;
 
-      const added: GraphExpression[] = preset.expressions.map((source, idx) => ({
-        id: `graph-${++nextGraphExprIdRef.current}`,
-        source,
-        visible: true,
-        color:
-          EQUATION_COLOR_PALETTE[
-            (startColorIdx + idx) % EQUATION_COLOR_PALETTE.length
-          ],
-      }));
+      const added: GraphExpression[] = preset.expressions.map((source, idx) => {
+        const nextId = `graph-${++nextGraphExprIdRef.current}`;
+        lastAddedId = nextId;
+        return {
+          id: nextId,
+          source,
+          visible: true,
+          color:
+            EQUATION_COLOR_PALETTE[
+              (startColorIdx + idx) % EQUATION_COLOR_PALETTE.length
+            ],
+          origin: [0, 0] as [number, number],
+        };
+      });
 
       const next: GraphExpression[] = [...base, ...added];
       graphExpressionsRef.current = next;
       return next;
     });
+    if (lastAddedId) {
+      selectedGraphExpressionIdRef.current = lastAddedId;
+      setSelectedGraphExpressionId(lastAddedId);
+    }
 
     const effectiveParams = paramOverrides ?? preset.defaultParams;
     if (effectiveParams && Object.keys(effectiveParams).length > 0) {
@@ -5745,6 +5885,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     setGraphExpressions((prev) => {
       const next = prev.filter((expr) => expr.id !== id);
       graphExpressionsRef.current = next;
+      if (selectedGraphExpressionIdRef.current === id) {
+        const fallback = next[0]?.id ?? null;
+        selectedGraphExpressionIdRef.current = fallback;
+        setSelectedGraphExpressionId(fallback);
+      }
       return next;
     });
     particleOverlayDirtyRef.current = true;
@@ -6635,6 +6780,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               handleChangeActivePopover(activePopover === 'glyphs' ? null : 'glyphs'),
             graphExpressions,
             compiledGraphExpressions: compiledGraphExpressionsMap,
+            selectedGraphExpressionId,
+            onSelectGraphExpression: setSelectedGraphExpressionId,
             onAddGraphExpression: handleAddGraphExpression,
             presetLibraryOpen: presetLibraryTab !== null,
             onOpenPresetLibrary: (tab) => setPresetLibraryTab(tab),

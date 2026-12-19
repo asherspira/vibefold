@@ -15,7 +15,9 @@ import {
 } from '../utils/catastropheEquations';
 import {
   compileGraphList,
+  isCompiledParametric,
   sampleExplicitCurve,
+  sampleParametricCurve,
   type GraphBounds,
   type GraphPlotKind,
 } from '../utils/mathGraphCore/graphCore';
@@ -55,6 +57,10 @@ function formatPlotKindLabel(kind: GraphPlotKind | null): string {
       return '2D inequality';
     case 'definition':
       return 'Definition';
+    case 'parametric':
+      return 'Parametric curve';
+    case 'polar':
+      return 'Polar curve';
     default:
       return 'Expression';
   }
@@ -190,6 +196,35 @@ function drawGraphPresetPreview(
 
     if (compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x') {
       const sampled = sampleExplicitCurve(compiled, params, bounds, 320);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([]);
+      for (const strip of sampled.strips) {
+        if (strip.length < 4) continue;
+        ctx.beginPath();
+        ctx.moveTo(toSx(strip[0]), toSy(strip[1]));
+        for (let k = 2; k < strip.length; k += 2) {
+          ctx.lineTo(toSx(strip[k]), toSy(strip[k + 1]));
+        }
+        ctx.stroke();
+      }
+      return;
+    }
+
+    if (isCompiledParametric(compiled)) {
+      const [tMin, tMax] = compiled.evaluateRange(params);
+      if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+        return;
+      }
+      const turns = Math.max(1, (tMax - tMin) / (2 * Math.PI));
+      const sampled = sampleParametricCurve(
+        compiled,
+        params,
+        tMin,
+        tMax,
+        bounds,
+        Math.min(2400, Math.round(360 * Math.min(turns, 6)))
+      );
       ctx.strokeStyle = color;
       ctx.lineWidth = 2;
       ctx.setLineDash([]);

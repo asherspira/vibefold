@@ -36,9 +36,10 @@ import {
   type ViewProjectionState,
 } from '../utils/catastropheEquations';
 import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
-import type {
-  CompiledGraphExpr,
-  GraphExpression,
+import {
+  isCompiledParametric,
+  type CompiledGraphExpr,
+  type GraphExpression,
 } from '../utils/mathGraphCore/graphCore';
 import type { PresetObjectTypeId } from '../utils/catastrophePresetLibrary';
 
@@ -142,11 +143,38 @@ export interface CatastropheEquationsSectionProps {
   onToggleGlyphViewer?: () => void;
   graphExpressions: readonly GraphExpression[];
   compiledGraphExpressions: ReadonlyMap<string, CompiledGraphExpr>;
+  selectedGraphExpressionId?: string | null;
+  onSelectGraphExpression?: (id: string | null) => void;
   onAddGraphExpression: () => void;
   presetLibraryOpen?: boolean;
   onOpenPresetLibrary: (objectType: PresetObjectTypeId) => void;
   onUpdateGraphExpression: (id: string, patch: Partial<GraphExpression>) => void;
   onDeleteGraphExpression: (id: string) => void;
+}
+
+function formatAssumedGraphType(
+  compiled: CompiledGraphExpr | undefined,
+  source: string
+): string {
+  if (source.trim() === '') return 'empty';
+  switch (compiled?.kind) {
+    case 'parametric':
+      return 'parametric';
+    case 'polar':
+      return 'polar';
+    case 'explicit-y':
+      return 'explicit · y = f(x)';
+    case 'explicit-x':
+      return 'explicit · x = g(y)';
+    case 'implicit':
+      return 'implicit';
+    case 'inequality':
+      return 'inequality';
+    case 'definition':
+      return 'definition';
+    default:
+      return compiled?.error ? 'invalid expression' : 'expression';
+  }
 }
 
 export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionProps> = ({
@@ -172,6 +200,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   onToggleGlyphViewer,
   graphExpressions,
   compiledGraphExpressions,
+  selectedGraphExpressionId = null,
+  onSelectGraphExpression,
   onAddGraphExpression,
   presetLibraryOpen = false,
   onOpenPresetLibrary,
@@ -1021,15 +1051,41 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
               <div className="flex flex-col gap-1">
                 {graphExpressions.map((expr, idx) => {
                   const compiled = compiledGraphExpressions.get(expr.id);
-                  const rowError = compiled?.error ?? null;
                   const isDefinition = compiled?.kind === 'definition';
+                  const isParametricRow =
+                    compiled?.kind === 'parametric' || compiled?.kind === 'polar';
+                  let dynamicRangeError: string | null = null;
+                  if (
+                    compiled &&
+                    compiled.error === null &&
+                    isCompiledParametric(compiled)
+                  ) {
+                    const [tLo, tHi] = compiled.evaluateRange(paramValues);
+                    if (!Number.isFinite(tLo) || !Number.isFinite(tHi)) {
+                      dynamicRangeError = 'Invalid t range';
+                    } else if (tHi <= tLo) {
+                      dynamicRangeError = 't max must be greater than t min';
+                    }
+                  }
+                  const rowError = compiled?.error ?? dynamicRangeError;
+                  const isSelectedGraph = expr.id === selectedGraphExpressionId;
+                  const assumedTypeLabel = formatAssumedGraphType(compiled, expr.source);
+                  const ox = expr.origin?.[0] ?? 0;
+                  const oy = expr.origin?.[1] ?? 0;
+                  const isOriginOffset = Math.abs(ox) > 1e-4 || Math.abs(oy) > 1e-4;
+                  const showOriginMeta =
+                    !isDefinition &&
+                    Boolean(compiled && compiled.error === null && compiled.kind !== null);
                   return (
                     <div
                       key={expr.id}
+                      onMouseDown={() => onSelectGraphExpression?.(expr.id)}
                       className={`flex flex-col gap-1 rounded border px-1.5 py-1 transition ${
                         rowError
                           ? 'border-rose-500/70 bg-rose-950/20'
-                          : 'border-slate-800/80 bg-slate-950/50'
+                          : isSelectedGraph
+                            ? 'border-cyan-500/65 bg-slate-900/80'
+                            : 'border-slate-800/80 bg-slate-950/50 hover:border-slate-700/90'
                       }`}
                     >
                       <div className="flex items-center gap-1.5">
@@ -1058,8 +1114,9 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           type="text"
                           spellCheck={false}
                           value={expr.source}
-                          placeholder="y = sin(a x)  or  x = y^2"
+                          placeholder="y = sin(a x), (cos(t), sin(t)), or r = 1 - cos(t)"
                           aria-label={`Graph expression ${idx + 1}`}
+                          onFocus={() => onSelectGraphExpression?.(expr.id)}
                           onChange={(e) =>
                             onUpdateGraphExpression(expr.id, { source: e.target.value })
                           }
@@ -1106,6 +1163,74 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                             <Trash2 className="h-3 w-3" />
                           </button>
                         </div>
+                      </div>
+
+                      {isParametricRow && (
+                        <div className="flex items-center gap-1.5 pl-5">
+                          <label className="flex min-w-0 flex-1 items-center gap-1 font-mono text-[9px] text-slate-400">
+                            <span className="shrink-0 select-none">t min</span>
+                            <input
+                              type="text"
+                              spellCheck={false}
+                              value={expr.tMin ?? ''}
+                              placeholder="0"
+                              aria-label={`Expression ${idx + 1} t min`}
+                              onChange={(e) =>
+                                onUpdateGraphExpression(expr.id, { tMin: e.target.value })
+                              }
+                              className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-200 placeholder:text-slate-600 outline-none transition focus:border-cyan-500/70"
+                            />
+                          </label>
+                          <label className="flex min-w-0 flex-1 items-center gap-1 font-mono text-[9px] text-slate-400">
+                            <span className="shrink-0 select-none">t max</span>
+                            <input
+                              type="text"
+                              spellCheck={false}
+                              value={expr.tMax ?? ''}
+                              placeholder="2*pi"
+                              aria-label={`Expression ${idx + 1} t max`}
+                              onChange={(e) =>
+                                onUpdateGraphExpression(expr.id, { tMax: e.target.value })
+                              }
+                              className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-200 placeholder:text-slate-600 outline-none transition focus:border-cyan-500/70"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 pl-5 text-[9px]">
+                        <span
+                          className={`truncate ${
+                            rowError
+                              ? 'text-rose-400/90'
+                              : isDefinition
+                                ? 'text-amber-300/80'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {assumedTypeLabel}
+                        </span>
+
+                        {showOriginMeta && (
+                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[9px] text-slate-500 tabular-nums">
+                            <span title="Drag the curve's origin handle on the canvas to reposition it">
+                              ({ox.toFixed(2)}, {oy.toFixed(2)})
+                            </span>
+                            {isOriginOffset && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onUpdateGraphExpression(expr.id, { origin: [0, 0] });
+                                }}
+                                title="Reset origin to (0, 0)"
+                                className="text-cyan-400/90 transition hover:text-cyan-200"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {rowError && (

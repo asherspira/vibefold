@@ -5,8 +5,10 @@ import test from 'node:test';
 import { evaluate as globalEvaluate } from 'mathjs';
 import {
   compileGraphList,
+  isCompiledParametric,
   mathjsEvaluator,
   sampleExplicitCurve,
+  sampleParametricCurve,
 } from './mathGraphCore/graphCore.ts';
 import {
   sampleImplicitContours,
@@ -814,6 +816,193 @@ test('predefined graph expression presets compile cleanly with valid default par
   assert.deepEqual(fanCompiled.get('r')!.symbols, ['a']);
 });
 
+test('Phase 3C: parametric tuples compile, evaluate, sample circles & Lissajous, and bind t/theta', () => {
+  const circle = mathjsEvaluator.compile('(cos(t), sin(t))');
+  assert.equal(circle.error, null);
+  assert.equal(circle.kind, 'parametric');
+  assert.deepEqual(circle.symbols, []);
+  assert.ok(isCompiledParametric(circle));
+
+  const [t0, t1] = circle.evaluateRange({});
+  assert.ok(Math.abs(t0 - 0) < 1e-12);
+  assert.ok(Math.abs(t1 - 2 * Math.PI) < 1e-12);
+
+  const sampled = sampleParametricCurve(
+    circle,
+    {},
+    t0,
+    t1,
+    { minX: -2, maxX: 2, minY: -2, maxY: 2 },
+    256
+  );
+  assert.equal(sampled.strips.length, 1);
+  const strip = sampled.strips[0];
+  assert.equal(strip.length, 256 * 2);
+  for (let i = 0; i < strip.length; i += 2) {
+    const r = Math.hypot(strip[i], strip[i + 1]);
+    assert.ok(Math.abs(r - 1) < 1e-9, `expected unit circle radius 1, got ${r}`);
+  }
+
+  // Nivalis Lissajous example
+  const lissajous = mathjsEvaluator.compile('(4sin(4t), 3sin(3t))');
+  assert.equal(lissajous.error, null);
+  assert.equal(lissajous.kind, 'parametric');
+  assert.deepEqual(lissajous.symbols, []);
+  assert.ok(isCompiledParametric(lissajous));
+  const [lx, ly] = lissajous.evaluatePoint(Math.PI / 8, {});
+  assert.ok(Math.abs(lx - 4) < 1e-9);
+  assert.ok(Math.abs(ly - 3 * Math.sin((3 * Math.PI) / 8)) < 1e-9);
+
+  // theta is bound and free parameters become sliders
+  const ellipse = mathjsEvaluator.compile('(a * cos(theta), b * sin(theta))');
+  assert.equal(ellipse.error, null);
+  assert.equal(ellipse.kind, 'parametric');
+  assert.deepEqual(ellipse.symbols, ['a', 'b']);
+  assert.ok(isCompiledParametric(ellipse));
+  const [ex, ey] = ellipse.evaluatePoint(Math.PI / 2, { a: 3, b: 5 });
+  assert.ok(Math.abs(ex) < 1e-9);
+  assert.ok(Math.abs(ey - 5) < 1e-9);
+
+  // Non-tuple parenthesized expression stays explicit-y
+  const factored = mathjsEvaluator.compile('(x + 1) * (x - 1)');
+  assert.equal(factored.error, null);
+  assert.equal(factored.kind, 'explicit-y');
+  assert.equal(factored.evaluate({ x: 3 }), 8);
+
+  // Parametric tuples cannot use x or y, and must have exactly 2 components
+  const badXY = mathjsEvaluator.compile('(x, sin(t))');
+  assert.ok(badXY.error !== null);
+  const badTriple = mathjsEvaluator.compile('(cos(t), sin(t), t)');
+  assert.ok(badTriple.error !== null);
+});
+
+test('Phase 3C: polar curves compile with t and theta, keep r = 2x implicit, and keep t free elsewhere', () => {
+  const cardioid = mathjsEvaluator.compile('r = 1 - cos(t)');
+  assert.equal(cardioid.error, null);
+  assert.equal(cardioid.kind, 'polar');
+  assert.deepEqual(cardioid.symbols, []);
+  assert.ok(isCompiledParametric(cardioid));
+
+  const [x0, y0] = cardioid.evaluatePoint(0, {});
+  assert.ok(Math.abs(x0) < 1e-9 && Math.abs(y0) < 1e-9);
+  const [xHalf, yHalf] = cardioid.evaluatePoint(Math.PI / 2, {});
+  assert.ok(Math.abs(xHalf) < 1e-9 && Math.abs(yHalf - 1) < 1e-9);
+  const [xPi, yPi] = cardioid.evaluatePoint(Math.PI, {});
+  assert.ok(Math.abs(xPi - -2) < 1e-9 && Math.abs(yPi) < 1e-9);
+
+  // theta alias
+  const cardioidTheta = mathjsEvaluator.compile('r = 1 - cos(theta)');
+  assert.equal(cardioidTheta.error, null);
+  assert.equal(cardioidTheta.kind, 'polar');
+  assert.deepEqual(cardioidTheta.symbols, []);
+  assert.ok(isCompiledParametric(cardioidTheta));
+  const [tx, ty] = cardioidTheta.evaluatePoint(Math.PI, {});
+  assert.ok(Math.abs(tx - -2) < 1e-9 && Math.abs(ty) < 1e-9);
+
+  // Polar with free slider parameter
+  const rose = mathjsEvaluator.compile('r = a * sin(3 * t)');
+  assert.equal(rose.error, null);
+  assert.equal(rose.kind, 'polar');
+  assert.deepEqual(rose.symbols, ['a']);
+
+  // Phase 2 fallback preserved when RHS uses x or y
+  const implicitLine = mathjsEvaluator.compile('r = 2x');
+  assert.equal(implicitLine.error, null);
+  assert.equal(implicitLine.kind, 'implicit');
+  assert.deepEqual(implicitLine.symbols, ['r']);
+
+  // Constant assignment r = 3 stays a definition row (Phase 3B)
+  const constMap = compileGraphList([
+    { id: 'rad', source: 'r = 3' },
+    { id: 'circ', source: 'x^2 + y^2 = r^2' },
+  ]);
+  assert.equal(constMap.get('rad')!.kind, 'definition');
+  assert.equal(constMap.get('circ')!.kind, 'implicit');
+  assert.deepEqual(constMap.get('circ')!.symbols, []);
+
+  // Outside parametric/polar rows, t remains a free slider symbol
+  const explicitWithT = mathjsEvaluator.compile('y = sin(t * x)');
+  assert.equal(explicitWithT.error, null);
+  assert.equal(explicitWithT.kind, 'explicit-y');
+  assert.deepEqual(explicitWithT.symbols, ['t']);
+});
+
+test('Phase 3C: tMin/tMax expressions, range errors, asymptote breaks, and user definitions', () => {
+  // Parameterized tMin / tMax expressions discover slider symbols
+  const rangedMap = compileGraphList([
+    { id: 'arc', source: '(cos(t), sin(t))', tMin: 'pi/2', tMax: '2*a' },
+  ]);
+  const arc = rangedMap.get('arc')!;
+  assert.equal(arc.error, null);
+  assert.equal(arc.kind, 'parametric');
+  assert.deepEqual(arc.symbols, ['a']);
+  assert.ok(isCompiledParametric(arc));
+  const [lo, hi] = arc.evaluateRange({ a: 2 });
+  assert.ok(Math.abs(lo - Math.PI / 2) < 1e-9);
+  assert.ok(Math.abs(hi - 4) < 1e-9);
+
+  // Invalid tMin / tMax syntax and tMax <= tMin report row errors while keeping kind
+  const badRanges = compileGraphList([
+    { id: 'badSyntax', source: '(cos(t), sin(t))', tMin: '0', tMax: 'pi/' },
+    { id: 'reversed', source: '(cos(t), sin(t))', tMin: '2*pi', tMax: '0' },
+    { id: 'equal', source: 'r = 1 - cos(t)', tMin: '1', tMax: '1' },
+    { id: 'usesT', source: '(cos(t), sin(t))', tMin: 't', tMax: '2*pi' },
+  ]);
+  assert.equal(badRanges.get('badSyntax')!.kind, 'parametric');
+  assert.ok(badRanges.get('badSyntax')!.error !== null);
+  assert.equal(badRanges.get('reversed')!.kind, 'parametric');
+  assert.equal(badRanges.get('reversed')!.error, 't max must be greater than t min');
+  assert.equal(badRanges.get('equal')!.kind, 'polar');
+  assert.equal(badRanges.get('equal')!.error, 't max must be greater than t min');
+  assert.ok(badRanges.get('usesT')!.error !== null);
+
+  // Discontinuity / asymptote breaking on parametric curves
+  const tanCurve = mathjsEvaluator.compile('(t, tan(t))');
+  assert.ok(isCompiledParametric(tanCurve));
+  const tanSampled = sampleParametricCurve(
+    tanCurve,
+    {},
+    0,
+    Math.PI,
+    { minX: 0, maxX: 4, minY: -4, maxY: 4 },
+    200
+  );
+  assert.ok(
+    tanSampled.strips.length >= 2,
+    `expected asymptote split into >= 2 strips, got ${tanSampled.strips.length}`
+  );
+
+  // Non-finite samples cleanly split/trim strips
+  const sqrtCurve = mathjsEvaluator.compile('(t, sqrt(t))');
+  assert.ok(isCompiledParametric(sqrtCurve));
+  const sqrtSampled = sampleParametricCurve(
+    sqrtCurve,
+    {},
+    -1,
+    1,
+    { minX: -2, maxX: 2, minY: -2, maxY: 2 },
+    101
+  );
+  assert.equal(sqrtSampled.strips.length, 1);
+  assert.ok(sqrtSampled.strips[0][0] >= 0);
+
+  // User definitions work inside parametric & polar rows; bound t shadows outer constant t
+  const defMap = compileGraphList([
+    { id: 'fn', source: 'f(u) = cos(u)' },
+    { id: 'k', source: 'k = 2' },
+    { id: 'outerT', source: 't = 5' },
+    { id: 'p', source: '(k * f(t), sin(t))' },
+  ]);
+  const p = defMap.get('p')!;
+  assert.equal(p.error, null);
+  assert.equal(p.kind, 'parametric');
+  assert.deepEqual(p.symbols, []);
+  assert.ok(isCompiledParametric(p));
+  const [px, py] = p.evaluatePoint(0, {});
+  assert.ok(Math.abs(px - 2) < 1e-9);
+  assert.ok(Math.abs(py - 0) < 1e-9);
+});
+
 test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrophe* imports', () => {
   const allowedTargets: Record<string, Set<string>> = {
     'graphCore.ts': new Set([
@@ -822,9 +1011,18 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
       './functions.ts',
       './definitions',
       './definitions.ts',
+      './parametric',
+      './parametric.ts',
     ]),
     'functions.ts': new Set(['mathjs']),
     'definitions.ts': new Set(['mathjs']),
+    'parametric.ts': new Set([
+      'mathjs',
+      './definitions',
+      './definitions.ts',
+      './graphCore',
+      './graphCore.ts',
+    ]),
     'implicit.ts': new Set(['./graphCore', './graphCore.ts']),
     'presets.ts': new Set([]),
   };

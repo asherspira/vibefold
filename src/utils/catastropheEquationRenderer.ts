@@ -22,7 +22,9 @@ import {
   type PlacedMatrixEquation,
 } from './catastropheEquations';
 import {
+  isCompiledParametric,
   sampleExplicitCurve,
+  sampleParametricCurve,
   type CompiledGraphExpr,
   type GraphExpression,
   type SampledCurve,
@@ -35,6 +37,7 @@ import {
 export interface CachedGraphEntry {
   key: string;
   explicit?: SampledCurve;
+  parametric?: SampledCurve;
   implicit?: ImplicitSampleResult;
   polylines?: Float64Array[];
 }
@@ -1017,6 +1020,75 @@ export function hitTestEquationOrigin(
   return null;
 }
 
+/**
+ * Tests whether a top-down CSS pixel `(sx, sy)` hits any visible, compiled,
+ * non-definition graph expression's origin handle (checking the selected row first).
+ */
+export function hitTestGraphExpressionOrigin(
+  sx: number,
+  sy: number,
+  expressions: readonly GraphExpression[],
+  compiledMap: ReadonlyMap<string, CompiledGraphExpr>,
+  selectedGraphId: string | null,
+  width: number,
+  height: number,
+  controlCenter: readonly [number, number],
+  orthoScale: number,
+  viewProj: Mat3RowMajor,
+  hitRadiusPx: number = 15
+): GraphExpression | null {
+  const isDraggable = (expr: GraphExpression): boolean => {
+    if (!expr.visible) return false;
+    const comp = compiledMap.get(expr.id);
+    return Boolean(
+      comp &&
+        comp.error === null &&
+        comp.kind !== null &&
+        comp.kind !== 'definition'
+    );
+  };
+
+  if (selectedGraphId) {
+    const sel = expressions.find((e) => e.id === selectedGraphId);
+    if (sel && isDraggable(sel)) {
+      const ox = sel.origin?.[0] ?? 0;
+      const oy = sel.origin?.[1] ?? 0;
+      const pt = controlToScreenProjected(
+        ox,
+        oy,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      if (pt && Math.hypot(pt[0] - sx, pt[1] - sy) <= hitRadiusPx) {
+        return sel;
+      }
+    }
+  }
+
+  for (let i = expressions.length - 1; i >= 0; i--) {
+    const expr = expressions[i];
+    if (!isDraggable(expr)) continue;
+    const ox = expr.origin?.[0] ?? 0;
+    const oy = expr.origin?.[1] ?? 0;
+    const pt = controlToScreenProjected(
+      ox,
+      oy,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj
+    );
+    if (pt && Math.hypot(pt[0] - sx, pt[1] - sy) <= hitRadiusPx) {
+      return expr;
+    }
+  }
+  return null;
+}
+
 export interface RenderGraphExpressionsOptions {
   ctx: CanvasRenderingContext2D;
   width: number;
@@ -1028,10 +1100,138 @@ export interface RenderGraphExpressionsOptions {
   expressions: readonly GraphExpression[];
   compiledMap: ReadonlyMap<string, CompiledGraphExpr>;
   params: Readonly<Record<string, number>>;
+  selectedGraphId?: string | null;
+  hoveredGraphId?: string | null;
   isDark: boolean;
   /** Implicit/inequality grid cells per axis (default 120; ~72 while panning/dragging/animating). */
   implicitResolution?: number;
   cache: EquationRenderCache;
+}
+
+function formatGraphOriginKindShort(kind: CompiledGraphExpr['kind']): string {
+  switch (kind) {
+    case 'parametric':
+      return 'parametric';
+    case 'polar':
+      return 'polar';
+    case 'explicit-y':
+      return 'y = f(x)';
+    case 'explicit-x':
+      return 'x = g(y)';
+    case 'implicit':
+      return 'implicit';
+    case 'inequality':
+      return 'inequality';
+    default:
+      return 'graph';
+  }
+}
+
+function drawOriginHandleForGraphExpression(
+  ctx: CanvasRenderingContext2D,
+  expr: GraphExpression,
+  kind: CompiledGraphExpr['kind'],
+  isSelected: boolean,
+  isHovered: boolean,
+  width: number,
+  height: number,
+  controlCenter: readonly [number, number],
+  orthoScale: number,
+  viewProj: Mat3RowMajor,
+  isDark: boolean
+): void {
+  const ox = expr.origin?.[0] ?? 0;
+  const oy = expr.origin?.[1] ?? 0;
+  const originPt = controlToScreenProjected(
+    ox,
+    oy,
+    width,
+    height,
+    controlCenter,
+    orthoScale,
+    viewProj
+  );
+  if (!originPt) return;
+  const [cx, cy] = originPt;
+  if (cx < -60 || cx > width + 60 || cy < -60 || cy > height + 60) return;
+
+  ctx.save();
+
+  // Outer highlight ring when selected or hovered
+  if (isSelected || isHovered) {
+    ctx.strokeStyle = expr.color;
+    ctx.lineWidth = isHovered ? 1.7 : 1.35;
+    ctx.globalAlpha = isHovered ? 0.92 : 0.72;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 11.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // Diamond-ring reticle distinct from matrix equation circles while matching precision lab language
+  ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.86)' : 'rgba(255, 255, 255, 0.92)';
+  ctx.strokeStyle = expr.color;
+  ctx.lineWidth = 1.85;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Crosshair registration ticks
+  ctx.beginPath();
+  ctx.moveTo(cx - 9.5, cy);
+  ctx.lineTo(cx - 3.5, cy);
+  ctx.moveTo(cx + 3.5, cy);
+  ctx.lineTo(cx + 9.5, cy);
+  ctx.moveTo(cx, cy - 9.5);
+  ctx.lineTo(cx, cy - 3.5);
+  ctx.moveTo(cx, cy + 3.5);
+  ctx.lineTo(cx, cy + 9.5);
+  ctx.stroke();
+
+  // Center pin dot
+  ctx.fillStyle = expr.color;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Show compact coordinate & type readout tag when hovered, selected, or offset from (0, 0)
+  const isOffset = Math.abs(ox) > 1e-4 || Math.abs(oy) > 1e-4;
+  if (isHovered || isSelected || isOffset) {
+    const uiMono =
+      typeof document !== 'undefined'
+        ? getComputedStyle(document.documentElement)
+            .getPropertyValue('--font-ui-mono')
+            .trim() || 'ui-monospace, SFMono-Regular, Menlo, monospace'
+        : 'ui-monospace, SFMono-Regular, Menlo, monospace';
+    const label = `${formatGraphOriginKindShort(kind)} (${ox.toFixed(2)}, ${oy.toFixed(2)})`;
+    ctx.font = `600 10px ${uiMono}`;
+    const metrics = ctx.measureText(label);
+    const padX = 5;
+    const tagW = metrics.width + padX * 2;
+    const tagH = 16;
+    const tagX = cx + 12;
+    const tagY = cy - 19;
+
+    ctx.fillStyle = isDark ? 'rgba(9, 13, 22, 0.84)' : 'rgba(248, 250, 252, 0.92)';
+    ctx.strokeStyle =
+      isHovered || isSelected
+        ? expr.color
+        : isDark
+          ? 'rgba(148, 163, 184, 0.3)'
+          : 'rgba(15, 23, 42, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(tagX, tagY, tagW, tagH, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isDark ? '#f1f5f9' : '#0f172a';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, tagX + padX, tagY + tagH * 0.5 + 0.5);
+  }
+
+  ctx.restore();
 }
 
 function buildGraphRowCacheKey(
@@ -1042,8 +1242,14 @@ function buildGraphRowCacheKey(
   resolution: number,
   definitionsFingerprint: string
 ): string {
+  const ox = expr.origin?.[0] ?? 0;
+  const oy = expr.origin?.[1] ?? 0;
   const parts: string[] = [
     expr.source,
+    expr.tMin ?? '',
+    expr.tMax ?? '',
+    ox.toFixed(4),
+    oy.toFixed(4),
     compiled.kind ?? '',
     compiled.op ?? '',
     String(resolution),
@@ -1185,6 +1391,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     expressions,
     compiledMap,
     params,
+    selectedGraphId = null,
+    hoveredGraphId = null,
     isDark,
     implicitResolution = 120,
     cache,
@@ -1250,13 +1458,37 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       continue;
     }
 
+    const ox = expr.origin?.[0] ?? 0;
+    const oy = expr.origin?.[1] ?? 0;
+    const localBounds = {
+      minX: bounds.minX - ox,
+      maxX: bounds.maxX - ox,
+      minY: bounds.minY - oy,
+      maxY: bounds.maxY - oy,
+    };
+
     const isExplicit =
       compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
-    const rowResolution = isExplicit
-      ? compiled.kind === 'explicit-x'
-        ? samplesY
-        : samplesX
-      : impRes;
+    const isParametric = isCompiledParametric(compiled);
+
+    let tMinVal = 0;
+    let tMaxVal = Math.PI * 2;
+    let rowResolution: number;
+
+    if (isExplicit) {
+      rowResolution = compiled.kind === 'explicit-x' ? samplesY : samplesX;
+    } else if (isParametric) {
+      const [lo, hi] = compiled.evaluateRange(params);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+        continue;
+      }
+      tMinVal = lo;
+      tMaxVal = hi;
+      const turns = Math.max(1, (tMaxVal - tMinVal) / (2 * Math.PI));
+      rowResolution = Math.min(8000, Math.round(samplesX * Math.min(turns, 12)));
+    } else {
+      rowResolution = impRes;
+    }
 
     const rowKey = buildGraphRowCacheKey(
       expr,
@@ -1272,10 +1504,22 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       if (isExplicit) {
         entry = {
           key: rowKey,
-          explicit: sampleExplicitCurve(compiled, params, bounds, rowResolution),
+          explicit: sampleExplicitCurve(compiled, params, localBounds, rowResolution),
+        };
+      } else if (isParametric) {
+        entry = {
+          key: rowKey,
+          parametric: sampleParametricCurve(
+            compiled,
+            params,
+            tMinVal,
+            tMaxVal,
+            localBounds,
+            rowResolution
+          ),
         };
       } else {
-        const implicit = sampleImplicitField(compiled, params, bounds, rowResolution);
+        const implicit = sampleImplicitField(compiled, params, localBounds, rowResolution);
         entry = {
           key: rowKey,
           implicit,
@@ -1285,8 +1529,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       cache.graphEntriesById.set(expr.id, entry);
     }
 
-    if (isExplicit) {
-      const sampled = entry.explicit;
+    if (isExplicit || isParametric) {
+      const sampled = isExplicit ? entry.explicit : entry.parametric;
       if (!sampled || sampled.strips.length === 0) continue;
 
       ctx.beginPath();
@@ -1295,11 +1539,13 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       for (let sIdx = 0; sIdx < sampled.strips.length; sIdx++) {
         const strip = sampled.strips[sIdx];
         let started = false;
+        let prevX = 0;
+        let prevY = 0;
 
         for (let p = 0; p < strip.length; p += 2) {
           const pt = controlToScreenProjected(
-            strip[p],
-            strip[p + 1],
+            strip[p] + ox,
+            strip[p + 1] + oy,
             width,
             height,
             controlCenter,
@@ -1310,6 +1556,13 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
             started = false;
             continue;
           }
+          if (
+            isParametric &&
+            started &&
+            Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx
+          ) {
+            started = false;
+          }
           if (!started) {
             ctx.moveTo(pt[0], pt[1]);
             started = true;
@@ -1317,6 +1570,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
             ctx.lineTo(pt[0], pt[1]);
             hasSegment = true;
           }
+          prevX = pt[0];
+          prevY = pt[1];
         }
       }
 
@@ -1344,8 +1599,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
 
       for (let k = 0; k < fill.length; k += 6) {
         const p0 = controlToScreenProjected(
-          fill[k],
-          fill[k + 1],
+          fill[k] + ox,
+          fill[k + 1] + oy,
           width,
           height,
           controlCenter,
@@ -1353,8 +1608,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
           viewProj
         );
         const p1 = controlToScreenProjected(
-          fill[k + 2],
-          fill[k + 3],
+          fill[k + 2] + ox,
+          fill[k + 3] + oy,
           width,
           height,
           controlCenter,
@@ -1362,8 +1617,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
           viewProj
         );
         const p2 = controlToScreenProjected(
-          fill[k + 4],
-          fill[k + 5],
+          fill[k + 4] + ox,
+          fill[k + 5] + oy,
           width,
           height,
           controlCenter,
@@ -1409,8 +1664,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
 
         for (let p = 0; p < poly.length; p += 2) {
           const pt = controlToScreenProjected(
-            poly[p],
-            poly[p + 1],
+            poly[p] + ox,
+            poly[p + 1] + oy,
             width,
             height,
             controlCenter,
@@ -1448,6 +1703,34 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
         ctx.setLineDash([]);
       }
     }
+  }
+
+  // Pass 2: Draw draggable origin reticles on top of all curves so handles remain easy to grab
+  for (let i = 0; i < expressions.length; i++) {
+    const expr = expressions[i];
+    if (!expr.visible) continue;
+    const compiled = compiledMap.get(expr.id);
+    if (
+      !compiled ||
+      compiled.error !== null ||
+      compiled.kind === null ||
+      compiled.kind === 'definition'
+    ) {
+      continue;
+    }
+    drawOriginHandleForGraphExpression(
+      ctx,
+      expr,
+      compiled.kind,
+      expr.id === selectedGraphId,
+      expr.id === hoveredGraphId,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj,
+      isDark
+    );
   }
 
   ctx.restore();
