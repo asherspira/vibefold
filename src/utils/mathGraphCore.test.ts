@@ -559,7 +559,7 @@ test('Phase 3A: shader-style functions match GLSL/razorgrid results and report a
   approx(mathjsEvaluator.compile('degrees(x)').evaluate({ x: Math.PI }), 180, 1e-12);
 
   assert.equal(mathjsEvaluator.compile('mandel(x, 0)').evaluate({ x: 0 }), 1);
-  assert.equal(mathjsEvaluator.compile('mandel(x, 0)').evaluate({ x: 3 }), 0);
+  assert.equal(mathjsEvaluator.compile('mandel(x, 0)').evaluate({ x: 3 }), 1 / 12);
   const mHigh = mathjsEvaluator.compile('mandel(x, 0, 500)').evaluate({ x: 0 });
   assert.equal(mHigh, 1);
 
@@ -1001,6 +1001,135 @@ test('Phase 3C: tMin/tMax expressions, range errors, asymptote breaks, and user 
   const [px, py] = p.evaluatePoint(0, {});
   assert.ok(Math.abs(px - 2) < 1e-9);
   assert.ok(Math.abs(py - 0) < 1e-9);
+});
+
+test('Phase 3A review: hash, quant, and mandel match razorgrid field helpers', () => {
+  const hash17 = mathjsEvaluator.compile('hash(1.7)').evaluate({});
+  assert.ok(Math.abs(hash17 - 0.5081244609318674) < 1e-12, `hash(1.7) got ${hash17}`);
+  assert.equal(mathjsEvaluator.compile('hash(0.5)').evaluate({}), 0);
+  assert.equal(
+    mathjsEvaluator.compile('hash2(1.7, 0)').evaluate({}),
+    hash17,
+    'hash2(a, 0) must match hash(a)'
+  );
+
+  const badHash = mathjsEvaluator.compile('hash(1, 2)');
+  assert.equal(badHash.kind, null);
+  assert.ok(badHash.error !== null && badHash.error.includes('hash expects 1 argument'));
+
+  assert.equal(mathjsEvaluator.compile('quant(0.5, 2.6)').evaluate({}), 0.5);
+  assert.ok(
+    Math.abs(mathjsEvaluator.compile('quant(0.5, 0)').evaluate({}) - 1 / 3) < 1e-12,
+    'quant(0.5, 0) falls back to 4 levels'
+  );
+  assert.equal(mathjsEvaluator.compile('quant(-0.5)').evaluate({}), 0);
+  assert.equal(mathjsEvaluator.compile('quant(1.5)').evaluate({}), 1);
+
+  assert.equal(mathjsEvaluator.compile('mandel(3, 0)').evaluate({}), 1 / 12);
+  assert.equal(mathjsEvaluator.compile('mandel(0, 0)').evaluate({}), 1);
+  assert.equal(mathjsEvaluator.compile('julia(3, 0)').evaluate({}), 0);
+  const jCenter = mathjsEvaluator.compile('julia(0, 0)').evaluate({});
+  assert.ok(jCenter > 0 && jCenter <= 1, `expected julia(0, 0) in (0, 1], got ${jCenter}`);
+});
+
+test('Phase 3A review: beta and choose return NaN at denominator gamma poles', () => {
+  assert.ok(
+    Number.isNaN(mathjsEvaluator.compile('beta(0.5, -0.5)').evaluate({})),
+    'beta(0.5, -0.5) must be NaN at the Gamma(0) pole'
+  );
+  assert.ok(Number.isNaN(mathjsEvaluator.compile('B(0.5, -0.5)').evaluate({})));
+  assert.ok(
+    Number.isNaN(mathjsEvaluator.compile('choose(0.5, -1)').evaluate({})),
+    'choose must be NaN when Gamma(k+1) hits a pole'
+  );
+  assert.ok(Math.abs(mathjsEvaluator.compile('beta(2, 3)').evaluate({}) - 1 / 12) < 1e-9);
+});
+
+test('Phase 3B review: wrong arity in untaken ternary and piecewise branches is a row error', () => {
+  const ternaryMap = compileGraphList([
+    { id: 'f', source: 'f(x) = x' },
+    { id: 'bad', source: 'y = x > 5 ? f(1, 2) : 0' },
+  ]);
+  assert.equal(ternaryMap.get('f')!.error, null);
+  assert.equal(ternaryMap.get('bad')!.kind, null);
+  assert.equal(ternaryMap.get('bad')!.error, 'f expects 1 argument');
+
+  const braceMap = compileGraphList([
+    { id: 'f', source: 'f(x) = x' },
+    { id: 'bad', source: '{x < 0: f(x, 1), 0}' },
+  ]);
+  assert.equal(braceMap.get('bad')!.kind, null);
+  assert.equal(braceMap.get('bad')!.error, 'f expects 1 argument');
+
+  const builtin = mathjsEvaluator.compile('y = x > 5 ? sin(1, 2) : 0');
+  assert.equal(builtin.kind, null);
+  assert.ok(
+    builtin.error !== null && builtin.error.includes('sin expects 1 argument'),
+    `expected sin arity error, got "${builtin.error}"`
+  );
+
+  const takenStillWorks = mathjsEvaluator.compile('y = x > 5 ? 1 : 0');
+  assert.equal(takenStillWorks.error, null);
+  assert.equal(takenStillWorks.evaluate({ x: 1 }), 0);
+});
+
+test('Phase 3C review: parametric rows reject x/y leaked through definitions', () => {
+  const leakMap = compileGraphList([
+    { id: 'g', source: 'g(u) = u + x' },
+    { id: 'p', source: '(g(t), t)' },
+  ]);
+  assert.equal(leakMap.get('g')!.error, null);
+  assert.equal(leakMap.get('p')!.kind, 'parametric');
+  assert.ok(
+    leakMap.get('p')!.error !== null &&
+      leakMap.get('p')!.error!.toLowerCase().includes('cannot use x or y'),
+    `expected parametric x-leak error, got "${leakMap.get('p')!.error}"`
+  );
+
+  const nestedMap = compileGraphList([
+    { id: 'h', source: 'h(v) = v + y' },
+    { id: 'g', source: 'g(u) = h(u)' },
+    { id: 'p', source: '(g(t), t)' },
+  ]);
+  assert.ok(nestedMap.get('p')!.error !== null);
+
+  const okMap = compileGraphList([
+    { id: 'g', source: 'g(u) = u + 1' },
+    { id: 'p', source: '(g(t), t)' },
+  ]);
+  assert.equal(okMap.get('p')!.error, null);
+  assert.equal(okMap.get('p')!.kind, 'parametric');
+});
+
+test('Phase 3C review: polar classification looks through referenced definitions', () => {
+  const polarMap = compileGraphList([
+    { id: 'k', source: 'k = t' },
+    { id: 'r', source: 'r = k' },
+  ]);
+  assert.equal(polarMap.get('k')!.kind, 'definition');
+  assert.equal(polarMap.get('k')!.error, null);
+  assert.equal(polarMap.get('r')!.error, null);
+  assert.equal(polarMap.get('r')!.kind, 'polar');
+  assert.deepEqual(polarMap.get('r')!.symbols, []);
+  const polarR = polarMap.get('r')!;
+  assert.ok(isCompiledParametric(polarR));
+  const [px, py] = polarR.evaluatePoint(Math.PI / 2, {});
+  assert.ok(Math.abs(px) < 1e-9);
+  assert.ok(Math.abs(py - Math.PI / 2) < 1e-9);
+
+  const nested = compileGraphList([
+    { id: 'k', source: 'k = theta' },
+    { id: 'm', source: 'm = k' },
+    { id: 'r', source: 'r = m' },
+  ]);
+  assert.equal(nested.get('r')!.kind, 'polar');
+  assert.equal(nested.get('r')!.error, null);
+
+  const stillConst = compileGraphList([
+    { id: 'rad', source: 'r = 3' },
+    { id: 'circ', source: 'x^2 + y^2 = r^2' },
+  ]);
+  assert.equal(stillConst.get('rad')!.kind, 'definition');
 });
 
 test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrophe* imports', () => {

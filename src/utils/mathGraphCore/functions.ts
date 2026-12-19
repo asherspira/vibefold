@@ -21,11 +21,6 @@ export const GRAPH_CONSTANTS: Readonly<Record<string, number>> = {
 const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
-const INV_U32_MAX_PLUS_1 = 1 / 4294967296;
-
-// Reusable 4-byte scratch buffer for deterministic IEEE-754 float-bit hashing
-const hashFloatBuf = new Float32Array(1);
-const hashUintBuf = new Uint32Array(hashFloatBuf.buffer);
 
 function expectArgs(name: string, args: unknown[], count: number): void {
   if (args.length !== count) {
@@ -102,7 +97,7 @@ function betaImpl(a: number, b: number): number {
   const gb = logAbsGammaAndSign(b);
   if (!ga || !gb) return NaN;
   const gab = logAbsGammaAndSign(a + b);
-  if (!gab) return 0;
+  if (!gab) return NaN;
   const sign = ga.sign * gb.sign * gab.sign;
   return sign * Math.exp(ga.logAbs + gb.logAbs - gab.logAbs);
 }
@@ -124,7 +119,7 @@ function chooseImpl(n: number, k: number): number {
   if (!gn) return NaN;
   const gk = logAbsGammaAndSign(k + 1);
   const gnk = logAbsGammaAndSign(n - k + 1);
-  if (!gk || !gnk) return 0;
+  if (!gk || !gnk) return NaN;
   const sign = gn.sign * gk.sign * gnk.sign;
   return sign * Math.exp(gn.logAbs - gk.logAbs - gnk.logAbs);
 }
@@ -142,7 +137,7 @@ function fafactImpl(n: number, k: number): number {
   const gn = logAbsGammaAndSign(n + 1);
   if (!gn) return NaN;
   const gnk = logAbsGammaAndSign(n - k + 1);
-  if (!gnk) return 0;
+  if (!gnk) return NaN;
   return gn.sign * gnk.sign * Math.exp(gn.logAbs - gnk.logAbs);
 }
 
@@ -159,21 +154,51 @@ function rifactImpl(n: number, k: number): number {
   const gnk = logAbsGammaAndSign(n + k);
   if (!gnk) return NaN;
   const gn = logAbsGammaAndSign(n);
-  if (!gn) return 0;
+  if (!gn) return NaN;
   return gnk.sign * gn.sign * Math.exp(gnk.logAbs - gn.logAbs);
 }
 
-function floatBitsU32(x: number): number {
-  hashFloatBuf[0] = x === 0 ? 0 : x;
-  return hashUintBuf[0];
+/** razorgrid `fieldHash`: floored integer hash mapped into [0, 1). */
+function fieldHash(a = 0, b = 0): number {
+  let n =
+    (Math.imul(Math.floor(Number(a) || 0), 374761393) +
+      Math.imul(Math.floor(Number(b) || 0), 668265263)) |
+    0;
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
 }
 
-function hashU32(n: number): number {
-  let x = n >>> 0;
-  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
-  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  return x;
+/** razorgrid `fieldQuant`: posterise a unit value into `levels` steps. */
+function fieldQuant(value: number, levels = 4): number {
+  const count = Math.max(2, Math.round(Number(levels) || 4));
+  const unit = Math.min(Math.max(Number(value) || 0, 0), 1);
+  return Math.floor(unit * (1 - 1e-9) * count) / (count - 1);
+}
+
+/**
+ * Shared Mandelbrot/Julia escape loop matching razorgrid `fieldEscapeIter`,
+ * except Catastrophe Lab keeps its own maxIter cap (1–256) and default 12.
+ * Checks |z|² < 4 before stepping and returns n / limit, so a first-step
+ * escape yields 1/limit rather than 0.
+ */
+function fieldEscapeIter(
+  zr: number,
+  zi: number,
+  cr: number,
+  ci: number,
+  maxIter: number
+): number {
+  const limit = maxIter;
+  let real = zr;
+  let imag = zi;
+  let n = 0;
+  while (n < limit && real * real + imag * imag < 4) {
+    const nextR = real * real - imag * imag + cr;
+    imag = 2 * real * imag + ci;
+    real = nextR;
+    n += 1;
+  }
+  return n / limit;
 }
 
 /** Plain JS functions/constants registered on the private mathjs instance. */
@@ -407,27 +432,15 @@ export const GRAPH_FUNCTIONS: Record<string, unknown> = {
     expectArgsRange('quant', args, 1, 2);
     const x = asReal(args[0]);
     const levels = args.length === 2 ? asReal(args[1]) : 4;
-    if (Number.isNaN(x) || Number.isNaN(levels)) return NaN;
-    const c = Math.min(Math.max(x, 0), 1);
-    const steps = Math.max(1, Math.floor(levels));
-    if (steps <= 1) return 0;
-    const idx = Math.min(steps - 1, Math.floor(c * steps));
-    return idx / (steps - 1);
+    return fieldQuant(x, levels);
   },
   hash(...args: unknown[]): number {
     expectArgs('hash', args, 1);
-    const x = asReal(args[0]);
-    if (!Number.isFinite(x)) return NaN;
-    return hashU32(floatBitsU32(x)) * INV_U32_MAX_PLUS_1;
+    return fieldHash(asReal(args[0]), 0);
   },
   hash2(...args: unknown[]): number {
     expectArgs('hash2', args, 2);
-    const x = asReal(args[0]);
-    const y = asReal(args[1]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return NaN;
-    const hx = hashU32(floatBitsU32(x));
-    const hy = hashU32(floatBitsU32(y));
-    return hashU32(hx ^ Math.imul(hy, 0x9e3779b1)) * INV_U32_MAX_PLUS_1;
+    return fieldHash(asReal(args[0]), asReal(args[1]));
   },
   radians(...args: unknown[]): number {
     expectArgs('radians', args, 1);
@@ -446,18 +459,7 @@ export const GRAPH_FUNCTIONS: Record<string, unknown> = {
       return NaN;
     }
     const maxIter = Math.max(1, Math.min(256, Math.floor(rawMax)));
-    let zx = 0;
-    let zy = 0;
-    for (let i = 0; i < maxIter; i++) {
-      const nx = zx * zx - zy * zy + cx;
-      const ny = 2 * zx * zy + cy;
-      zx = nx;
-      zy = ny;
-      if (zx * zx + zy * zy > 4) {
-        return i / maxIter;
-      }
-    }
-    return 1;
+    return fieldEscapeIter(0, 0, cx, cy, maxIter);
   },
   julia(...args: unknown[]): number {
     expectArgsRange('julia', args, 2, 5);
@@ -476,17 +478,53 @@ export const GRAPH_FUNCTIONS: Record<string, unknown> = {
       return NaN;
     }
     const maxIter = Math.max(1, Math.min(256, Math.floor(rawMax)));
-    let zx = x;
-    let zy = y;
-    for (let i = 0; i < maxIter; i++) {
-      if (zx * zx + zy * zy > 4) {
-        return i / maxIter;
-      }
-      const nx = zx * zx - zy * zy + cx;
-      const ny = 2 * zx * zy + cy;
-      zx = nx;
-      zy = ny;
-    }
-    return 1;
+    return fieldEscapeIter(x, y, cx, cy, maxIter);
   },
+};
+
+/** Compile-time argument counts for functions registered on the private mathjs instance. */
+export const GRAPH_FUNCTION_ARITY: Readonly<Record<string, { min: number; max: number }>> = {
+  ln: { min: 1, max: 1 },
+  arcsin: { min: 1, max: 1 },
+  arccos: { min: 1, max: 1 },
+  arctan: { min: 1, max: 1 },
+  arctan2: { min: 2, max: 2 },
+  Gamma: { min: 1, max: 1 },
+  sgn: { min: 1, max: 1 },
+  exp2: { min: 1, max: 1 },
+  fact: { min: 1, max: 1 },
+  ifact: { min: 1, max: 1 },
+  choose: { min: 2, max: 2 },
+  N: { min: 1, max: 1 },
+  gausspdf: { min: 1, max: 1 },
+  B: { min: 2, max: 2 },
+  lg: { min: 1, max: 1 },
+  beta: { min: 2, max: 2 },
+  erfc: { min: 1, max: 1 },
+  sigmoid: { min: 1, max: 1 },
+  softplus: { min: 1, max: 1 },
+  fafact: { min: 2, max: 2 },
+  rifact: { min: 2, max: 2 },
+  and: { min: 2, max: 2 },
+  or: { min: 2, max: 2 },
+  xor: { min: 2, max: 2 },
+  not: { min: 1, max: 1 },
+  clamp: { min: 3, max: 3 },
+  saturate: { min: 1, max: 1 },
+  lerp: { min: 3, max: 3 },
+  mix: { min: 3, max: 3 },
+  step: { min: 2, max: 2 },
+  smoothstep: { min: 3, max: 3 },
+  fract: { min: 1, max: 1 },
+  frac: { min: 1, max: 1 },
+  inverseLerp: { min: 3, max: 3 },
+  remap: { min: 5, max: 5 },
+  pingpong: { min: 1, max: 2 },
+  quant: { min: 1, max: 2 },
+  hash: { min: 1, max: 1 },
+  hash2: { min: 2, max: 2 },
+  radians: { min: 1, max: 1 },
+  degrees: { min: 1, max: 1 },
+  mandel: { min: 2, max: 3 },
+  julia: { min: 2, max: 5 },
 };

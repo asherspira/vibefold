@@ -11,7 +11,7 @@
  */
 
 import { all, create, type EvalFunction, type MathNode } from 'mathjs';
-import { GRAPH_CONSTANTS, GRAPH_FUNCTIONS } from './functions.ts';
+import { GRAPH_CONSTANTS, GRAPH_FUNCTION_ARITY, GRAPH_FUNCTIONS } from './functions.ts';
 import {
   detectDefinitionHeader,
   resolveDefinitions,
@@ -552,6 +552,99 @@ function inspectAst(node: MathNode): AstInspection {
   };
 }
 
+function formatArityError(name: string, min: number, max: number): string {
+  if (min === max) {
+    return `${name} expects ${min} ${min === 1 ? 'argument' : 'arguments'}`;
+  }
+  return `${name} expects ${min} to ${max} arguments`;
+}
+
+function splitTypedSignature(sig: string): string[] {
+  if (!sig) return [];
+  return sig.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
+}
+
+function mathjsArityRange(fn: unknown): { min: number; max: number } | null {
+  if (!fn || typeof fn !== 'function') return null;
+  const signatures = (fn as { signatures?: Record<string, unknown> }).signatures;
+  if (!signatures) return null;
+  const keys = Object.keys(signatures);
+  if (keys.length === 0) return null;
+
+  let min = Infinity;
+  let max = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const parts = splitTypedSignature(keys[i]);
+    const rest = parts.some((part) => part.startsWith('...'));
+    if (parts.length === 0) {
+      min = Math.min(min, 0);
+      max = Math.max(max, 0);
+      continue;
+    }
+    if (rest) {
+      const required = parts.filter((part) => !part.startsWith('...')).length;
+      // mathjs rest signatures such as max(...any) still reject a zero-arg call
+      min = Math.min(min, Math.max(required, 1));
+      max = Number.POSITIVE_INFINITY;
+    } else {
+      min = Math.min(min, parts.length);
+      max = Math.max(max, parts.length);
+    }
+  }
+  if (!Number.isFinite(min)) return null;
+  return { min, max };
+}
+
+/**
+ * Walks every FunctionNode, including untaken ternary / piecewise branches, and
+ * reports the first argument-count mismatch for user-defined or built-in calls.
+ */
+function findCallArityError(
+  ast: MathNode,
+  userParamCounts: ReadonlyMap<string, number>
+): string | null {
+  let error: string | null = null;
+
+  ast.traverse((child: MathNode) => {
+    if (error !== null) return;
+    const node = child as unknown as {
+      type?: string;
+      isFunctionNode?: boolean;
+      fn?: { isSymbolNode?: boolean; name?: string };
+      args?: unknown[];
+    };
+    if (!node.isFunctionNode && node.type !== 'FunctionNode') return;
+    if (!node.fn || !node.fn.isSymbolNode || typeof node.fn.name !== 'string') return;
+    if (!Array.isArray(node.args)) return;
+
+    const name = node.fn.name;
+    const argc = node.args.length;
+
+    if (userParamCounts.has(name)) {
+      const expected = userParamCounts.get(name)!;
+      if (argc !== expected) {
+        error = formatArityError(name, expected, expected);
+      }
+      return;
+    }
+
+    const graphArity = GRAPH_FUNCTION_ARITY[name];
+    if (graphArity) {
+      if (argc < graphArity.min || argc > graphArity.max) {
+        error = formatArityError(name, graphArity.min, graphArity.max);
+      }
+      return;
+    }
+
+    const builtin = mathjsArityRange(graphMathRecord[name]);
+    if (builtin && (argc < builtin.min || argc > builtin.max)) {
+      error = formatArityError(name, builtin.min, builtin.max);
+    }
+  });
+
+  return error;
+}
+
 function compileAndProbe(
   ast: MathNode,
   probeScope: Record<string, unknown>
@@ -623,6 +716,146 @@ function resolveRowSymbols(
     symbols: Array.from(expanded).sort(),
     unavailableName: null,
   };
+}
+
+function expressionLeaksOuterXY(
+  info: AstInspection,
+  resolvedDefs: ResolvedDefinitions
+): boolean {
+  if (info.usesX || info.usesY) return true;
+  for (let i = 0; i < info.symbols.length; i++) {
+    if (resolvedDefs.leaksOuterXYByName.get(info.symbols[i])) return true;
+  }
+  for (let i = 0; i < info.calledFunctions.length; i++) {
+    if (resolvedDefs.leaksOuterXYByName.get(info.calledFunctions[i])) return true;
+  }
+  return false;
+}
+
+interface DefinitionBodyInfo {
+  params: Set<string>;
+  symbols: string[];
+  calledFunctions: string[];
+  usesX: boolean;
+  usesY: boolean;
+}
+
+function collectDefinitionBodyInfo(
+  candidates: readonly DefinitionCandidate[]
+): Map<string, DefinitionBodyInfo> {
+  const bodies = new Map<string, DefinitionBodyInfo>();
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (bodies.has(candidate.name)) continue;
+    const parsed = parseWithPiecewise(candidate.body);
+    if (parsed.error !== null || !parsed.ast) continue;
+    const info = inspectAst(parsed.ast);
+    if (info.unsupported) continue;
+    bodies.set(candidate.name, {
+      params: new Set(candidate.params),
+      symbols: info.symbols,
+      calledFunctions: info.calledFunctions,
+      usesX: info.usesX,
+      usesY: info.usesY,
+    });
+  }
+  return bodies;
+}
+
+function definitionDependsOnCurveParam(
+  name: string,
+  bodies: ReadonlyMap<string, DefinitionBodyInfo>,
+  visiting: Set<string>
+): boolean {
+  if (visiting.has(name)) return false;
+  const body = bodies.get(name);
+  if (!body) return false;
+  visiting.add(name);
+  for (let i = 0; i < body.symbols.length; i++) {
+    const sym = body.symbols[i];
+    if (body.params.has(sym)) continue;
+    if (sym === 't' || sym === 'theta') {
+      visiting.delete(name);
+      return true;
+    }
+    if (definitionDependsOnCurveParam(sym, bodies, visiting)) {
+      visiting.delete(name);
+      return true;
+    }
+  }
+  for (let i = 0; i < body.calledFunctions.length; i++) {
+    const fnName = body.calledFunctions[i];
+    if (body.params.has(fnName)) continue;
+    if (definitionDependsOnCurveParam(fnName, bodies, visiting)) {
+      visiting.delete(name);
+      return true;
+    }
+  }
+  visiting.delete(name);
+  return false;
+}
+
+function definitionLeaksXY(
+  name: string,
+  bodies: ReadonlyMap<string, DefinitionBodyInfo>,
+  visiting: Set<string>
+): boolean {
+  if (visiting.has(name)) return false;
+  const body = bodies.get(name);
+  if (!body) return false;
+  visiting.add(name);
+  if ((body.usesX && !body.params.has('x')) || (body.usesY && !body.params.has('y'))) {
+    visiting.delete(name);
+    return true;
+  }
+  for (let i = 0; i < body.symbols.length; i++) {
+    const sym = body.symbols[i];
+    if (body.params.has(sym)) continue;
+    if (definitionLeaksXY(sym, bodies, visiting)) {
+      visiting.delete(name);
+      return true;
+    }
+  }
+  for (let i = 0; i < body.calledFunctions.length; i++) {
+    const fnName = body.calledFunctions[i];
+    if (body.params.has(fnName)) continue;
+    if (definitionLeaksXY(fnName, bodies, visiting)) {
+      visiting.delete(name);
+      return true;
+    }
+  }
+  visiting.delete(name);
+  return false;
+}
+
+function rhsDependsOnCurveParam(
+  rhsInfo: AstInspection,
+  bodies: ReadonlyMap<string, DefinitionBodyInfo>
+): boolean {
+  if (rhsInfo.symbols.includes('t') || rhsInfo.symbols.includes('theta')) return true;
+  for (let i = 0; i < rhsInfo.symbols.length; i++) {
+    if (definitionDependsOnCurveParam(rhsInfo.symbols[i], bodies, new Set())) return true;
+  }
+  for (let i = 0; i < rhsInfo.calledFunctions.length; i++) {
+    if (definitionDependsOnCurveParam(rhsInfo.calledFunctions[i], bodies, new Set())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rhsLeaksXY(
+  rhsInfo: AstInspection,
+  bodies: ReadonlyMap<string, DefinitionBodyInfo>
+): boolean {
+  if (rhsInfo.usesX || rhsInfo.usesY) return true;
+  for (let i = 0; i < rhsInfo.symbols.length; i++) {
+    if (definitionLeaksXY(rhsInfo.symbols[i], bodies, new Set())) return true;
+  }
+  for (let i = 0; i < rhsInfo.calledFunctions.length; i++) {
+    if (definitionLeaksXY(rhsInfo.calledFunctions[i], bodies, new Set())) return true;
+  }
+  return false;
 }
 
 interface PreclassifiedRow {
@@ -748,6 +981,43 @@ export function compileGraphList(
     preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: true });
   }
 
+  // Reclassify `r = ...` rows that depend on t/theta only through referenced definitions.
+  const definitionBodies = collectDefinitionBodyInfo(defCandidates);
+  for (let i = 0; i < preclassified.length; i++) {
+    const item = preclassified[i];
+    if (!item.isDefinitionRow || item.headerError || item.rel.lhs !== 'r' || item.rel.error !== null) {
+      continue;
+    }
+    const rhsParsed = parseWithPiecewise(item.rel.rhs);
+    if (rhsParsed.error !== null || !rhsParsed.ast) continue;
+    const rhsInfo = inspectAst(rhsParsed.ast);
+    if (rhsInfo.unsupported) continue;
+    if (rhsLeaksXY(rhsInfo, definitionBodies)) continue;
+    if (!rhsDependsOnCurveParam(rhsInfo, definitionBodies)) continue;
+    if (rhsInfo.symbols.includes('r')) continue;
+
+    item.isDefinitionRow = false;
+    item.isPolarRow = true;
+    for (let d = defCandidates.length - 1; d >= 0; d--) {
+      if (defCandidates[d].rowId === item.id) {
+        defCandidates.splice(d, 1);
+      }
+    }
+  }
+
+  const userParamCounts = new Map<string, number>();
+  for (let i = 0; i < defCandidates.length; i++) {
+    const candidate = defCandidates[i];
+    if (
+      candidate.isFunction &&
+      !isReservedDefinitionName(candidate.name) &&
+      !userParamCounts.has(candidate.name)
+    ) {
+      userParamCounts.set(candidate.name, candidate.params.length);
+    }
+  }
+  const validateAst = (ast: MathNode): string | null => findCallArityError(ast, userParamCounts);
+
   // Phase 2: Resolve all definitions in topological order
   const resolvedDefs = resolveDefinitions(defCandidates, {
     parseExpr: parseWithPiecewise,
@@ -756,6 +1026,7 @@ export function compileGraphList(
     builtinConstants: BUILTIN_CONSTANTS,
     coerceReal: coerceRealNumber,
     isNumericOrComplex: isNumericOrComplexValue,
+    validateAst,
   });
 
   const parametricHelpers: ParametricCompileHelpers = {
@@ -765,6 +1036,8 @@ export function compileGraphList(
     resolveRowSymbols,
     builtinConstants: BUILTIN_CONSTANTS,
     coerceReal: coerceRealNumber,
+    validateAst,
+    expressionLeaksOuterXY: (info) => expressionLeaksOuterXY(info, resolvedDefs),
   };
 
   // Phase 3: Build CompiledGraphExpr for every row
@@ -874,6 +1147,12 @@ export function compileGraphList(
       for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
       resolvedDefs.applyLiveScope(probeVars, probeScope);
 
+      const arityError = validateAst(rhsAst);
+      if (arityError !== null) {
+        result.set(id, makeErrorExpr(arityError));
+        continue;
+      }
+
       const { compiled, error } = compileAndProbe(rhsAst, probeScope);
       if (error !== null || !compiled) {
         result.set(id, makeErrorExpr(error));
@@ -954,6 +1233,12 @@ export function compileGraphList(
       for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
       resolvedDefs.applyLiveScope(probeVars, probeScope);
 
+      const arityError = validateAst(rhsAst);
+      if (arityError !== null) {
+        result.set(id, makeErrorExpr(arityError));
+        continue;
+      }
+
       const { compiled, error } = compileAndProbe(rhsAst, probeScope);
       if (error !== null || !compiled) {
         result.set(id, makeErrorExpr(error));
@@ -1018,6 +1303,17 @@ export function compileGraphList(
     };
     for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
     resolvedDefs.applyLiveScope(probeVars, probeScope);
+
+    const lhsArityError = validateAst(lhsAst);
+    if (lhsArityError !== null) {
+      result.set(id, makeErrorExpr(lhsArityError));
+      continue;
+    }
+    const rhsArityError = validateAst(rhsAst);
+    if (rhsArityError !== null) {
+      result.set(id, makeErrorExpr(rhsArityError));
+      continue;
+    }
 
     const lhsRes = compileAndProbe(lhsAst, probeScope);
     if (lhsRes.error !== null || !lhsRes.compiled) {
