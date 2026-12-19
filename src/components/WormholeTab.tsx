@@ -2200,7 +2200,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         const oy = expr.origin?.[1] ?? 0;
         const localX = world[0] - ox;
         const localY = world[1] - oy;
-        const liveTargets = dragTargetsFromSource(expr.source);
+        const definedNames = new Set<string>();
+        for (const row of graphExpressionsRef.current) {
+          if (compiledGraphExpressionsRef.current.get(row.id)?.kind !== 'definition') continue;
+          const eq = row.source.indexOf('=');
+          if (eq < 0) continue;
+          const lhs = row.source.slice(0, eq).trim();
+          const fn = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(lhs);
+          if (fn) definedNames.add(fn[1]);
+          else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(lhs)) definedNames.add(lhs);
+        }
+        const liveTargets = dragTargetsFromSource(expr.source, definedNames);
         const xTarget = liveTargets[pointDragState.tupleIndex * 2] ?? pointDragState.xTarget;
         const yTarget = liveTargets[pointDragState.tupleIndex * 2 + 1] ?? pointDragState.yTarget;
         const applyTarget = (target: DragTarget, value: number, source: string): string => {
@@ -2234,7 +2244,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           );
         } else {
           nextSource = applyTarget(xTarget, localX, nextSource);
-          const afterX = dragTargetsFromSource(nextSource);
+          const afterX = dragTargetsFromSource(nextSource, definedNames);
           const liveY = afterX[pointDragState.tupleIndex * 2 + 1] ?? yTarget;
           nextSource = applyTarget(liveY, localY, nextSource);
         }

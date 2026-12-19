@@ -119,6 +119,32 @@ function newtonRefine(
   return t;
 }
 
+function rowOrigin(row: KeyPointRow): [number, number] {
+  return [row.origin?.[0] ?? 0, row.origin?.[1] ?? 0];
+}
+
+function localBoundsFor(row: KeyPointRow, bounds: GraphBounds): GraphBounds {
+  const [ox, oy] = rowOrigin(row);
+  return {
+    minX: bounds.minX - ox,
+    maxX: bounds.maxX - ox,
+    minY: bounds.minY - oy,
+    maxY: bounds.maxY - oy,
+  };
+}
+
+function shiftStripsToWorld(strips: Float64Array[], ox: number, oy: number): Float64Array[] {
+  if (ox === 0 && oy === 0) return strips;
+  return strips.map((strip) => {
+    const next = new Float64Array(strip.length);
+    for (let p = 0; p < strip.length; p += 2) {
+      next[p] = strip[p] + ox;
+      next[p + 1] = strip[p + 1] + oy;
+    }
+    return next;
+  });
+}
+
 function sampleRow(
   row: KeyPointRow,
   params: Readonly<Record<string, number>>,
@@ -129,14 +155,15 @@ function sampleRow(
     if ('polylines' in row.sampled && row.sampled.polylines) return row.sampled.polylines;
   }
   const expr = row.expr;
+  const localBounds = localBoundsFor(row, bounds);
   if (expr.error !== null) return [];
   if (expr.kind === 'explicit-y' || expr.kind === 'explicit-x') {
-    return sampleExplicitCurve(expr, params, bounds, 240).strips;
+    return sampleExplicitCurve(expr, params, localBounds, 240).strips;
   }
   if (isCompiledParametric(expr)) {
     const [lo, hi] = expr.evaluateRange(params);
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return [];
-    return sampleParametricCurve(expr, params, lo, hi, bounds, 240).strips;
+    return sampleParametricCurve(expr, params, lo, hi, localBounds, 240).strips;
   }
   if (isCompiledPointList(expr)) {
     const verts = expr.evaluateVertices(0, params);
@@ -156,7 +183,7 @@ function sampleRow(
     });
   }
   if (expr.kind === 'implicit' || expr.kind === 'inequality') {
-    const field = sampleImplicitField(expr, params, bounds, 64);
+    const field = sampleImplicitField(expr, params, localBounds, 64);
     const strips: Float64Array[] = [];
     for (let i = 0; i + 3 < field.segments.length; i += 4) {
       strips.push(
@@ -221,17 +248,47 @@ function polylineIntersections(a: Float64Array[], b: Float64Array[]): [number, n
   return hits;
 }
 
+function nearZero(value: number, eps: number): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= eps;
+}
+
+function mergeKeyPoints(points: KeyPoint[], eps: number, intersectionEps: number): KeyPoint[] {
+  const merged = mergePoints(
+    points.filter((p) => p.kind !== 'intersection'),
+    eps
+  );
+  const intersections = points.filter((p) => p.kind === 'intersection');
+  const clustered: KeyPoint[] = [];
+  for (let i = 0; i < intersections.length; i++) {
+    const p = intersections[i];
+    let found = false;
+    for (let j = 0; j < clustered.length; j++) {
+      if (nearlyEqual(clustered[j].x, p.x, intersectionEps) && nearlyEqual(clustered[j].y, p.y, intersectionEps)) {
+        const ids = new Set<string>([...clustered[j].rowIds, ...p.rowIds]);
+        clustered[j] = { ...clustered[j], rowIds: Array.from(ids) };
+        found = true;
+        break;
+      }
+    }
+    if (!found) clustered.push(p);
+  }
+  return mergePoints([...merged, ...clustered], eps).slice(0, MAX_POINTS);
+}
+
 /**
  * Finds roots, intercepts, extrema, and intersections for the visible rows.
- * Coordinates are row-local control-plane values (origin already subtracted
- * from bounds by the caller when used from the renderer).
+ * Returned coordinates are world control-plane values: each row's origin
+ * offset is added so shifted curves report the points a viewer actually sees.
  */
 export function findKeyPoints(
   rows: readonly KeyPointRow[],
   params: Readonly<Record<string, number>>,
   bounds: GraphBounds
 ): KeyPoint[] {
-  const eps = 1e-6 * spanOf(bounds);
+  const span = spanOf(bounds);
+  const eps = 1e-6 * span;
+  const zeroEps = 1e-10 * span + 1e-12;
+  const intersectionEps = Math.max(eps, 0.02 * span, 0.04);
   const points: KeyPoint[] = [];
   const sampledById = new Map<string, Float64Array[]>();
 
@@ -249,6 +306,7 @@ export function findKeyPoints(
     if (!show) continue;
     if (expr.kind !== 'explicit-y' && expr.kind !== 'explicit-x') continue;
 
+    const [ox, oy] = rowOrigin(row);
     const isY = expr.kind === 'explicit-y';
     const evalAt = (t: number): number => {
       if (isY) return expr.evaluate({ ...params, x: t, y: NaN });
@@ -268,78 +326,108 @@ export function findKeyPoints(
     const strips = sampledById.get(row.id) ?? [];
     for (let s = 0; s < strips.length; s++) {
       const strip = strips[s];
-      for (let p = 0; p + 3 < strip.length; p += 2) {
-        const t0 = isY ? strip[p] : strip[p + 1];
-        const v0 = isY ? strip[p + 1] : strip[p];
-        const t1 = isY ? strip[p + 2] : strip[p + 3];
-        const v1 = isY ? strip[p + 3] : strip[p + 2];
+      const count = Math.floor(strip.length / 2);
+      const ts: number[] = [];
+      const vs: number[] = [];
+      for (let i = 0; i < count; i++) {
+        const px = strip[i * 2];
+        const py = strip[i * 2 + 1];
+        ts.push(isY ? px : py);
+        vs.push(isY ? py : px);
+      }
+
+      for (let i = 0; i + 1 < count; i++) {
+        const t0 = ts[i];
+        const v0 = vs[i];
+        const t1 = ts[i + 1];
+        const v1 = vs[i + 1];
         if (!Number.isFinite(v0) || !Number.isFinite(v1)) continue;
 
-        if (v0 === 0 || v0 * v1 < 0) {
-          let rootT = v0 === 0 ? t0 : bisectRoot(evalAt, t0, t1, v0, v1);
+        if (v0 * v1 < 0) {
+          let rootT = bisectRoot(evalAt, t0, t1, v0, v1);
           rootT = newtonRefine(evalAt, slopeFn, rootT);
           const rootV = evalAt(rootT);
-          if (Number.isFinite(rootT) && Number.isFinite(rootV) && Math.abs(rootV) < 1e-4 * spanOf(bounds) + 1e-6) {
+          if (Number.isFinite(rootT) && Number.isFinite(rootV) && Math.abs(rootV) < 1e-4 * span + 1e-6) {
             if (isY) {
-              points.push({ x: rootT, y: 0, kind: 'root', rowIds: [row.id] });
+              points.push({ x: rootT + ox, y: oy, kind: 'root', rowIds: [row.id] });
             } else {
-              points.push({ x: 0, y: rootT, kind: 'root', rowIds: [row.id] });
+              points.push({ x: ox, y: rootT + oy, kind: 'root', rowIds: [row.id] });
             }
           }
         }
 
-        if (slopeFn || true) {
-          const mid0 = 0.5 * (t0 + t1);
-          const h = Math.max(1e-6, Math.abs(t1 - t0));
-          const s0 = slopeFn ? slopeFn(t0) : (evalAt(t0 + h) - evalAt(t0 - h)) / (2 * h);
-          const s1 = slopeFn ? slopeFn(t1) : (evalAt(t1 + h) - evalAt(t1 - h)) / (2 * h);
-          if (Number.isFinite(s0) && Number.isFinite(s1) && s0 * s1 < 0) {
-            const extT = bisectRoot(
-              (t) => (slopeFn ? slopeFn(t) : (evalAt(t + h) - evalAt(t - h)) / (2 * h)),
-              t0,
-              t1,
-              s0,
-              s1
-            );
-            const extV = evalAt(extT);
-            if (Number.isFinite(extT) && Number.isFinite(extV)) {
-              const left = evalAt(extT - h);
-              const right = evalAt(extT + h);
-              const isMax = Number.isFinite(left) && Number.isFinite(right) && extV >= left && extV >= right;
-              if (isY) {
-                points.push({
-                  x: extT,
-                  y: extV,
-                  kind: 'extremum',
-                  rowIds: [row.id],
-                  label: isMax ? 'local max' : 'local min',
-                });
-              } else {
-                points.push({
-                  x: extV,
-                  y: extT,
-                  kind: 'extremum',
-                  rowIds: [row.id],
-                  label: isMax ? 'local max' : 'local min',
-                });
+        const h = Math.max(1e-6, Math.abs(t1 - t0));
+        const s0 = slopeFn ? slopeFn(t0) : (evalAt(t0 + h) - evalAt(t0 - h)) / (2 * h);
+        const s1 = slopeFn ? slopeFn(t1) : (evalAt(t1 + h) - evalAt(t1 - h)) / (2 * h);
+        if (Number.isFinite(s0) && Number.isFinite(s1) && s0 * s1 < 0) {
+          const extT = bisectRoot(
+            (t) => (slopeFn ? slopeFn(t) : (evalAt(t + h) - evalAt(t - h)) / (2 * h)),
+            t0,
+            t1,
+            s0,
+            s1
+          );
+          const extV = evalAt(extT);
+          if (Number.isFinite(extT) && Number.isFinite(extV)) {
+            const left = evalAt(extT - h);
+            const right = evalAt(extT + h);
+            const isMax = Number.isFinite(left) && Number.isFinite(right) && extV >= left && extV >= right;
+            if (isY) {
+              points.push({
+                x: extT + ox,
+                y: extV + oy,
+                kind: 'extremum',
+                rowIds: [row.id],
+                label: isMax ? 'local max' : 'local min',
+              });
+              if (Math.abs(extV) < 1e-4 * span + 1e-6) {
+                points.push({ x: extT + ox, y: oy, kind: 'root', rowIds: [row.id] });
+              }
+            } else {
+              points.push({
+                x: extV + ox,
+                y: extT + oy,
+                kind: 'extremum',
+                rowIds: [row.id],
+                label: isMax ? 'local max' : 'local min',
+              });
+              if (Math.abs(extV) < 1e-4 * span + 1e-6) {
+                points.push({ x: ox, y: extT + oy, kind: 'root', rowIds: [row.id] });
               }
             }
           }
-          void mid0;
+        }
+      }
+
+      for (let i = 0; i < count; i++) {
+        if (!nearZero(vs[i], zeroEps)) continue;
+        const prevZero = i > 0 && nearZero(vs[i - 1], zeroEps);
+        const nextZero = i + 1 < count && nearZero(vs[i + 1], zeroEps);
+        if (prevZero || nextZero) continue;
+        const rootT = ts[i];
+        const rootV = evalAt(rootT);
+        if (!Number.isFinite(rootT) || !Number.isFinite(rootV) || Math.abs(rootV) >= 1e-4 * span + 1e-6) {
+          continue;
+        }
+        if (isY) {
+          points.push({ x: rootT + ox, y: oy, kind: 'root', rowIds: [row.id] });
+        } else {
+          points.push({ x: ox, y: rootT + oy, kind: 'root', rowIds: [row.id] });
         }
       }
     }
 
-    if (isY && bounds.minX <= 0 && bounds.maxX >= 0) {
+    const local = localBoundsFor(row, bounds);
+    if (isY && local.minX <= 0 && local.maxX >= 0) {
       const yInt = expr.evaluate({ ...params, x: 0, y: NaN });
       if (Number.isFinite(yInt)) {
-        points.push({ x: 0, y: yInt, kind: 'y-intercept', rowIds: [row.id] });
+        points.push({ x: ox, y: yInt + oy, kind: 'y-intercept', rowIds: [row.id] });
       }
     }
-    if (!isY && bounds.minY <= 0 && bounds.maxY >= 0) {
+    if (!isY && local.minY <= 0 && local.maxY >= 0) {
       const xInt = expr.evaluate({ ...params, x: NaN, y: 0 });
       if (Number.isFinite(xInt)) {
-        points.push({ x: xInt, y: 0, kind: 'x-intercept', rowIds: [row.id] });
+        points.push({ x: xInt + ox, y: oy, kind: 'x-intercept', rowIds: [row.id] });
       }
     }
   }
@@ -349,9 +437,12 @@ export function findKeyPoints(
       const a = rows[i];
       const b = rows[j];
       if (a.expr.error !== null || b.expr.error !== null) continue;
+      if (a.showKeyPoints === false || b.showKeyPoints === false) continue;
+      const [aox, aoy] = rowOrigin(a);
+      const [box, boy] = rowOrigin(b);
       const aExplicitY = a.expr.kind === 'explicit-y';
       const bExplicitY = b.expr.kind === 'explicit-y';
-      if (aExplicitY && bExplicitY) {
+      if (aExplicitY && bExplicitY && aox === box && aoy === boy) {
         const fa = (x: number) => a.expr.evaluate({ ...params, x, y: NaN });
         const fb = (x: number) => b.expr.evaluate({ ...params, x, y: NaN });
         const diff = (x: number) => fa(x) - fb(x);
@@ -370,8 +461,8 @@ export function findKeyPoints(
               const y = fa(x);
               if (Number.isFinite(x) && Number.isFinite(y)) {
                 points.push({
-                  x,
-                  y,
+                  x: x + aox,
+                  y: y + aoy,
                   kind: 'intersection',
                   rowIds: [a.id, b.id],
                 });
@@ -381,8 +472,8 @@ export function findKeyPoints(
         }
       } else {
         const hits = polylineIntersections(
-          sampledById.get(a.id) ?? [],
-          sampledById.get(b.id) ?? []
+          shiftStripsToWorld(sampledById.get(a.id) ?? [], aox, aoy),
+          shiftStripsToWorld(sampledById.get(b.id) ?? [], box, boy)
         );
         for (let h = 0; h < hits.length; h++) {
           points.push({
@@ -396,7 +487,7 @@ export function findKeyPoints(
     }
   }
 
-  return mergePoints(points, eps).slice(0, MAX_POINTS);
+  return mergeKeyPoints(points, eps, intersectionEps);
 }
 
 export function formatKeyPointLabel(

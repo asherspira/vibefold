@@ -1343,6 +1343,135 @@ test('Phase 3D: key points, geometry primitives, and draggable literal offsets',
   assert.equal(compound.dragTargets[0].kind, 'fixed');
 });
 
+test('Phase 3D review: polyline wrapping, origins, plateaus, drag constants, diffs, and polish', () => {
+  const polyCases = [
+    '(0,0), (1,1)',
+    '(0, 0), (1, 1)',
+    '((0,0), (1,1))',
+    '((0, 0), (1, 1))',
+    '((0,0), (1,1), (2,0))',
+  ];
+  for (const source of polyCases) {
+    const compiled = mathjsEvaluator.compile(source);
+    assert.equal(compiled.error, null, source);
+    assert.equal(compiled.kind, 'polyline', source);
+    assert.ok(isCompiledPointList(compiled), source);
+    assert.ok(compiled.evaluateVertices(0, {}).length >= 2, source);
+  }
+
+  const familyCases = ['(t,0), (1,1)', '(t, 0), (1, 1)', '((t,0), (1,1))', '((t, 0), (1, 1))'];
+  for (const source of familyCases) {
+    const compiled = compileGraphList([{ id: 'f', source, tMin: '0', tMax: '1' }]).get('f')!;
+    assert.equal(compiled.error, null, source);
+    assert.equal(compiled.kind, 'polyline-family', source);
+    assert.ok(isCompiledPointList(compiled), source);
+    assert.deepEqual(compiled.evaluateVertices(0, {}), [
+      [0, 0],
+      [1, 1],
+    ]);
+  }
+
+  const grouped = mathjsEvaluator.compile('((t + 1), (2 * t))');
+  assert.equal(grouped.error, null);
+  assert.equal(grouped.kind, 'parametric');
+
+  const wrappedGrouped = splitTupleList('((t + 1), (2 * t))');
+  assert.equal(wrappedGrouped.matched, true);
+  if (wrappedGrouped.matched) {
+    assert.equal(wrappedGrouped.error, null);
+    assert.equal(wrappedGrouped.tuples.length, 1);
+  }
+
+  const malformed = mathjsEvaluator.compile('(1, 2), (3)');
+  assert.equal(malformed.error, 'Each point must have exactly two coordinates (x, y)');
+  const malformedWrapped = mathjsEvaluator.compile('((1, 2), (3))');
+  assert.equal(malformedWrapped.error, 'Each point must have exactly two coordinates (x, y)');
+
+  const parabola = mathjsEvaluator.compile('y = x^2 - 1');
+  const shiftedMin = findKeyPoints(
+    [{ id: 'p', expr: parabola, origin: [0, 1.5] }],
+    {},
+    { minX: -3, maxX: 3, minY: -3, maxY: 3 }
+  ).find((k) => k.kind === 'extremum');
+  assert.ok(shiftedMin);
+  assert.ok(Math.abs(shiftedMin!.x) < 1e-3);
+  assert.ok(Math.abs(shiftedMin!.y - 0.5) < 1e-3);
+
+  const line = mathjsEvaluator.compile('y = x - 1');
+  const shiftedRoot = findKeyPoints(
+    [{ id: 'l', expr: line, origin: [2, 0] }],
+    {},
+    { minX: -1, maxX: 5, minY: -3, maxY: 3 }
+  ).find((k) => k.kind === 'root');
+  assert.ok(shiftedRoot);
+  assert.ok(Math.abs(shiftedRoot!.x - 3) < 1e-3);
+  assert.ok(Math.abs(shiftedRoot!.y) < 1e-3);
+
+  const floor = mathjsEvaluator.compile('y = floor(x)');
+  const floorRoots = findKeyPoints(
+    [{ id: 'f', expr: floor }],
+    {},
+    { minX: -2, maxX: 2, minY: -2, maxY: 2 }
+  ).filter((k) => k.kind === 'root');
+  assert.ok(floorRoots.length < 5, `floor plateau produced ${floorRoots.length} roots`);
+
+  const definedPoint = compileGraphList([
+    { id: 'k', source: 'k = 2' },
+    { id: 'p', source: '(k, 1)' },
+  ]).get('p')!;
+  assert.ok(isCompiledPointList(definedPoint));
+  assert.equal(definedPoint.dragTargets[0].kind, 'fixed');
+  assert.equal(dragTargetsFromSource('(k, 1)', new Set(['k']))[0].kind, 'fixed');
+  assert.equal(dragTargetsFromSource('(k, 1)')[0].kind, 'symbol');
+
+  const differentiated = compileGraphList([
+    { id: 'f', source: 'f(u) = u^3' },
+    { id: 'y', source: 'y = diff(f(x), x)' },
+  ]).get('y')!;
+  assert.equal(differentiated.error, null);
+  assert.ok(Math.abs(differentiated.evaluate({ x: 2 }) - 12) < 1e-9);
+
+  const nestedDiff = compileGraphList([
+    { id: 'f', source: 'f(u) = u^3' },
+    { id: 'g', source: 'g(v) = f(v) + 1' },
+    { id: 'y', source: 'y = diff(g(x), x)' },
+  ]).get('y')!;
+  assert.equal(nestedDiff.error, null);
+  assert.ok(Math.abs(nestedDiff.evaluate({ x: 2 }) - 12) < 1e-9);
+
+  const nestedSum = mathjsEvaluator.compile('y = sum(k=1, 60)[sum(j=1, 60)[1]]');
+  assert.equal(nestedSum.error, 'sum/prod evaluation budget (2000) exceeded');
+
+  const dynCirc = mathjsEvaluator.compile('%circ -a @ (0, 0)');
+  assert.equal(dynCirc.error, null);
+  assert.ok(isCompiledGeometry(dynCirc));
+  assert.equal(dynCirc.evaluateError?.({ a: 1 }), 'Circle radius must be non-negative');
+  assert.equal(dynCirc.evaluateOutline({ a: 1 }).length, 0);
+  assert.equal(dynCirc.evaluateError?.({ a: -2 }), null);
+  assert.equal(dynCirc.evaluateOutline({ a: -2 }).length, 1);
+
+  const circle = mathjsEvaluator.compile('%circ 1 @ (0, 0)');
+  const tangentHits = findKeyPoints(
+    [
+      { id: 'p', expr: parabola },
+      { id: 'c', expr: circle },
+    ],
+    {},
+    { minX: -3, maxX: 3, minY: -3, maxY: 3 }
+  ).filter((k) => k.kind === 'intersection' && Math.abs(k.x) < 0.2 && k.y < -0.8);
+  assert.equal(tangentHits.length, 1);
+
+  const hiddenHits = findKeyPoints(
+    [
+      { id: 'p', expr: parabola, showKeyPoints: false },
+      { id: 'c', expr: circle },
+    ],
+    {},
+    { minX: -3, maxX: 3, minY: -3, maxY: 3 }
+  ).filter((k) => k.kind === 'intersection');
+  assert.equal(hiddenHits.length, 0);
+});
+
 test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrophe* imports', () => {
   const allowedTargets: Record<string, Set<string>> = {
     'graphCore.ts': new Set([
