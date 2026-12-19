@@ -9,10 +9,11 @@
 
 import type { EvalFunction, MathNode } from 'mathjs';
 import type { ResolvedDefinitions } from './definitions.ts';
-import type {
-  CompiledGraphExpr,
-  GraphBounds,
-  SampledCurve,
+import {
+  beginSampleEval,
+  type CompiledGraphExpr,
+  type GraphBounds,
+  type SampledCurve,
 } from './graphCore.ts';
 
 export const DEFAULT_PARAMETRIC_T_MIN = '0';
@@ -211,7 +212,7 @@ interface PreparedRange {
   error: string | null;
 }
 
-function prepareParametricRange(
+export function prepareParametricRange(
   tMinRaw: string | undefined,
   tMaxRaw: string | undefined,
   resolvedDefs: ResolvedDefinitions,
@@ -433,6 +434,7 @@ export function compileParametricTuple(
       vars: Readonly<Record<string, number>>
     ): [number, number] {
       if (!Number.isFinite(t)) return [NaN, NaN];
+      beginSampleEval();
       const liveVars: Record<string, number> = { ...vars, t, theta: t };
       resolvedDefs.setActiveVars(liveVars);
       for (let i = 0; i < symbols.length; i++) {
@@ -454,6 +456,7 @@ export function compileParametricTuple(
       }
     },
     evaluateRange(vars: Readonly<Record<string, number>>): [number, number] {
+      beginSampleEval();
       resolvedDefs.setActiveVars(vars);
       for (let i = 0; i < symbols.length; i++) {
         const name = symbols[i];
@@ -568,6 +571,7 @@ export function compilePolarRow(
     vars: Readonly<Record<string, number>>
   ): number => {
     if (!Number.isFinite(t)) return NaN;
+    beginSampleEval();
     const liveVars: Record<string, number> = { ...vars, t, theta: t };
     resolvedDefs.setActiveVars(liveVars);
     for (let i = 0; i < symbols.length; i++) {
@@ -606,6 +610,7 @@ export function compilePolarRow(
       return [px, py];
     },
     evaluateRange(vars: Readonly<Record<string, number>>): [number, number] {
+      beginSampleEval();
       resolvedDefs.setActiveVars(vars);
       for (let i = 0; i < symbols.length; i++) {
         const name = symbols[i];

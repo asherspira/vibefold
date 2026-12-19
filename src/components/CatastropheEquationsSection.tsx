@@ -37,9 +37,14 @@ import {
 } from '../utils/catastropheEquations';
 import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
 import {
+  STEPS_PRESETS,
+  isCompiledGeometry,
   isCompiledParametric,
+  isCompiledPointList,
+  validateStepsInput,
   type CompiledGraphExpr,
   type GraphExpression,
+  type StepsKind,
 } from '../utils/mathGraphCore/graphCore';
 import type { PresetObjectTypeId } from '../utils/catastrophePresetLibrary';
 
@@ -162,6 +167,14 @@ function formatAssumedGraphType(
       return 'parametric';
     case 'polar':
       return 'polar';
+    case 'point':
+      return 'point';
+    case 'polyline':
+      return 'polyline';
+    case 'polyline-family':
+      return 'polyline family';
+    case 'geometry':
+      return 'geometry';
     case 'explicit-y':
       return 'explicit · y = f(x)';
     case 'explicit-x':
@@ -1052,8 +1065,22 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                 {graphExpressions.map((expr, idx) => {
                   const compiled = compiledGraphExpressions.get(expr.id);
                   const isDefinition = compiled?.kind === 'definition';
+                  const isFamilyRow =
+                    compiled?.kind === 'polyline-family' ||
+                    (isCompiledGeometry(compiled) && compiled.closedFamily);
                   const isParametricRow =
-                    compiled?.kind === 'parametric' || compiled?.kind === 'polar';
+                    compiled?.kind === 'parametric' ||
+                    compiled?.kind === 'polar' ||
+                    isFamilyRow;
+                  const stepsKind: StepsKind | null =
+                    compiled?.kind === 'parametric' || compiled?.kind === 'polar'
+                      ? compiled.kind
+                      : isFamilyRow
+                        ? 'polyline-family'
+                        : null;
+                  const stepsCheck = stepsKind
+                    ? validateStepsInput(stepsKind, expr.steps)
+                    : { error: null, note: null, resolved: null };
                   let dynamicRangeError: string | null = null;
                   if (
                     compiled &&
@@ -1066,8 +1093,30 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                     } else if (tHi <= tLo) {
                       dynamicRangeError = 't max must be greater than t min';
                     }
+                  } else if (
+                    compiled &&
+                    compiled.error === null &&
+                    isFamilyRow &&
+                    ((isCompiledPointList(compiled) && compiled.evaluateRange) ||
+                      (isCompiledGeometry(compiled) && compiled.evaluateRange))
+                  ) {
+                    const rangeFn = isCompiledPointList(compiled)
+                      ? compiled.evaluateRange
+                      : isCompiledGeometry(compiled)
+                        ? compiled.evaluateRange
+                        : undefined;
+                    if (rangeFn) {
+                      const [tLo, tHi] = rangeFn(paramValues);
+                      if (!Number.isFinite(tLo) || !Number.isFinite(tHi)) {
+                        dynamicRangeError = 'Invalid t range';
+                      } else if (tHi <= tLo) {
+                        dynamicRangeError = 't max must be greater than t min';
+                      }
+                    }
                   }
-                  const rowError = compiled?.error ?? dynamicRangeError;
+                  const rowError = compiled?.error ?? dynamicRangeError ?? stepsCheck.error;
+                  const isExplicitRow =
+                    compiled?.kind === 'explicit-y' || compiled?.kind === 'explicit-x';
                   const isSelectedGraph = expr.id === selectedGraphExpressionId;
                   const assumedTypeLabel = formatAssumedGraphType(compiled, expr.source);
                   const ox = expr.origin?.[0] ?? 0;
@@ -1195,7 +1244,57 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                               className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-200 placeholder:text-slate-600 outline-none transition focus:border-cyan-500/70"
                             />
                           </label>
+                          <label className="flex min-w-0 items-center gap-1 font-mono text-[9px] text-slate-400">
+                            <span className="shrink-0 select-none">steps</span>
+                            <input
+                              type="text"
+                              spellCheck={false}
+                              list={`graph-steps-${expr.id}`}
+                              value={
+                                expr.steps === undefined || expr.steps === 'auto'
+                                  ? isFamilyRow
+                                    ? '24'
+                                    : 'Auto'
+                                  : String(expr.steps)
+                              }
+                              placeholder="Auto"
+                              aria-label={`Expression ${idx + 1} steps`}
+                              onChange={(e) => {
+                                const raw = e.target.value.trim();
+                                if (raw === '' || raw.toLowerCase() === 'auto') {
+                                  onUpdateGraphExpression(expr.id, { steps: 'auto' });
+                                  return;
+                                }
+                                const parsed = Number(raw);
+                                onUpdateGraphExpression(expr.id, {
+                                  steps: Number.isFinite(parsed) ? parsed : (raw as unknown as number),
+                                });
+                              }}
+                              className="w-14 rounded border border-slate-800 bg-slate-950 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-200 placeholder:text-slate-600 outline-none transition focus:border-cyan-500/70"
+                            />
+                            <datalist id={`graph-steps-${expr.id}`}>
+                              <option value="Auto" />
+                              {STEPS_PRESETS.map((n) => (
+                                <option key={n} value={String(n)} />
+                              ))}
+                            </datalist>
+                          </label>
                         </div>
+                      )}
+                      {isExplicitRow && (
+                        <label className="flex items-center gap-1.5 pl-5 font-mono text-[9px] text-slate-400">
+                          <input
+                            type="checkbox"
+                            checked={expr.showKeyPoints !== false}
+                            onChange={(e) =>
+                              onUpdateGraphExpression(expr.id, { showKeyPoints: e.target.checked })
+                            }
+                          />
+                          key points
+                        </label>
+                      )}
+                      {stepsCheck.note && !rowError && (
+                        <div className="pl-5 font-mono text-[9px] text-amber-300/90">{stepsCheck.note}</div>
                       )}
 
                       <div className="flex items-center justify-between gap-2 pl-5 text-[9px]">

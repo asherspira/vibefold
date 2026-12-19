@@ -27,23 +27,124 @@ import {
   compilePolarRow,
   isCompiledParametric,
   isPolarRhsInfo,
+  prepareParametricRange,
   sampleParametricCurve,
   splitParametricTuple,
   type CompiledParametric,
   type ParametricCompileHelpers,
   type SplitTupleResult,
 } from './parametric.ts';
+import { rewriteGraphSyntax, SUM_PROD_ITERATION_CAP, SUM_PROD_SAMPLE_BUDGET } from './rewrite.ts';
+import {
+  compilePointList,
+  isCompiledPointList,
+  splitTupleList,
+  type CompiledPointList,
+  type DragTarget,
+  type SplitTupleListResult,
+} from './tuples.ts';
+import {
+  compileGeometryRow,
+  isCompiledGeometry,
+  parseGeometrySource,
+  type CompiledGeometry,
+} from './geometry.ts';
 
 export type { GraphDefinition, GraphScope, CompiledParametric };
+export type { CompiledPointList, DragTarget, SplitTupleListResult };
+export type { CompiledGeometry };
 export {
   DEFAULT_PARAMETRIC_T_MIN,
   DEFAULT_PARAMETRIC_T_MAX,
   isCompiledParametric,
   sampleParametricCurve,
+  isCompiledPointList,
+  splitTupleList,
+  isCompiledGeometry,
 };
 
 const graphMath = create(all, {});
 graphMath.import(GRAPH_FUNCTIONS, { override: true });
+
+let sampleLoopUsed = 0;
+let constantSumCapError: string | null = null;
+
+export function beginSampleEval(): void {
+  sampleLoopUsed = 0;
+}
+
+function asFiniteInt(v: unknown): number {
+  const n = coerceRealNumber(v);
+  if (!Number.isFinite(n)) return NaN;
+  return Math.round(n);
+}
+
+function bindScopeValue(scope: Record<string, unknown>, name: string, value: number): void {
+  const scoped = scope as Record<string, unknown> & {
+    set?: (key: string, val: unknown) => void;
+  };
+  if (typeof scoped.set === 'function') scoped.set(name, value);
+  else scope[name] = value;
+}
+
+function readScopeValue(scope: Record<string, unknown>, name: string): unknown {
+  const scoped = scope as Record<string, unknown> & { get?: (key: string) => unknown };
+  if (typeof scoped.get === 'function') {
+    try {
+      return scoped.get(name);
+    } catch {
+      return undefined;
+    }
+  }
+  return scope[name];
+}
+
+function makeIndexedReducer(kind: 'sum' | 'prod') {
+  const helper = function (
+    args: MathNode[],
+    _math: unknown,
+    scope: Record<string, unknown>
+  ): number {
+    if (!Array.isArray(args) || args.length !== 4) return NaN;
+    const lo = asFiniteInt(args[0].compile().evaluate(scope));
+    const hi = asFiniteInt(args[1].compile().evaluate(scope));
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return NaN;
+    if (hi < lo) return kind === 'sum' ? 0 : 1;
+    const count = hi - lo + 1;
+    if (count > SUM_PROD_ITERATION_CAP) return NaN;
+    const indexNode = args[2] as unknown as { isSymbolNode?: boolean; name?: string };
+    if (!indexNode.isSymbolNode || typeof indexNode.name !== 'string') return NaN;
+    const index = indexNode.name;
+    const body = args[3].compile();
+    const prev = readScopeValue(scope, index);
+    let acc = kind === 'sum' ? 0 : 1;
+    try {
+      for (let k = lo; k <= hi; k++) {
+        sampleLoopUsed++;
+        if (sampleLoopUsed > SUM_PROD_SAMPLE_BUDGET) return NaN;
+        bindScopeValue(scope, index, k);
+        const term = coerceRealNumber(body.evaluate(scope));
+        if (!Number.isFinite(term)) return NaN;
+        if (kind === 'sum') acc += term;
+        else acc *= term;
+      }
+    } finally {
+      if (prev !== undefined) bindScopeValue(scope, index, prev as number);
+    }
+    return acc;
+  };
+  (helper as unknown as { rawArgs: boolean }).rawArgs = true;
+  return helper;
+}
+
+const __gsum = makeIndexedReducer('sum');
+const __gprod = makeIndexedReducer('prod');
+function __gdiff(): number {
+  return NaN;
+}
+(__gdiff as unknown as { rawArgs: boolean }).rawArgs = true;
+
+graphMath.import({ __gsum, __gprod, __gdiff }, { override: true });
 
 export type GraphPlotKind =
   | 'explicit-y'
@@ -52,7 +153,11 @@ export type GraphPlotKind =
   | 'inequality'
   | 'definition'
   | 'parametric'
-  | 'polar';
+  | 'polar'
+  | 'point'
+  | 'polyline'
+  | 'polyline-family'
+  | 'geometry';
 export type InequalityOp = '<' | '<=' | '>' | '>=';
 
 export interface GraphExpression {
@@ -66,6 +171,50 @@ export interface GraphExpression {
   tMin?: string;
   /** Optional parameter upper bound expression for parametric/polar rows (default '2*pi'). */
   tMax?: string;
+  /** Steps setting: undefined or 'auto' = kind default, otherwise a positive integer. */
+  steps?: number | 'auto';
+  /** Per-row key-point dots; default true for explicit rows. */
+  showKeyPoints?: boolean;
+}
+
+export type StepsKind = 'parametric' | 'polar' | 'polyline-family';
+export const STEPS_PRESETS: readonly number[] = [12, 24, 40, 80];
+export const DEFAULT_FAMILY_STEPS: 24 = 24;
+export const MAX_CURVE_STEPS: 8000 = 8000;
+export const MAX_FAMILY_STEPS: 500 = 500;
+
+/** Resolves a row's steps to a sample count. Returns null for Auto on curves (adaptive density). */
+export function resolveSteps(
+  kind: StepsKind,
+  steps: number | 'auto' | undefined
+): number | null {
+  const max = kind === 'polyline-family' ? MAX_FAMILY_STEPS : MAX_CURVE_STEPS;
+  if (steps === undefined || steps === 'auto') {
+    return kind === 'polyline-family' ? DEFAULT_FAMILY_STEPS : null;
+  }
+  if (!Number.isInteger(steps) || steps < 2) return null;
+  return Math.min(steps, max);
+}
+
+export function validateStepsInput(
+  kind: StepsKind,
+  steps: number | 'auto' | undefined
+): { error: string | null; note: string | null; resolved: number | null } {
+  if (steps === undefined || steps === 'auto') {
+    return { error: null, note: null, resolved: resolveSteps(kind, steps) };
+  }
+  if (!Number.isInteger(steps) || steps < 2) {
+    return {
+      error: 'Steps must be a whole number of at least 2',
+      note: null,
+      resolved: null,
+    };
+  }
+  const max = kind === 'polyline-family' ? MAX_FAMILY_STEPS : MAX_CURVE_STEPS;
+  if (steps > max) {
+    return { error: null, note: `Steps clamped to ${max}`, resolved: max };
+  }
+  return { error: null, note: null, resolved: steps };
 }
 
 export interface CompiledGraphExpr {
@@ -75,6 +224,8 @@ export interface CompiledGraphExpr {
   error: string | null; // shown on the row; never silently treated as 0
   /** explicit-*: right-hand side. implicit/inequality: F(x, y) = lhs - rhs. NaN when undefined. */
   evaluate(vars: Readonly<Record<string, number>>): number;
+  /** Optional symbolic slope for explicit rows, used by key-point extrema. */
+  evaluateSlope?(vars: Readonly<Record<string, number>>): number;
 }
 
 export interface MathEvaluator {
@@ -127,6 +278,7 @@ const UNSUPPORTED_NODE_TYPES = new Set<string>([
   'ArrayNode',
   'ObjectNode',
   'RangeNode',
+  'AccessorNode',
 ]);
 
 const graphMathRecord = graphMath as unknown as Record<string, unknown>;
@@ -454,13 +606,227 @@ function rewritePiecewiseBraces(src: string): { text: string; error: string | nu
   return { text: out, error: null };
 }
 
+const INDEX_RESERVED = new Set<string>([
+  'x',
+  'y',
+  'pi',
+  'PI',
+  'e',
+  'E',
+  'tau',
+  'phi',
+  'euler',
+  'i',
+  'Infinity',
+  'NaN',
+  'true',
+  'false',
+]);
+
+function nodeType(node: MathNode): string {
+  return (node as unknown as { type?: string }).type ?? '';
+}
+
+function functionName(node: MathNode): string | null {
+  const fn = node as unknown as {
+    isFunctionNode?: boolean;
+    fn?: { name?: string };
+  };
+  if (!fn.isFunctionNode && nodeType(node) !== 'FunctionNode') return null;
+  return typeof fn.fn?.name === 'string' ? fn.fn.name : null;
+}
+
+function functionArgs(node: MathNode): MathNode[] {
+  const args = (node as unknown as { args?: MathNode[] }).args;
+  return Array.isArray(args) ? args : [];
+}
+
+function mapNodeChildren(node: MathNode, mapper: (child: MathNode) => MathNode): MathNode {
+  const anyNode = node as unknown as {
+    map?: (cb: (child: MathNode) => MathNode) => MathNode;
+  };
+  if (typeof anyNode.map === 'function') {
+    return anyNode.map(mapper);
+  }
+  return node;
+}
+
+function differentiateOnce(
+  ast: MathNode,
+  variable: string
+): { ast: MathNode | null; error: string | null } {
+  const type = nodeType(ast);
+  if (type === 'ParenthesisNode') {
+    const content = (ast as unknown as { content: MathNode }).content;
+    return differentiateOnce(content, variable);
+  }
+  if (type === 'ConditionalNode') {
+    const cond = ast as unknown as {
+      condition: MathNode;
+      trueExpr: MathNode;
+      falseExpr: MathNode;
+    };
+    const dTrue = differentiateOnce(cond.trueExpr, variable);
+    if (dTrue.error !== null || !dTrue.ast) return dTrue;
+    const dFalse = differentiateOnce(cond.falseExpr, variable);
+    if (dFalse.error !== null || !dFalse.ast) return dFalse;
+    try {
+      return {
+        ast: graphMath.parse(
+          `(${cond.condition.toString()}) ? (${dTrue.ast.toString()}) : (${dFalse.ast.toString()})`
+        ),
+        error: null,
+      };
+    } catch {
+      return { ast: null, error: 'Cannot differentiate this expression' };
+    }
+  }
+
+  const fname = functionName(ast);
+  if (fname === 'sgn' || fname === 'sign') {
+    return { ast: graphMath.parse('0'), error: null };
+  }
+  if (fname === '__gsum' || fname === '__gprod') {
+    if (fname === '__gprod') {
+      return { ast: null, error: 'Cannot differentiate this expression' };
+    }
+    const args = functionArgs(ast);
+    if (args.length !== 4) {
+      return { ast: null, error: 'Cannot differentiate this expression' };
+    }
+    const dBody = differentiateOnce(args[3], variable);
+    if (dBody.error !== null || !dBody.ast) return dBody;
+    try {
+      return {
+        ast: graphMath.parse(
+          `__gsum(${args[0].toString()}, ${args[1].toString()}, ${args[2].toString()}, ${dBody.ast.toString()})`
+        ),
+        error: null,
+      };
+    } catch {
+      return { ast: null, error: 'Cannot differentiate this expression' };
+    }
+  }
+
+  try {
+    const derived = graphMath.derivative(ast, variable);
+    const simplified = graphMath.simplify(derived);
+    return { ast: simplified, error: null };
+  } catch {
+    return { ast: null, error: 'Cannot differentiate this expression' };
+  }
+}
+
+function lowerDiffAst(node: MathNode): { ast: MathNode | null; error: string | null } {
+  let error: string | null = null;
+  const lowered = mapNodeChildren(node, (child) => {
+    if (error !== null) return child;
+    const inner = lowerDiffAst(child);
+    if (inner.error !== null || !inner.ast) {
+      error = inner.error ?? 'Cannot differentiate this expression';
+      return child;
+    }
+    return inner.ast;
+  });
+  if (error !== null) return { ast: null, error };
+
+  const fname = functionName(lowered);
+  if (fname !== '__gdiff') return { ast: lowered, error: null };
+
+  const args = functionArgs(lowered);
+  if (args.length !== 3) {
+    return { ast: null, error: 'Cannot differentiate this expression' };
+  }
+  const varNode = args[0] as unknown as { isSymbolNode?: boolean; name?: string };
+  if (!varNode.isSymbolNode || typeof varNode.name !== 'string') {
+    return { ast: null, error: 'diff variable must be a symbol' };
+  }
+  const orderVal = Number(args[1].toString());
+  if (!Number.isInteger(orderVal) || orderVal < 0 || orderVal > 5) {
+    return { ast: null, error: 'Derivative order must be between 0 and 5' };
+  }
+
+  let current = args[2];
+  for (let i = 0; i < orderVal; i++) {
+    const next = differentiateOnce(current, varNode.name);
+    if (next.error !== null || !next.ast) return next;
+    current = next.ast;
+  }
+  try {
+    return { ast: graphMath.simplify(current), error: null };
+  } catch {
+    return { ast: current, error: null };
+  }
+}
+
+function findIndexedCompileError(ast: MathNode): string | null {
+  let error: string | null = null;
+  ast.traverse((child: MathNode) => {
+    if (error !== null) return;
+    const name = functionName(child);
+    if (name !== '__gsum' && name !== '__gprod') return;
+    const args = functionArgs(child);
+    if (args.length !== 4) {
+      error = `${name === '__gsum' ? 'sum' : 'prod'} expects index, bounds, and a body`;
+      return;
+    }
+    const indexNode = args[2] as unknown as { isSymbolNode?: boolean; name?: string };
+    if (!indexNode.isSymbolNode || typeof indexNode.name !== 'string') {
+      error = 'sum/prod index must be an identifier';
+      return;
+    }
+    if (INDEX_RESERVED.has(indexNode.name)) {
+      error = `sum/prod index '${indexNode.name}' is reserved`;
+      return;
+    }
+    const loInfo = inspectAst(args[0]);
+    const hiInfo = inspectAst(args[1]);
+    if (
+      loInfo.symbols.length === 0 &&
+      hiInfo.symbols.length === 0 &&
+      loInfo.calledFunctions.length === 0 &&
+      hiInfo.calledFunctions.length === 0 &&
+      !loInfo.usesX &&
+      !loInfo.usesY &&
+      !hiInfo.usesX &&
+      !hiInfo.usesY
+    ) {
+      try {
+        const lo = asFiniteInt(args[0].compile().evaluate({}));
+        const hi = asFiniteInt(args[1].compile().evaluate({}));
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
+          if (hi - lo + 1 > SUM_PROD_ITERATION_CAP) {
+            error = 'sum/prod iteration limit (500) exceeded';
+          }
+        }
+      } catch {
+        // Dynamic or invalid constant bounds are handled at evaluation time.
+      }
+    }
+  });
+  return error;
+}
+
 function parseWithPiecewise(src: string): { ast: MathNode | null; error: string | null } {
-  const rewritten = rewritePiecewiseBraces(src);
+  const syntax = rewriteGraphSyntax(src);
+  if (syntax.error !== null) {
+    return { ast: null, error: syntax.error };
+  }
+  const rewritten = rewritePiecewiseBraces(syntax.text);
   if (rewritten.error !== null) {
     return { ast: null, error: rewritten.error };
   }
   try {
-    return { ast: graphMath.parse(rewritten.text), error: null };
+    const parsed = graphMath.parse(rewritten.text);
+    const lowered = lowerDiffAst(parsed);
+    if (lowered.error !== null || !lowered.ast) {
+      return { ast: null, error: lowered.error ?? 'Cannot differentiate this expression' };
+    }
+    const indexedError = findIndexedCompileError(lowered.ast);
+    if (indexedError !== null) {
+      return { ast: null, error: indexedError };
+    }
+    return { ast: lowered.ast, error: null };
   } catch (err) {
     return {
       ast: null,
@@ -512,7 +878,7 @@ function inspectAst(node: MathNode): AstInspection {
   let usesY = false;
   let unsupported = false;
 
-  node.traverse((child: MathNode, _path: string, parent: MathNode | null) => {
+  const walk = (child: MathNode, parent: MathNode | null, locals: ReadonlySet<string>) => {
     const anyChild = child as unknown as {
       type?: string;
       isSymbolNode?: boolean;
@@ -520,28 +886,53 @@ function inspectAst(node: MathNode): AstInspection {
     };
     if (anyChild.type && UNSUPPORTED_NODE_TYPES.has(anyChild.type)) {
       unsupported = true;
-      return;
-    }
-    const anyParent = parent as unknown as { isFunctionNode?: boolean; fn?: unknown } | null;
-    if (!anyChild.isSymbolNode || typeof anyChild.name !== 'string') return;
-
-    const name = anyChild.name;
-    if (anyParent && anyParent.isFunctionNode && anyParent.fn === child) {
-      calledFns.add(name);
-      return;
     }
 
-    if (name === 'x') {
-      usesX = true;
+    const fname = functionName(child);
+    if (fname === '__gsum' || fname === '__gprod') {
+      const args = functionArgs(child);
+      calledFns.add(fname);
+      const nextLocals = new Set(locals);
+      if (args.length >= 3) {
+        const indexNode = args[2] as unknown as { isSymbolNode?: boolean; name?: string };
+        if (indexNode.isSymbolNode && typeof indexNode.name === 'string') {
+          nextLocals.add(indexNode.name);
+        }
+      }
+      if (args[0]) walk(args[0], child, locals);
+      if (args[1]) walk(args[1], child, locals);
+      if (args[3]) walk(args[3], child, nextLocals);
       return;
     }
-    if (name === 'y') {
-      usesY = true;
+
+    if (anyChild.isSymbolNode && typeof anyChild.name === 'string') {
+      const name = anyChild.name;
+      const anyParent = parent as unknown as { isFunctionNode?: boolean; fn?: unknown } | null;
+      if (anyParent && anyParent.isFunctionNode && anyParent.fn === child) {
+        calledFns.add(name);
+        return;
+      }
+      if (locals.has(name)) return;
+      if (name === 'x') {
+        usesX = true;
+        return;
+      }
+      if (name === 'y') {
+        usesY = true;
+        return;
+      }
+      if (RESERVED_SYMBOLS.has(name)) return;
+      found.add(name);
       return;
     }
-    if (RESERVED_SYMBOLS.has(name)) return;
-    found.add(name);
-  });
+
+    const children = (child as unknown as { forEach?: (cb: (n: MathNode) => void) => void });
+    if (typeof children.forEach === 'function') {
+      children.forEach((n) => walk(n, child, locals));
+    }
+  };
+
+  walk(node, null, new Set());
 
   return {
     symbols: Array.from(found).sort(),
@@ -628,6 +1019,19 @@ function findCallArityError(
       return;
     }
 
+    if (name === '__gsum' || name === '__gprod') {
+      if (argc !== 4) {
+        error = `${name === '__gsum' ? 'sum' : 'prod'} expects index, bounds, and a body`;
+      }
+      return;
+    }
+    if (name === '__gdiff') {
+      if (argc !== 3) {
+        error = 'diff expects a variable, order, and a body';
+      }
+      return;
+    }
+
     const graphArity = GRAPH_FUNCTION_ARITY[name];
     if (graphArity) {
       if (argc < graphArity.min || argc > graphArity.max) {
@@ -660,6 +1064,7 @@ function compileAndProbe(
   }
 
   try {
+    beginSampleEval();
     const probeVal = compiled.evaluate(probeScope);
     if (!isNumericOrComplexValue(probeVal)) {
       return { compiled: null, error: 'Expression must evaluate to a number' };
@@ -860,13 +1265,70 @@ function rhsLeaksXY(
 
 interface PreclassifiedRow {
   id: string;
+  source: string;
   tMin?: string;
   tMax?: string;
   rel: ParsedRelation;
   isDefinitionRow: boolean;
   isPolarRow?: boolean;
   parametricTuple?: SplitTupleResult;
+  tupleList?: SplitTupleListResult;
+  isGeometryRow?: boolean;
   headerError?: string;
+}
+
+function tupleListDependsOnCurveParam(
+  tuples: readonly { xExpr: string; yExpr: string }[],
+  bodies: ReadonlyMap<string, DefinitionBodyInfo>
+): boolean {
+  for (let i = 0; i < tuples.length; i++) {
+    const xParsed = parseWithPiecewise(tuples[i].xExpr);
+    const yParsed = parseWithPiecewise(tuples[i].yExpr);
+    if (xParsed.ast && rhsDependsOnCurveParam(inspectAst(xParsed.ast), bodies)) return true;
+    if (yParsed.ast && rhsDependsOnCurveParam(inspectAst(yParsed.ast), bodies)) return true;
+  }
+  return false;
+}
+
+function attachSlope(
+  compiled: CompiledGraphExpr,
+  rhsAst: MathNode,
+  variable: 'x' | 'y',
+  symbols: readonly string[],
+  resolvedDefs: ResolvedDefinitions
+): void {
+  const derived = differentiateOnce(rhsAst, variable);
+  if (derived.error !== null || !derived.ast) return;
+  let slopeCompiled;
+  try {
+    slopeCompiled = derived.ast.compile();
+  } catch {
+    return;
+  }
+  const evalScope: Record<string, unknown> = {
+    ...BUILTIN_CONSTANTS,
+    x: NaN,
+    y: NaN,
+  };
+  for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
+  resolvedDefs.applyLiveScope({}, evalScope);
+  compiled.evaluateSlope = (vars) => {
+    beginSampleEval();
+    resolvedDefs.setActiveVars(vars);
+    evalScope.x = vars.x ?? NaN;
+    evalScope.y = vars.y ?? NaN;
+    for (let k = 0; k < symbols.length; k++) {
+      const name = symbols[k];
+      const val = vars[name];
+      evalScope[name] = typeof val === 'number' ? val : 0;
+    }
+    resolvedDefs.applyLiveScope(vars, evalScope);
+    try {
+      return coerceRealNumber(slopeCompiled.evaluate(evalScope));
+    } catch {
+      return NaN;
+    }
+  };
 }
 
 /**
@@ -883,14 +1345,42 @@ export function compileGraphList(
   const preclassified: PreclassifiedRow[] = [];
   const defCandidates: DefinitionCandidate[] = [];
 
-  // Phase 1: Detect parametric tuples, split relations, detect polar rows and definition rows
+  // Phase 1: Detect geometry, tuple lists, split relations, detect polar rows and definition rows
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
+
+    if (row.source.trim().startsWith('%')) {
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
+        isDefinitionRow: false,
+        isGeometryRow: true,
+      });
+      continue;
+    }
+
+    const tupleList = splitTupleList(row.source);
+    if (tupleList.matched) {
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
+        isDefinitionRow: false,
+        tupleList,
+      });
+      continue;
+    }
 
     const tuple = splitParametricTuple(row.source);
     if (tuple.matched) {
       preclassified.push({
         id: row.id,
+        source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
         rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
@@ -903,19 +1393,34 @@ export function compileGraphList(
     const rel = splitRelation(row.source);
 
     if (rel.error !== null || rel.op === null || rel.op !== '=' || rel.lhs === null) {
-      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel,
+        isDefinitionRow: false,
+      });
       continue;
     }
 
     const header = detectDefinitionHeader(rel.lhs);
     if (header === null) {
-      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel,
+        isDefinitionRow: false,
+      });
       continue;
     }
 
     if ('error' in header) {
       preclassified.push({
         id: row.id,
+        source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
         rel,
@@ -933,7 +1438,14 @@ export function compileGraphList(
         isFunction: true,
         body: rel.rhs,
       });
-      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: true });
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel,
+        isDefinitionRow: true,
+      });
       continue;
     }
 
@@ -941,7 +1453,14 @@ export function compileGraphList(
     // polar curves (`r = f(t)` / `r = f(theta)`), and implicit equations (`a = x^2 + y^2`,
     // `r = 2x`) from named constant definitions (`a = 3`, `pi = 3`, `x = 2`).
     if (header.name === 'y') {
-      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel,
+        isDefinitionRow: false,
+      });
       continue;
     }
 
@@ -951,6 +1470,7 @@ export function compileGraphList(
       if (header.name === 'r' && isPolarRhsInfo(rhsInfo)) {
         preclassified.push({
           id: row.id,
+          source: row.source,
           tMin: row.tMin,
           tMax: row.tMax,
           rel,
@@ -961,12 +1481,26 @@ export function compileGraphList(
       }
       if (rhsInfo.usesX || rhsInfo.usesY) {
         // RHS references x or y (e.g. `x = y^2`, `x = x^2`, `r = 2x`, `a = x^2 + y^2`) -> plotted equation
-        preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
+        preclassified.push({
+          id: row.id,
+          source: row.source,
+          tMin: row.tMin,
+          tMax: row.tMax,
+          rel,
+          isDefinitionRow: false,
+        });
         continue;
       }
     } else if (header.name === 'x' || header.name === 'r') {
       // Malformed RHS on `x = ...` or `r = ...` -> report parse error as plotted row
-      preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: false });
+      preclassified.push({
+        id: row.id,
+        source: row.source,
+        tMin: row.tMin,
+        tMax: row.tMax,
+        rel,
+        isDefinitionRow: false,
+      });
       continue;
     }
 
@@ -978,7 +1512,14 @@ export function compileGraphList(
       isFunction: false,
       body: rel.rhs,
     });
-    preclassified.push({ id: row.id, tMin: row.tMin, tMax: row.tMax, rel, isDefinitionRow: true });
+    preclassified.push({
+      id: row.id,
+      source: row.source,
+      tMin: row.tMin,
+      tMax: row.tMax,
+      rel,
+      isDefinitionRow: true,
+    });
   }
 
   // Reclassify `r = ...` rows that depend on t/theta only through referenced definitions.
@@ -1044,6 +1585,60 @@ export function compileGraphList(
   for (let i = 0; i < preclassified.length; i++) {
     const item = preclassified[i];
     const { id, rel, isDefinitionRow, headerError } = item;
+
+    if (item.isGeometryRow) {
+      result.set(
+        id,
+        compileGeometryRow(
+          item.source,
+          item.tMin,
+          item.tMax,
+          resolvedDefs,
+          parametricHelpers,
+          (info) => rhsDependsOnCurveParam(info, definitionBodies),
+          prepareParametricRange
+        )
+      );
+      continue;
+    }
+
+    if (item.tupleList?.matched) {
+      if (item.tupleList.error !== null) {
+        result.set(id, makeErrorExpr(item.tupleList.error, null));
+        continue;
+      }
+      const tuples = item.tupleList.tuples;
+      const dependsOnParam = tupleListDependsOnCurveParam(tuples, definitionBodies);
+      if (tuples.length === 1 && dependsOnParam) {
+        result.set(
+          id,
+          compileParametricTuple(
+            tuples[0].xExpr,
+            tuples[0].yExpr,
+            item.tMin,
+            item.tMax,
+            resolvedDefs,
+            parametricHelpers
+          )
+        );
+        continue;
+      }
+      const kind =
+        tuples.length === 1 ? 'point' : dependsOnParam ? 'polyline-family' : 'polyline';
+      result.set(
+        id,
+        compilePointList(
+          tuples,
+          kind,
+          item.tMin,
+          item.tMax,
+          resolvedDefs,
+          parametricHelpers,
+          prepareParametricRange
+        )
+      );
+      continue;
+    }
 
     if (item.parametricTuple?.matched) {
       if (item.parametricTuple.error !== null) {
@@ -1173,6 +1768,7 @@ export function compileGraphList(
         symbols,
         error: null,
         evaluate(vars: Readonly<Record<string, number>>): number {
+          beginSampleEval();
           resolvedDefs.setActiveVars(vars);
           evalScope.x = vars.x ?? NaN;
           evalScope.y = vars.y ?? NaN;
@@ -1189,6 +1785,8 @@ export function compileGraphList(
           }
         },
       });
+      const bareCompiled = result.get(id)!;
+      attachSlope(bareCompiled, rhsAst, 'x', symbols, resolvedDefs);
       continue;
     }
 
@@ -1260,6 +1858,7 @@ export function compileGraphList(
         symbols,
         error: null,
         evaluate(vars: Readonly<Record<string, number>>): number {
+          beginSampleEval();
           resolvedDefs.setActiveVars(vars);
           evalScope.x = vars.x ?? NaN;
           evalScope.y = vars.y ?? NaN;
@@ -1276,6 +1875,7 @@ export function compileGraphList(
           }
         },
       });
+      attachSlope(result.get(id)!, rhsAst, isExplicitY ? 'x' : 'y', symbols, resolvedDefs);
       continue;
     }
 
@@ -1345,6 +1945,7 @@ export function compileGraphList(
       symbols,
       error: null,
       evaluate(vars: Readonly<Record<string, number>>): number {
+        beginSampleEval();
         resolvedDefs.setActiveVars(vars);
         evalScope.x = vars.x ?? NaN;
         evalScope.y = vars.y ?? NaN;
