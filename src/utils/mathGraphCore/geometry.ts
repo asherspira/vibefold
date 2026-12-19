@@ -26,6 +26,7 @@ export interface CompiledGeometry extends CompiledGraphExpr {
   evaluateOutline(vars: Readonly<Record<string, number>>, t?: number): [number, number][][];
   evaluateFill(vars: Readonly<Record<string, number>>, t?: number): [number, number][][];
   evaluateRange?(vars: Readonly<Record<string, number>>): [number, number];
+  evaluateError?(vars: Readonly<Record<string, number>>): string | null;
   dragTargets: readonly DragTarget[];
 }
 
@@ -241,6 +242,7 @@ function makeGeometryError(error: string): CompiledGeometry {
     evaluate: () => NaN,
     evaluateOutline: () => [],
     evaluateFill: () => [],
+    evaluateError: () => error,
     dragTargets: [],
   };
 }
@@ -481,6 +483,13 @@ export function compileGeometryRow(
     closedFamily,
     dragTargets,
     evaluate: () => NaN,
+    evaluateError(vars) {
+      if (parsed.shape !== 'circ') return null;
+      const nums = evalNumbers(vars, 0);
+      if (!nums) return null;
+      if (nums[0] < 0) return 'Circle radius must be non-negative';
+      return null;
+    },
     evaluateOutline(vars, t = 0) {
       const nums = evalNumbers(vars, t);
       if (!nums) return [];

@@ -41,6 +41,8 @@ import {
   isCompiledGeometry,
   isCompiledParametric,
   isCompiledPointList,
+  beginSampleEval,
+  sampleBudgetError,
   validateStepsInput,
   type CompiledGraphExpr,
   type GraphExpression,
@@ -1113,6 +1115,20 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                         dynamicRangeError = 't max must be greater than t min';
                       }
                     }
+                  }
+                  if (
+                    compiled &&
+                    compiled.error === null &&
+                    isCompiledGeometry(compiled) &&
+                    compiled.evaluateError
+                  ) {
+                    dynamicRangeError = compiled.evaluateError(paramValues) ?? dynamicRangeError;
+                  }
+                  if (compiled && compiled.error === null && compiled.kind !== 'definition') {
+                    beginSampleEval();
+                    compiled.evaluate({ ...paramValues, x: 0, y: 0 });
+                    const budgetError = sampleBudgetError();
+                    if (budgetError !== null) dynamicRangeError = budgetError;
                   }
                   const rowError = compiled?.error ?? dynamicRangeError ?? stepsCheck.error;
                   const isExplicitRow =
