@@ -67,10 +67,17 @@ const graphMath = create(all, {});
 graphMath.import(GRAPH_FUNCTIONS, { override: true });
 
 let sampleLoopUsed = 0;
-let constantSumCapError: string | null = null;
+let sampleBudgetExceeded = false;
+
+export const SUM_PROD_BUDGET_ERROR = 'sum/prod evaluation budget (2000) exceeded';
 
 export function beginSampleEval(): void {
   sampleLoopUsed = 0;
+  sampleBudgetExceeded = false;
+}
+
+export function sampleBudgetError(): string | null {
+  return sampleBudgetExceeded ? SUM_PROD_BUDGET_ERROR : null;
 }
 
 function asFiniteInt(v: unknown): number {
@@ -121,7 +128,10 @@ function makeIndexedReducer(kind: 'sum' | 'prod') {
     try {
       for (let k = lo; k <= hi; k++) {
         sampleLoopUsed++;
-        if (sampleLoopUsed > SUM_PROD_SAMPLE_BUDGET) return NaN;
+        if (sampleLoopUsed > SUM_PROD_SAMPLE_BUDGET) {
+          sampleBudgetExceeded = true;
+          return NaN;
+        }
         bindScopeValue(scope, index, k);
         const term = coerceRealNumber(body.evaluate(scope));
         if (!Number.isFinite(term)) return NaN;
@@ -651,6 +661,69 @@ function mapNodeChildren(node: MathNode, mapper: (child: MathNode) => MathNode):
   return node;
 }
 
+interface DiffDefinition {
+  params: readonly string[];
+  ast: MathNode;
+}
+
+let activeDiffDefs = new Map<string, DiffDefinition>();
+
+function cloneAst(node: MathNode): MathNode {
+  return graphMath.parse(node.toString());
+}
+
+function substituteParams(
+  body: MathNode,
+  params: readonly string[],
+  args: readonly MathNode[]
+): MathNode {
+  const mapping = new Map<string, MathNode>();
+  for (let i = 0; i < params.length; i++) mapping.set(params[i], args[i]);
+  return cloneAst(body).transform((node, _path, parent) => {
+    const anyNode = node as unknown as { isSymbolNode?: boolean; name?: string };
+    if (!anyNode.isSymbolNode || typeof anyNode.name !== 'string') return node;
+    const replacement = mapping.get(anyNode.name);
+    if (!replacement) return node;
+    const anyParent = parent as unknown as { isFunctionNode?: boolean; fn?: MathNode } | null;
+    if (anyParent?.isFunctionNode && anyParent.fn === node) return node;
+    return cloneAst(replacement);
+  });
+}
+
+function expandUserFunctions(
+  node: MathNode,
+  visiting: Set<string>
+): { ast: MathNode | null; error: string | null } {
+  let error: string | null = null;
+  const mapped = mapNodeChildren(node, (child) => {
+    if (error !== null) return child;
+    const inner = expandUserFunctions(child, visiting);
+    if (inner.error !== null || !inner.ast) {
+      error = inner.error ?? 'Cannot differentiate this expression';
+      return child;
+    }
+    return inner.ast;
+  });
+  if (error !== null) return { ast: null, error };
+
+  const fname = functionName(mapped);
+  if (!fname) return { ast: mapped, error: null };
+  const def = activeDiffDefs.get(fname);
+  if (!def) return { ast: mapped, error: null };
+  if (visiting.has(fname)) {
+    return { ast: null, error: 'Cannot differentiate this expression' };
+  }
+  const args = functionArgs(mapped);
+  if (args.length !== def.params.length) {
+    return { ast: null, error: 'Cannot differentiate this expression' };
+  }
+  visiting.add(fname);
+  const substituted = substituteParams(def.ast, def.params, args);
+  const expanded = expandUserFunctions(substituted, visiting);
+  visiting.delete(fname);
+  return expanded;
+}
+
 function differentiateOnce(
   ast: MathNode,
   variable: string
@@ -746,7 +819,11 @@ function lowerDiffAst(node: MathNode): { ast: MathNode | null; error: string | n
     return { ast: null, error: 'Derivative order must be between 0 and 5' };
   }
 
-  let current = args[2];
+  const expanded = expandUserFunctions(args[2], new Set());
+  if (expanded.error !== null || !expanded.ast) {
+    return { ast: null, error: expanded.error ?? 'Cannot differentiate this expression' };
+  }
+  let current = expanded.ast;
   for (let i = 0; i < orderVal; i++) {
     const next = differentiateOnce(current, varNode.name);
     if (next.error !== null || !next.ast) return next;
@@ -757,6 +834,53 @@ function lowerDiffAst(node: MathNode): { ast: MathNode | null; error: string | n
   } catch {
     return { ast: current, error: null };
   }
+}
+
+function constantIntValue(node: MathNode): number | null {
+  const info = inspectAst(node);
+  if (
+    info.symbols.length > 0 ||
+    info.calledFunctions.length > 0 ||
+    info.usesX ||
+    info.usesY
+  ) {
+    return null;
+  }
+  try {
+    const n = asFiniteInt(node.compile().evaluate({}));
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function constantSampleCost(node: MathNode): number | null {
+  const name = functionName(node);
+  if (name === '__gsum' || name === '__gprod') {
+    const args = functionArgs(node);
+    if (args.length !== 4) return 0;
+    const loCost = constantSampleCost(args[0]);
+    const hiCost = constantSampleCost(args[1]);
+    const bodyCost = constantSampleCost(args[3]);
+    if (loCost === null || hiCost === null || bodyCost === null) return null;
+    const lo = constantIntValue(args[0]);
+    const hi = constantIntValue(args[1]);
+    if (lo === null || hi === null) return null;
+    if (hi < lo) return loCost + hiCost;
+    const count = hi - lo + 1;
+    return loCost + hiCost + count * (1 + bodyCost);
+  }
+  let total = 0;
+  let dynamic = false;
+  const anyNode = node as unknown as { forEach?: (cb: (child: MathNode) => void) => void };
+  if (typeof anyNode.forEach === 'function') {
+    anyNode.forEach((child) => {
+      const childCost = constantSampleCost(child);
+      if (childCost === null) dynamic = true;
+      else total += childCost;
+    });
+  }
+  return dynamic ? null : total;
 }
 
 function findIndexedCompileError(ast: MathNode): string | null {
@@ -804,7 +928,26 @@ function findIndexedCompileError(ast: MathNode): string | null {
       }
     }
   });
-  return error;
+  if (error !== null) return error;
+  const cost = constantSampleCost(ast);
+  if (cost !== null && cost > SUM_PROD_SAMPLE_BUDGET) {
+    return SUM_PROD_BUDGET_ERROR;
+  }
+  return null;
+}
+
+function parseAndLower(src: string): { ast: MathNode | null; error: string | null } {
+  const parsed = parseWithPiecewise(src);
+  if (parsed.error !== null || !parsed.ast) return parsed;
+  const lowered = lowerDiffAst(parsed.ast);
+  if (lowered.error !== null || !lowered.ast) {
+    return { ast: null, error: lowered.error ?? 'Cannot differentiate this expression' };
+  }
+  const indexedError = findIndexedCompileError(lowered.ast);
+  if (indexedError !== null) {
+    return { ast: null, error: indexedError };
+  }
+  return { ast: lowered.ast, error: null };
 }
 
 function parseWithPiecewise(src: string): { ast: MathNode | null; error: string | null } {
@@ -818,15 +961,11 @@ function parseWithPiecewise(src: string): { ast: MathNode | null; error: string 
   }
   try {
     const parsed = graphMath.parse(rewritten.text);
-    const lowered = lowerDiffAst(parsed);
-    if (lowered.error !== null || !lowered.ast) {
-      return { ast: null, error: lowered.error ?? 'Cannot differentiate this expression' };
-    }
-    const indexedError = findIndexedCompileError(lowered.ast);
+    const indexedError = findIndexedCompileError(parsed);
     if (indexedError !== null) {
       return { ast: null, error: indexedError };
     }
-    return { ast: lowered.ast, error: null };
+    return { ast: parsed, error: null };
   } catch (err) {
     return {
       ast: null,
@@ -1066,6 +1205,10 @@ function compileAndProbe(
   try {
     beginSampleEval();
     const probeVal = compiled.evaluate(probeScope);
+    const budgetError = sampleBudgetError();
+    if (budgetError !== null) {
+      return { compiled: null, error: budgetError };
+    }
     if (!isNumericOrComplexValue(probeVal)) {
       return { compiled: null, error: 'Expression must evaluate to a number' };
     }
@@ -1297,7 +1440,8 @@ function attachSlope(
   symbols: readonly string[],
   resolvedDefs: ResolvedDefinitions
 ): void {
-  const derived = differentiateOnce(rhsAst, variable);
+  const expanded = expandUserFunctions(rhsAst, new Set());
+  const derived = differentiateOnce(expanded.ast ?? rhsAst, variable);
   if (derived.error !== null || !derived.ast) return;
   let slopeCompiled;
   try {
@@ -1559,9 +1703,18 @@ export function compileGraphList(
   }
   const validateAst = (ast: MathNode): string | null => findCallArityError(ast, userParamCounts);
 
+  activeDiffDefs = new Map();
+  for (let i = 0; i < defCandidates.length; i++) {
+    const candidate = defCandidates[i];
+    if (activeDiffDefs.has(candidate.name)) continue;
+    const parsed = parseWithPiecewise(candidate.body);
+    if (parsed.error !== null || !parsed.ast) continue;
+    activeDiffDefs.set(candidate.name, { params: candidate.params, ast: parsed.ast });
+  }
+
   // Phase 2: Resolve all definitions in topological order
   const resolvedDefs = resolveDefinitions(defCandidates, {
-    parseExpr: parseWithPiecewise,
+    parseExpr: parseAndLower,
     inspectAst,
     isReservedName: isReservedDefinitionName,
     builtinConstants: BUILTIN_CONSTANTS,
@@ -1571,7 +1724,7 @@ export function compileGraphList(
   });
 
   const parametricHelpers: ParametricCompileHelpers = {
-    parseExpr: parseWithPiecewise,
+    parseExpr: parseAndLower,
     inspectAst,
     compileAndProbe,
     resolveRowSymbols,
@@ -1685,7 +1838,7 @@ export function compileGraphList(
       continue;
     }
 
-    const rhsParsed = parseWithPiecewise(rel.rhs);
+    const rhsParsed = parseAndLower(rel.rhs);
     if (rhsParsed.error !== null || !rhsParsed.ast) {
       result.set(id, makeErrorExpr(rhsParsed.error));
       continue;
@@ -1791,7 +1944,7 @@ export function compileGraphList(
     }
 
     // Two-sided relation: parse and inspect LHS as well
-    const lhsParsed = parseWithPiecewise(rel.lhs);
+    const lhsParsed = parseAndLower(rel.lhs);
     if (lhsParsed.error !== null || !lhsParsed.ast) {
       result.set(id, makeErrorExpr(lhsParsed.error));
       continue;

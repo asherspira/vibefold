@@ -59,39 +59,67 @@ function skipWs(src: string, idx: number): number {
   return idx;
 }
 
+type TupleSpan = {
+  xExpr: string;
+  yExpr: string;
+  xStart: number;
+  xEnd: number;
+  yStart: number;
+  yEnd: number;
+};
+
+function matchClosingParen(source: string, open: number): number {
+  let depth = 0;
+  for (let j = open; j < source.length; j++) {
+    const ch = source[j];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return j;
+    }
+  }
+  return -1;
+}
+
+function shiftTuples(tuples: TupleSpan[], offset: number): TupleSpan[] {
+  if (offset === 0) return tuples;
+  return tuples.map((tuple) => ({
+    ...tuple,
+    xStart: tuple.xStart + offset,
+    xEnd: tuple.xEnd + offset,
+    yStart: tuple.yStart + offset,
+    yEnd: tuple.yEnd + offset,
+  }));
+}
+
 /**
- * Detects a whole-row sequence of `(x, y)` tuples separated by top-level commas.
+ * If `source` is wrapped in one pair of parentheses that cover the whole row,
+ * return the interior slice and its offset in `source`.
  */
-export function splitTupleList(source: string): SplitTupleListResult {
+function unwrapWholeRowParens(source: string): { inner: string; offset: number } | null {
+  const start = skipWs(source, 0);
+  if (source[start] !== '(') return null;
+  const close = matchClosingParen(source, start);
+  if (close < 0) return null;
+  if (skipWs(source, close + 1) < source.length) return null;
+  return { inner: source.slice(start + 1, close), offset: start + 1 };
+}
+
+/**
+ * Detects a sequence of `(x, y)` tuples separated by top-level commas.
+ * Does not unwrap an extra outer pair of parentheses.
+ */
+function splitTupleListUnwrapped(source: string): SplitTupleListResult {
   const trimmed = source.trim();
   if (!trimmed.startsWith('(')) return { matched: false };
 
-  const tuples: {
-    xExpr: string;
-    yExpr: string;
-    xStart: number;
-    xEnd: number;
-    yStart: number;
-    yEnd: number;
-  }[] = [];
+  const tuples: TupleSpan[] = [];
 
   let i = skipWs(source, 0);
   while (i < source.length) {
     if (source[i] !== '(') return { matched: false };
     const open = i;
-    let depth = 0;
-    let close = -1;
-    for (let j = open; j < source.length; j++) {
-      const ch = source[j];
-      if (ch === '(') depth++;
-      else if (ch === ')') {
-        depth--;
-        if (depth === 0) {
-          close = j;
-          break;
-        }
-      }
-    }
+    const close = matchClosingParen(source, open);
     if (close < 0) {
       return { matched: true, tuples: [], error: 'Parenthesis ) expected' };
     }
@@ -114,9 +142,17 @@ export function splitTupleList(source: string): SplitTupleListResult {
 
     if (commaIdxs.length !== 1) {
       const after = skipWs(source, close + 1);
-      const looksLikeTupleList =
-        tuples.length > 0 || after >= source.length || source[after] === ',';
-      if (commaIdxs.length === 0 || !looksLikeTupleList) {
+      if (tuples.length > 0) {
+        return {
+          matched: true,
+          tuples: [],
+          error: 'Each point must have exactly two coordinates (x, y)',
+        };
+      }
+      if (commaIdxs.length === 0) {
+        return { matched: false };
+      }
+      if (after < source.length && source[after] !== ',') {
         return { matched: false };
       }
       return {
@@ -162,6 +198,49 @@ export function splitTupleList(source: string): SplitTupleListResult {
 
   if (tuples.length === 0) return { matched: false };
   return { matched: true, tuples, error: null };
+}
+
+/**
+ * Detects a whole-row sequence of `(x, y)` tuples separated by top-level commas.
+ * Optional outer parentheses wrapping 2+ tuples are ignored, so
+ * `((0, 0), (1, 1))` is the same polyline as `(0, 0), (1, 1)`.
+ * A single tuple whose coordinates are grouped, such as `((t + 1), (2 * t))`,
+ * stays a single point / parametric curve.
+ */
+export function splitTupleList(source: string): SplitTupleListResult {
+  let current = source;
+  let offset = 0;
+  for (let depth = 0; depth < 8; depth++) {
+    const wrapped = unwrapWholeRowParens(current);
+    if (!wrapped) break;
+    const innerSplit = splitTupleListUnwrapped(wrapped.inner);
+    if (innerSplit.matched && innerSplit.error === null && innerSplit.tuples.length >= 2) {
+      return {
+        matched: true,
+        tuples: shiftTuples(innerSplit.tuples, offset + wrapped.offset),
+        error: null,
+      };
+    }
+    if (innerSplit.matched && innerSplit.error !== null) {
+      return innerSplit;
+    }
+    const nested = splitTupleList(wrapped.inner);
+    if (nested.matched && nested.error === null && nested.tuples.length >= 2) {
+      return {
+        matched: true,
+        tuples: shiftTuples(nested.tuples, offset + wrapped.offset),
+        error: null,
+      };
+    }
+    if (nested.matched && nested.error !== null) {
+      return nested;
+    }
+    break;
+  }
+
+  const split = splitTupleListUnwrapped(source);
+  if (!split.matched || split.error !== null) return split;
+  return split;
 }
 
 export function classifyDragComponent(

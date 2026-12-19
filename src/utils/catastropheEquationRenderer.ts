@@ -26,6 +26,7 @@ import {
   isCompiledParametric,
   isCompiledPointList,
   resolveSteps,
+  sampleBudgetError,
   sampleExplicitCurve,
   sampleParametricCurve,
   validateStepsInput,
@@ -1511,6 +1512,9 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     ) {
       continue;
     }
+    if (isCompiledGeometry(compiled) && compiled.evaluateError?.(params)) {
+      continue;
+    }
 
     const ox = expr.origin?.[0] ?? 0;
     const oy = expr.origin?.[1] ?? 0;
@@ -1802,6 +1806,8 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
         }
       }
       if (geom.outline) {
+        const family = compiled.closedFamily;
+        const alpha = family ? familyAlpha(geom.outlines.length) : 1;
         ctx.beginPath();
         let hasContour = false;
         for (let pIdx = 0; pIdx < geom.outlines.length; pIdx++) {
@@ -1838,12 +1844,16 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
           }
         }
         if (hasContour) {
-          ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
-          ctx.lineWidth = 3.8;
-          ctx.stroke();
+          ctx.globalAlpha = alpha;
+          if (!family) {
+            ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+            ctx.lineWidth = 3.8;
+            ctx.stroke();
+          }
           ctx.strokeStyle = expr.color;
-          ctx.lineWidth = 2.1;
+          ctx.lineWidth = family ? 1.6 : 2.1;
           ctx.stroke();
+          ctx.globalAlpha = 1;
         }
       }
       continue;
@@ -2051,44 +2061,35 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     }
     sourcesById.set(expr.id, expr.source);
     const entry = cache.graphEntriesById.get(expr.id);
-    const ox = expr.origin?.[0] ?? 0;
-    const oy = expr.origin?.[1] ?? 0;
-    const shiftStrips = (strips: Float64Array[] | undefined): Float64Array[] | undefined => {
-      if (!strips) return undefined;
-      if (ox === 0 && oy === 0) return strips;
-      return strips.map((strip) => {
-        const next = new Float64Array(strip.length);
-        for (let p = 0; p < strip.length; p += 2) {
-          next[p] = strip[p] + ox;
-          next[p + 1] = strip[p + 1] + oy;
-        }
-        return next;
-      });
-    };
     keyRows.push({
       id: expr.id,
       expr: compiled,
       origin: expr.origin,
       showKeyPoints: expr.showKeyPoints,
       sampled: entry?.explicit
-        ? { strips: shiftStrips(entry.explicit.strips) ?? [] }
+        ? { strips: entry.explicit.strips }
         : entry?.parametric
-          ? { strips: shiftStrips(entry.parametric.strips) ?? [] }
+          ? { strips: entry.parametric.strips }
           : entry?.polylines
-            ? { polylines: shiftStrips(entry.polylines) }
+            ? { polylines: entry.polylines }
             : entry?.points
-              ? { strips: shiftStrips(entry.points.vertices) ?? [] }
+              ? { strips: entry.points.vertices }
               : entry?.geometry
-                ? { polylines: shiftStrips(entry.geometry.outlines) }
+                ? { polylines: entry.geometry.outlines }
                 : undefined,
     });
   }
+  const paramKey = Object.keys(params)
+    .sort()
+    .map((name) => `${name}=${params[name]}`)
+    .join(',');
   const keyCacheKey = [
     definitionsFingerprint,
     bounds.minX.toFixed(4),
     bounds.maxX.toFixed(4),
     bounds.minY.toFixed(4),
     bounds.maxY.toFixed(4),
+    paramKey,
     expressions.map((e) => `${e.id}:${e.source}:${e.origin?.[0] ?? 0}:${e.origin?.[1] ?? 0}:${e.showKeyPoints === false ? 0 : 1}:${e.tMin ?? ''}:${e.tMax ?? ''}:${e.steps ?? 'auto'}`).join(';'),
     compiledMap.size,
   ].join('|');
@@ -2112,7 +2113,7 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     const kp = keyPoints[i];
     const row = expressions.find((e) => e.id === kp.rowIds[0]);
     if (!row) continue;
-    if (row.showKeyPoints === false && (compiledMap.get(row.id)?.kind === 'explicit-y' || compiledMap.get(row.id)?.kind === 'explicit-x')) {
+    if (kp.rowIds.some((id) => expressions.find((e) => e.id === id)?.showKeyPoints === false)) {
       continue;
     }
     const pt = controlToScreenProjected(
