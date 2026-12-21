@@ -110,6 +110,24 @@ test('textBlock parses aligned blocks, tabs, brackets, pipes, parens with spaces
   const roundTrip = parseMatrixTextBlock(formatted, DIMS_3X3, VP_CTX);
   assert.equal(roundTrip.ok, true);
   assert.deepEqual(roundTrip.cells, r1.cells);
+
+  // Space-separated parenthesized rows like (1 0 0) and ((1 + a) -sin(a) 0)
+  const parenSpace = [
+    '(1 0 0)',
+    '(cos(a) -sin(a) 0)',
+    '((1 + a) 0 1)',
+  ].join('\n');
+  const r4 = parseMatrixTextBlock(parenSpace, DIMS_3X3, VP_CTX);
+  assert.equal(r4.ok, true);
+  assert.deepEqual(r4.cells, [
+    ['1', '0', '0'],
+    ['cos(a)', '-sin(a)', '0'],
+    ['(1 + a)', '0', '1'],
+  ]);
+
+  // Single parenthesized arithmetic expression `(1 + a)` is NOT split into 3 tokens
+  const singleExpr = parseMatrixBlockUnconstrained('(1 + a)');
+  assert.deepEqual(singleExpr, [['(1 + a)']]);
 });
 
 test('textBlock reports row/col counts, interior blank lines, cell errors, and View Projection x/y rejections', () => {
@@ -269,6 +287,48 @@ test('outerProduct SVD reconstructs general 3x3 matrices within 1e-9 and matches
     assert.ok(Math.abs(approx.frobeniusError - expectedFrob) < 1e-9);
     assert.ok(Math.abs(Math.sqrt(actualFrobSq) - expectedFrob) < 1e-9);
   }
+});
+
+test('outerProduct factors clean rank-1 matrices and diagonal terms without sqrt rounding drift', () => {
+  const rank1Clean = [
+    [2, 0, 1],
+    [0, 0, 0],
+    [1, 0, 0.5],
+  ];
+  const d1 = decomposeMatrixToOuterProducts(rank1Clean);
+  assert.equal(d1.rank, 1);
+  assert.equal(d1.terms.length, 1);
+  assert.deepEqual(combineOuterProductTerms(d1.terms, DIMS_3X3), [
+    ['2', '0', '1'],
+    ['0', '0', '0'],
+    ['1', '0', '0.5'],
+  ]);
+
+  const rank1Int = [
+    [1, 2, 3],
+    [2, 4, 6],
+    [3, 6, 9],
+  ];
+  const d2 = decomposeMatrixToOuterProducts(rank1Int);
+  assert.equal(d2.rank, 1);
+  assert.deepEqual(combineOuterProductTerms(d2.terms, DIMS_3X3), [
+    ['1', '2', '3'],
+    ['2', '4', '6'],
+    ['3', '6', '9'],
+  ]);
+
+  const diag = [
+    [2, 0, 0],
+    [0, 3, 0],
+    [0, 0, 5],
+  ];
+  const d3 = decomposeMatrixToOuterProducts(diag);
+  assert.equal(d3.rank, 3);
+  assert.deepEqual(combineOuterProductTerms(d3.terms, DIMS_3X3), [
+    ['2', '0', '0'],
+    ['0', '3', '0'],
+    ['0', '0', '5'],
+  ]);
 });
 
 // ---------------------------------------------------------------------------

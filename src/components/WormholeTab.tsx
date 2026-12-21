@@ -5767,10 +5767,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const handleSelectViewProjectionPreset = (preset: Exclude<ViewProjectionPresetId, 'custom'>) => {
     const meta = VIEW_PROJECTION_PRESETS.find((p) => p.id === preset);
     if (!meta) return;
-    setViewProjection({
+    setViewProjection((prev) => ({
+      ...prev,
       preset: meta.id,
       entries: cloneMatrix3x3Exprs(meta.entries),
-    });
+    }));
     if (meta.defaultParams) {
       const defaults = meta.defaultParams;
       setMathParameters((prev) => {
@@ -5946,6 +5947,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       algebra: src.algebra,
       matrix: cloneMatrix3x3Exprs(src.matrix),
       layers: { ...src.layers },
+      ...(src.rowLabels ? { rowLabels: [...src.rowLabels] as [string, string, string] } : {}),
+      ...(src.colLabels ? { colLabels: [...src.colLabels] as [string, string, string] } : {}),
     };
     setMatrixEquations((prev) => {
       const next = [...prev, dup];

@@ -430,11 +430,16 @@ export const GraphMode: React.FC<GraphModeProps> = ({
         </span>
       </div>
 
-      {/* Confirmation Banner for direct 3×3 preset when draft has unsaved changes */}
+      {/* Confirmation Banner when replacing an unsaved draft with a Math3ma preset */}
       {confirmOverwritePreset && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-xs text-amber-100">
           <span>
-            Replace current draft with <strong>{confirmOverwritePreset.name}</strong>?
+            Replace current draft with <strong>{confirmOverwritePreset.name}</strong>
+            {confirmOverwritePreset.nativeDims.rows !== dims.rows ||
+            confirmOverwritePreset.nativeDims.cols !== dims.cols
+              ? ' (embedded as 3×3)'
+              : ''}
+            ?
           </span>
           <div className="flex items-center gap-1.5">
             <button
@@ -449,7 +454,10 @@ export const GraphMode: React.FC<GraphModeProps> = ({
               onClick={() => executePresetLoad(confirmOverwritePreset)}
               className="rounded border border-cyan-500/80 bg-cyan-950/60 px-2.5 py-0.5 text-[11px] font-medium text-cyan-100 hover:border-cyan-400"
             >
-              Load preset
+              {confirmOverwritePreset.nativeDims.rows !== dims.rows ||
+              confirmOverwritePreset.nativeDims.cols !== dims.cols
+                ? 'Embed preset'
+                : 'Load preset'}
             </button>
           </div>
         </div>
@@ -598,7 +606,14 @@ export const GraphMode: React.FC<GraphModeProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => executePresetLoad(previewPreset)}
+              onClick={() => {
+                if (isDirtyFromOpened) {
+                  setConfirmOverwritePreset(previewPreset);
+                  setPreviewPreset(null);
+                  return;
+                }
+                executePresetLoad(previewPreset);
+              }}
               className="rounded border border-cyan-500/80 bg-cyan-950/60 px-3 py-1 text-[11px] font-medium text-cyan-100 hover:border-cyan-400"
             >
               Embed as 3×3 (pad with zeros)

@@ -347,6 +347,7 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                 type="button"
                 onClick={() =>
                   onChangeViewProjection({
+                    ...viewProjection,
                     preset: 'identity',
                     entries: cloneMatrix3x3Exprs(IDENTITY_MATRIX_EXPRS),
                   })

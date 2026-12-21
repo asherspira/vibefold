@@ -41,7 +41,7 @@ export interface GridModeProps {
   evalCtx: CellEvalContext;
   hoveredCell: { row: number; col: number } | null;
   onHoverCell: (cell: { row: number; col: number } | null) => void;
-  onChangeCells: (nextCells: MatrixExprs) => void;
+  onChangeCells: (nextCells: MatrixExprs, options?: { recordHistory?: boolean }) => void;
   onChangeLabels: (nextLabels: MatrixAxisLabels) => void;
   onResetLabels: () => void;
 }
@@ -184,23 +184,33 @@ export const GridMode: React.FC<GridModeProps> = ({
     const baseVal = Number(raw.trim());
     if (!Number.isFinite(baseVal)) return;
 
+    const baseCells = cloneMatrixExprs(cells);
+    let lastFormatted = raw.trim();
+    let hasRecordedUndo = false;
+
     const handleMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
       const step = ev.shiftKey ? 0.01 : ev.altKey ? 1 : 0.1;
       const deltaSteps = Math.round(dx / 6);
       const nextVal = baseVal + deltaSteps * step;
-      const next = cloneMatrixExprs(cells);
-      next[r][c] = formatMatrixNumber(nextVal);
-      onChangeCells(next);
+      const formatted = formatMatrixNumber(nextVal);
+      if (formatted === lastFormatted) return;
+      lastFormatted = formatted;
+      const next = cloneMatrixExprs(baseCells);
+      next[r][c] = formatted;
+      onChangeCells(next, { recordHistory: !hasRecordedUndo });
+      hasRecordedUndo = true;
     };
 
-    const handleUp = () => {
+    const handleEnd = () => {
       window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointerup', handleEnd);
+      window.removeEventListener('pointercancel', handleEnd);
     };
 
     window.addEventListener('pointermove', handleMove);
-    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointerup', handleEnd);
+    window.addEventListener('pointercancel', handleEnd);
   };
 
   const commitLabelEdit = () => {

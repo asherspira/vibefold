@@ -442,8 +442,115 @@ export function computeMatrixRank(M: readonly (readonly number[])[]): number {
 }
 
 /**
- * Exact outer-product decomposition via SVD: u^(k) = sqrt(sigma_k) * a_k,
- * v^(k) = sqrt(sigma_k) * b_k for all k with sigma_k > tol (§4.4).
+ * Factors a rank-1 numeric matrix T into formatted vectors (u, v) while minimizing
+ * formatted reconstruction error (preferring exact short decimal factors via pivot
+ * factoring over irrational sqrt(sigma) splits). Preserves the sign convention that
+ * the largest-magnitude component of u is positive.
+ */
+function factorRank1MatrixClean(
+  T: readonly (readonly number[])[],
+  fallbackU: readonly number[],
+  fallbackV: readonly number[],
+  id: string
+): OuterProductTerm {
+  const rows = T.length;
+  const cols = T[0]?.length ?? 0;
+
+  let maxAbs = 0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const a = Math.abs(T[r][c]);
+      if (a > maxAbs) maxAbs = a;
+    }
+  }
+
+  if (maxAbs < 1e-12) {
+    return createBlankOuterProductTerm({ rows, cols }, id);
+  }
+
+  const normalizeSign = (uNum: number[], vNum: number[]) => {
+    let maxIdx = 0;
+    for (let r = 1; r < uNum.length; r++) {
+      if (Math.abs(uNum[r]) > Math.abs(uNum[maxIdx])) maxIdx = r;
+    }
+    if (uNum[maxIdx] < 0) {
+      for (let r = 0; r < uNum.length; r++) uNum[r] = -uNum[r];
+      for (let c = 0; c < vNum.length; c++) vNum[c] = -vNum[c];
+    }
+  };
+
+  interface Candidate {
+    u: string[];
+    v: string[];
+    maxRelErr: number;
+    totalLen: number;
+  }
+
+  const evaluateCandidate = (rawU: readonly number[], rawV: readonly number[]): Candidate => {
+    const uNum = rawU.slice();
+    const vNum = rawV.slice();
+    normalizeSign(uNum, vNum);
+    const u = uNum.map((val) => formatMatrixNumber(val));
+    const v = vNum.map((val) => formatMatrixNumber(val));
+    const uParsed = u.map(Number);
+    const vParsed = v.map(Number);
+
+    let maxErr = 0;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const err = Math.abs(uParsed[r] * vParsed[c] - T[r][c]);
+        if (err > maxErr) maxErr = err;
+      }
+    }
+    const maxRelErr = maxErr / maxAbs;
+    let totalLen = 0;
+    for (const s of u) totalLen += s.length;
+    for (const s of v) totalLen += s.length;
+    return { u, v, maxRelErr, totalLen };
+  };
+
+  const isBetter = (cand: Candidate, cur: Candidate): boolean => {
+    const candExact = cand.maxRelErr <= 1e-9;
+    const curExact = cur.maxRelErr <= 1e-9;
+    if (candExact && !curExact) return true;
+    if (!candExact && curExact) return false;
+    if (candExact && curExact) {
+      if (cand.totalLen !== cur.totalLen) return cand.totalLen < cur.totalLen;
+      return cand.maxRelErr < cur.maxRelErr;
+    }
+    if (Math.abs(cand.maxRelErr - cur.maxRelErr) > 1e-7) {
+      return cand.maxRelErr < cur.maxRelErr;
+    }
+    return cand.totalLen < cur.totalLen;
+  };
+
+  let best = evaluateCandidate(fallbackU, fallbackV);
+  const pivotThreshold = maxAbs * 1e-6;
+
+  for (let pr = 0; pr < rows; pr++) {
+    for (let pc = 0; pc < cols; pc++) {
+      const pivot = T[pr][pc];
+      if (Math.abs(pivot) < pivotThreshold) continue;
+
+      const uA = Array.from({ length: rows }, (_, r) => T[r][pc]);
+      const vA = Array.from({ length: cols }, (_, c) => T[pr][c] / pivot);
+      const candA = evaluateCandidate(uA, vA);
+      if (isBetter(candA, best)) best = candA;
+
+      const uB = Array.from({ length: rows }, (_, r) => T[r][pc] / pivot);
+      const vB = Array.from({ length: cols }, (_, c) => T[pr][c]);
+      const candB = evaluateCandidate(uB, vB);
+      if (isBetter(candB, best)) best = candB;
+    }
+  }
+
+  return { id, u: best.u, v: best.v };
+}
+
+/**
+ * Exact outer-product decomposition via SVD (with exact clean pivot factoring for
+ * each rank-1 term so clean decimal/rational rank-1 matrices round-trip without
+ * sqrt rounding artifacts) (§4.4).
  */
 export function decomposeMatrixToOuterProducts(
   M: readonly (readonly number[])[]
@@ -460,16 +567,29 @@ export function decomposeMatrixToOuterProducts(
     };
   }
 
+  if (svd.rank === 1) {
+    const scale = Math.sqrt(svd.singularValues[0]);
+    const fallbackU = svd.leftVectors[0].map((val) => val * scale);
+    const fallbackV = svd.rightVectors[0].map((val) => val * scale);
+    return {
+      terms: [factorRank1MatrixClean(M, fallbackU, fallbackV, 'term-1')],
+      rank: 1,
+      svd,
+    };
+  }
+
   const terms: OuterProductTerm[] = [];
   for (let k = 0; k < svd.rank; k++) {
-    const scale = Math.sqrt(svd.singularValues[k]);
-    const u = svd.leftVectors[k].map((val) => formatMatrixNumber(val * scale));
-    const v = svd.rightVectors[k].map((val) => formatMatrixNumber(val * scale));
-    terms.push({
-      id: `term-${k + 1}`,
-      u,
-      v,
-    });
+    const sigma = svd.singularValues[k];
+    const scale = Math.sqrt(sigma);
+    const a = svd.leftVectors[k];
+    const b = svd.rightVectors[k];
+    const termMatrix = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => sigma * a[r] * b[c])
+    );
+    const fallbackU = a.map((val) => val * scale);
+    const fallbackV = b.map((val) => val * scale);
+    terms.push(factorRank1MatrixClean(termMatrix, fallbackU, fallbackV, `term-${k + 1}`));
   }
 
   return { terms, rank: svd.rank, svd };
@@ -510,16 +630,16 @@ export function computeRank1Approximation(
   const a1 = svd.leftVectors[0];
   const b1 = svd.rightVectors[0];
 
-  const term: OuterProductTerm = {
-    id: 'term-1',
-    u: a1.map((val) => formatMatrixNumber(val * scale)),
-    v: b1.map((val) => formatMatrixNumber(val * scale)),
-  };
-
   const numericMatrix: number[][] = Array.from({ length: rows }, (_, r) =>
     Array.from({ length: cols }, (_, c) => sigma1 * a1[r] * b1[c])
   );
-  const matrix: MatrixExprs = numericMatrix.map((row) =>
+  const term = factorRank1MatrixClean(
+    svd.rank === 1 ? M : numericMatrix,
+    a1.map((val) => val * scale),
+    b1.map((val) => val * scale),
+    'term-1'
+  );
+  const matrix: MatrixExprs = (svd.rank === 1 ? M : numericMatrix).map((row) =>
     row.map((val) => formatMatrixNumber(val))
   );
 

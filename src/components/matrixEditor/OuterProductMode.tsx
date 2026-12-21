@@ -225,7 +225,10 @@ export const OuterProductMode: React.FC<OuterProductModeProps> = ({
     );
   };
 
+  const isReadOnlyUnlinked = !outerProduct.linked && outerProduct.needsDecision;
+
   const handleApplyPreset = (presetId: string) => {
+    if (isReadOnlyUnlinked) return;
     const preset = OUTER_PRODUCT_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     const nextTerms = preset.makeTerms(dims);
@@ -242,8 +245,6 @@ export const OuterProductMode: React.FC<OuterProductModeProps> = ({
       nextCells
     );
   };
-
-  const isReadOnlyUnlinked = !outerProduct.linked && outerProduct.needsDecision;
 
   return (
     <div className="flex flex-col gap-3">
@@ -274,9 +275,14 @@ export const OuterProductMode: React.FC<OuterProductModeProps> = ({
             <button
               key={preset.id}
               type="button"
+              disabled={isReadOnlyUnlinked}
               onClick={() => handleApplyPreset(preset.id)}
-              title={preset.description}
-              className="whitespace-nowrap rounded border border-slate-800 bg-slate-900/70 px-2 py-1 font-mono text-[10.5px] text-slate-300 transition hover:border-cyan-500/70 hover:text-cyan-100"
+              title={
+                isReadOnlyUnlinked
+                  ? 'Choose how to handle the current matrix below first'
+                  : preset.description
+              }
+              className="whitespace-nowrap rounded border border-slate-800 bg-slate-900/70 px-2 py-1 font-mono text-[10.5px] text-slate-300 transition hover:border-cyan-500/70 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-slate-800 disabled:hover:text-slate-300"
             >
               {preset.label}
             </button>
@@ -284,20 +290,40 @@ export const OuterProductMode: React.FC<OuterProductModeProps> = ({
         </div>
       </div>
 
-      {/* Rank > 1 Non-Destructive Decision Banner (§4.4) */}
+      {/* Rank > 1 or Symbolic Non-Destructive Decision Banner (§4.4) */}
       {outerProduct.needsDecision && (
         <div className="flex flex-col gap-2.5 rounded-md border border-amber-500/40 bg-amber-950/25 p-3">
           <div className="flex items-start gap-2 text-xs text-amber-100">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
             <div className="flex flex-col gap-1">
-              <p className="leading-snug">
-                This matrix has <strong className="font-mono">rank {outerProduct.detectedRank}</strong>,
-                so one vector pair can&apos;t reproduce it.
-              </p>
-              {outerProduct.sourceHasSymbolic && (
-                <p className="text-[11px] text-amber-200/80">
-                  Decomposition uses current numeric values; symbolic entries become numbers.
+              {!currentEval.numeric ? (
+                <p className="leading-snug">
+                  This matrix has invalid entries, so it can&apos;t be factored into outer-product
+                  vectors yet.
                 </p>
+              ) : outerProduct.detectedRank <= 1 && outerProduct.sourceHasSymbolic ? (
+                <>
+                  <p className="leading-snug">
+                    This matrix has <strong className="font-mono">rank {outerProduct.detectedRank}</strong>,
+                    but contains symbolic entries that numeric factoring would flatten into numbers.
+                  </p>
+                  <p className="text-[11px] text-amber-200/80">
+                    Factoring evaluates expressions at current parameter values; choose whether to
+                    factor numerically or keep the symbolic matrix.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="leading-snug">
+                    This matrix has <strong className="font-mono">rank {outerProduct.detectedRank}</strong>,
+                    so one vector pair can&apos;t reproduce it.
+                  </p>
+                  {outerProduct.sourceHasSymbolic && (
+                    <p className="text-[11px] text-amber-200/80">
+                      Decomposition uses current numeric values; symbolic entries become numbers.
+                    </p>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -309,18 +335,22 @@ export const OuterProductMode: React.FC<OuterProductModeProps> = ({
               onClick={handleUseExactTerms}
               className="whitespace-nowrap rounded border border-cyan-500/70 bg-cyan-950/60 px-2.5 py-1 text-[11px] font-medium text-cyan-100 transition hover:border-cyan-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              Use {outerProduct.detectedRank} rank-1 terms (exact)
+              {outerProduct.detectedRank <= 1
+                ? 'Factor into 1 numeric pair'
+                : `Use ${outerProduct.detectedRank} rank-1 terms (exact)`}
             </button>
-            <button
-              type="button"
-              disabled={!currentEval.numeric}
-              onClick={() => setShowRank1Preview((v) => !v)}
-              className="whitespace-nowrap rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {showRank1Preview
-                ? 'Hide rank-1 preview'
-                : 'Preview best rank-1 approximation'}
-            </button>
+            {outerProduct.detectedRank > 1 && (
+              <button
+                type="button"
+                disabled={!currentEval.numeric}
+                onClick={() => setShowRank1Preview((v) => !v)}
+                className="whitespace-nowrap rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {showRank1Preview
+                  ? 'Hide rank-1 preview'
+                  : 'Preview best rank-1 approximation'}
+              </button>
+            )}
             <button
               type="button"
               onClick={handleStartBlankPair}

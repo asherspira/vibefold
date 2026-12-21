@@ -135,28 +135,63 @@ export function splitMatrixRowTokens(line: string): ParsedToken[] {
           changed = true;
         }
       } else if (first === '(' && last === ')') {
-        // Only strip outer parens if the inside contains a top-level delimiter (space/comma/tab)
-        // AND the opening paren matches the final closing paren (so `(1 + a) 0 0` is NOT stripped).
+        // Strip outer parens when the opening '(' matches the final ')' AND the interior
+        // represents multiple row entries (comma/tab/& separated OR space-separated entries
+        // like `(1 0 0)` / `(cos(a) -sin(a) 0)`), while preserving a single parenthesized
+        // arithmetic expression like `(1 + a)` or rows starting with a group like `(1 + a) 0 0`.
         let depth = 0;
         let closesEarly = false;
-        let hasInnerSeparator = false;
+        let hasExplicitDelimiter = false;
         for (let k = startBound; k < endBound; k++) {
           const ch = line[k];
-          if (ch === '(') depth++;
-          else if (ch === ')') {
+          if (ch === '(' || ch === '[' || ch === '{') depth++;
+          else if (ch === ')' || ch === ']' || ch === '}') {
             depth--;
             if (depth === 0 && k < endBound - 1) {
               closesEarly = true;
               break;
             }
-          } else if (depth === 1 && (ch === ',' || ch === '\t' || ch === ' ')) {
-            // Only consider a row delimiter if there are multiple tokens inside, not `(1 + a)`
-            if (ch === ',' || ch === '\t') {
-              hasInnerSeparator = true;
-            }
+          } else if (depth === 1 && (ch === ',' || ch === '\t' || ch === '&')) {
+            hasExplicitDelimiter = true;
           }
         }
-        if (!closesEarly && hasInnerSeparator) {
+        let isSpaceSeparatedRow = false;
+        if (!closesEarly && !hasExplicitDelimiter) {
+          const innerTokens: string[] = [];
+          let innerDepth = 0;
+          let tokStart = -1;
+          for (let k = startBound + 1; k < endBound - 1; k++) {
+            const ch = line[k];
+            if (ch === '(' || ch === '[' || ch === '{') {
+              if (tokStart < 0) tokStart = k;
+              innerDepth++;
+            } else if (ch === ')' || ch === ']' || ch === '}') {
+              if (tokStart < 0) tokStart = k;
+              innerDepth = Math.max(0, innerDepth - 1);
+            } else if (innerDepth === 0 && (ch === ' ' || ch === '\t')) {
+              if (tokStart >= 0) {
+                innerTokens.push(line.slice(tokStart, k));
+                tokStart = -1;
+              }
+            } else if (tokStart < 0) {
+              tokStart = k;
+            }
+          }
+          if (tokStart >= 0) {
+            innerTokens.push(line.slice(tokStart, endBound - 1));
+          }
+          if (innerTokens.length > 1) {
+            // Distinguish `(1 0 0)` or `((1 + a) -sin(a) 0)` from a single arithmetic expression `(1 + a)`
+            const looksLikeInfixExpr = innerTokens.some(
+              (tok) =>
+                /^[+\-*/^%]$/.test(tok) ||
+                /[+\-*/^%]$/.test(tok) ||
+                /^[*/^%]/.test(tok)
+            );
+            isSpaceSeparatedRow = !looksLikeInfixExpr;
+          }
+        }
+        if (!closesEarly && (hasExplicitDelimiter || isSpaceSeparatedRow)) {
           startBound++;
           endBound--;
           trimOuterSpace();

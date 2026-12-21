@@ -2300,7 +2300,11 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                     hasCompileError={evaluatedViewProjection.hasErrors}
                     ariaLabel="View Projection 3×3 Matrix String"
                     onCommit={(nextEntries) =>
-                      onChangeViewProjection({ preset: 'custom', entries: nextEntries })
+                      onChangeViewProjection({
+                        ...viewProjection,
+                        preset: 'custom',
+                        entries: nextEntries,
+                      })
                     }
                   />
                 </div>
@@ -2326,6 +2330,7 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                     type="button"
                     onClick={() =>
                       onChangeViewProjection({
+                        ...viewProjection,
                         preset: 'identity',
                         entries: cloneMatrix3x3Exprs(IDENTITY_MATRIX_EXPRS),
                       })

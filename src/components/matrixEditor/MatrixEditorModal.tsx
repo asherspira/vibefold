@@ -246,8 +246,10 @@ export const MatrixEditorModal: React.FC<MatrixEditorModalProps> = ({
   );
 
   const handleUpdateCells = useCallback(
-    (nextCells: MatrixExprs) => {
-      pushHistory(cells, labels, mode);
+    (nextCells: MatrixExprs, options?: { recordHistory?: boolean }) => {
+      if (options?.recordHistory !== false) {
+        pushHistory(cells, labels, mode);
+      }
       setCells(nextCells);
       setText(formatMatrixTextBlock(nextCells));
       setTextHasErrors(false);
