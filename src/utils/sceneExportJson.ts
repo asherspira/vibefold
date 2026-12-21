@@ -23,6 +23,10 @@ import {
 } from './catastropheArrowheads.ts';
 import { ISO_LAYERS } from './catastropheIso.ts';
 import {
+  getPersistedAxisLabels,
+  sanitizeImportedAxisLabels,
+} from './matrixEditor/labels.ts';
+import {
   METRIC_PRESETS,
   createDefaultMetricState,
   getMetricPresetMeta,
@@ -522,7 +526,20 @@ export function serializeCatastropheLabScene(input: CatastropheSceneExportInput)
       sample: input.telemetry.sample,
     },
     graphingCalculator: {
-      viewProjection: input.viewProjection ?? createDefaultViewProjectionState(),
+      viewProjection: (() => {
+        const vp = input.viewProjection ?? createDefaultViewProjectionState();
+        const persistedVpLabels = getPersistedAxisLabels(
+          'view-projection',
+          vp.rowLabels,
+          vp.colLabels
+        );
+        return {
+          preset: vp.preset,
+          entries: cloneMatrix3x3Exprs(vp.entries),
+          ...(persistedVpLabels.rowLabels ? { rowLabels: persistedVpLabels.rowLabels } : {}),
+          ...(persistedVpLabels.colLabels ? { colLabels: persistedVpLabels.colLabels } : {}),
+        };
+      })(),
       parameters: (input.mathParameters ?? []).map((p) => ({
         name: p.name,
         value: roundNum(p.value),
@@ -534,32 +551,41 @@ export function serializeCatastropheLabScene(input: CatastropheSceneExportInput)
       })),
       selectedEquationId: input.selectedEquationId ?? null,
       particleForceSource: input.particleForceSource ?? 'combined',
-      equations: (input.matrixEquations ?? []).map((eq) => ({
-        id: eq.id,
-        name: eq.name,
-        ...(eq.glyph ? { glyph: eq.glyph } : {}),
-        visible: eq.visible,
-        algebra: eq.algebra,
-        color: eq.color,
-        origin: [roundNum(eq.origin[0]), roundNum(eq.origin[1])] as [number, number],
-        matrix: cloneMatrix3x3Exprs(eq.matrix),
-        clipRadius: eq.clipRadius !== null ? roundNum(eq.clipRadius) : null,
-        shading: {
-          enabled: eq.shading.enabled,
-          opacity: roundNum(eq.shading.opacity),
-          bandSpacing: roundNum(eq.shading.bandSpacing),
-          bandMode: eq.shading.bandMode,
-          bandContrast: roundNum(eq.shading.bandContrast),
-        },
-        layers: {
-          bands: eq.layers.bands,
-          vectors: eq.layers.vectors,
-          warpedGrid: eq.layers.warpedGrid,
-          folds: eq.layers.folds,
-          zeroCurves: eq.layers.zeroCurves,
-          warpStrength: roundNum(eq.layers.warpStrength),
-        },
-      })),
+      equations: (input.matrixEquations ?? []).map((eq) => {
+        const persistedEqLabels = getPersistedAxisLabels(
+          'matrix-equation',
+          eq.rowLabels,
+          eq.colLabels
+        );
+        return {
+          id: eq.id,
+          name: eq.name,
+          ...(eq.glyph ? { glyph: eq.glyph } : {}),
+          ...(persistedEqLabels.rowLabels ? { rowLabels: persistedEqLabels.rowLabels } : {}),
+          ...(persistedEqLabels.colLabels ? { colLabels: persistedEqLabels.colLabels } : {}),
+          visible: eq.visible,
+          algebra: eq.algebra,
+          color: eq.color,
+          origin: [roundNum(eq.origin[0]), roundNum(eq.origin[1])] as [number, number],
+          matrix: cloneMatrix3x3Exprs(eq.matrix),
+          clipRadius: eq.clipRadius !== null ? roundNum(eq.clipRadius) : null,
+          shading: {
+            enabled: eq.shading.enabled,
+            opacity: roundNum(eq.shading.opacity),
+            bandSpacing: roundNum(eq.shading.bandSpacing),
+            bandMode: eq.shading.bandMode,
+            bandContrast: roundNum(eq.shading.bandContrast),
+          },
+          layers: {
+            bands: eq.layers.bands,
+            vectors: eq.layers.vectors,
+            warpedGrid: eq.layers.warpedGrid,
+            folds: eq.layers.folds,
+            zeroCurves: eq.layers.zeroCurves,
+            warpStrength: roundNum(eq.layers.warpStrength),
+          },
+        };
+      }),
     },
   };
 
@@ -1428,6 +1454,11 @@ export function parseCatastropheLabSceneJson(json: string): ParsedCatastropheLab
     'reflect',
     'custom',
   ]);
+  const vpLabels = getPersistedAxisLabels(
+    'view-projection',
+    sanitizeImportedAxisLabels(rawProjObj?.rowLabels, 3),
+    sanitizeImportedAxisLabels(rawProjObj?.colLabels, 3)
+  );
   const viewProjection: ViewProjectionState = {
     preset:
       typeof rawProjObj?.preset === 'string' &&
@@ -1435,6 +1466,8 @@ export function parseCatastropheLabSceneJson(json: string): ParsedCatastropheLab
         ? (rawProjObj.preset as ViewProjectionPresetId)
         : 'identity',
     entries: parseMatrix3x3Exprs(rawProjObj?.entries, IDENTITY_MATRIX_EXPRS),
+    ...(vpLabels.rowLabels ? { rowLabels: vpLabels.rowLabels } : {}),
+    ...(vpLabels.colLabels ? { colLabels: vpLabels.colLabels } : {}),
   };
 
   const rawParams = Array.isArray(graphCalcObj?.parameters) ? graphCalcObj.parameters : [];
@@ -1477,10 +1510,17 @@ export function parseCatastropheLabSceneJson(json: string): ParsedCatastropheLab
 
     const rawGlyph =
       typeof rec.glyph === 'string' && rec.glyph.trim() ? rec.glyph.trim().slice(0, 4) : undefined;
+    const eqLabels = getPersistedAxisLabels(
+      'matrix-equation',
+      sanitizeImportedAxisLabels(rec.rowLabels, 3),
+      sanitizeImportedAxisLabels(rec.colLabels, 3)
+    );
     matrixEquations.push({
       id: typeof rec.id === 'string' && rec.id.trim() ? rec.id : `eq-import-${i + 1}`,
       name: typeof rec.name === 'string' && rec.name.trim() ? rec.name : `Eq ${i + 1}`,
       ...(rawGlyph ? { glyph: rawGlyph } : {}),
+      ...(eqLabels.rowLabels ? { rowLabels: eqLabels.rowLabels } : {}),
+      ...(eqLabels.colLabels ? { colLabels: eqLabels.colLabels } : {}),
       visible: typeof rec.visible === 'boolean' ? rec.visible : true,
       algebra,
       color:

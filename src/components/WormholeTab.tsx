@@ -32,6 +32,19 @@ import {
 } from './CatastrophePanel';
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
 import { CatastrophePresetLibraryModal } from './CatastrophePresetLibraryModal';
+import { MatrixEditorModal } from './matrixEditor/MatrixEditorModal';
+import {
+  getDefaultAxisLabels,
+  getPersistedAxisLabels,
+  resolveAxisLabels,
+} from '../utils/matrixEditor/labels';
+import {
+  toMatrix3x3Exprs,
+  toMatrixExprs,
+  type MatrixAxisLabels,
+  type MatrixEditorTarget,
+  type MatrixExprs,
+} from '../utils/matrixEditor/types';
 import { MathTelemetryHud } from './MathTelemetryHud';
 import {
   WORMHOLE_SHAPES,
@@ -615,6 +628,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   }));
   const [catastropheSpreadsheetOpen, setCatastropheSpreadsheetOpen] = useState<boolean>(false);
   const [presetLibraryTab, setPresetLibraryTab] = useState<PresetObjectTypeId | null>(null);
+  const [matrixEditorRequest, setMatrixEditorRequest] = useState<
+    { host: 'view-projection' } | { host: 'matrix-equation'; equationId: string } | null
+  >(null);
   const [catastropheViewportSize, setCatastropheViewportSize] = useState<{
     width: number;
     height: number;
@@ -5669,6 +5685,85 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     telemetryDirtyRef.current = true;
   };
 
+  const activeMatrixEditor = useMemo<{
+    target: MatrixEditorTarget;
+    initialCells: MatrixExprs;
+  } | null>(() => {
+    if (!matrixEditorRequest) return null;
+    const dims = { rows: 3, cols: 3 };
+    if (matrixEditorRequest.host === 'view-projection') {
+      return {
+        target: {
+          host: 'view-projection',
+          title: 'View Projection',
+          dims,
+          allowCoords: false,
+          defaultLabels: getDefaultAxisLabels('view-projection', dims),
+          labels: resolveAxisLabels(
+            'view-projection',
+            dims,
+            viewProjection.rowLabels,
+            viewProjection.colLabels
+          ),
+        },
+        initialCells: toMatrixExprs(viewProjection.entries),
+      };
+    }
+    const eq = matrixEquations.find((e) => e.id === matrixEditorRequest.equationId);
+    if (!eq) return null;
+    return {
+      target: {
+        host: 'matrix-equation',
+        equationId: eq.id,
+        title: eq.name,
+        dims,
+        allowCoords: true,
+        defaultLabels: getDefaultAxisLabels('matrix-equation', dims),
+        labels: resolveAxisLabels('matrix-equation', dims, eq.rowLabels, eq.colLabels),
+      },
+      initialCells: toMatrixExprs(eq.matrix),
+    };
+  }, [matrixEditorRequest, viewProjection, matrixEquations]);
+
+  const handleApplyMatrixEditor = (
+    nextCells: MatrixExprs,
+    nextLabels: MatrixAxisLabels
+  ) => {
+    if (!matrixEditorRequest) return;
+    const nextMatrix = toMatrix3x3Exprs(nextCells);
+    if (matrixEditorRequest.host === 'view-projection') {
+      const persisted = getPersistedAxisLabels(
+        'view-projection',
+        nextLabels.rows,
+        nextLabels.cols
+      );
+      handleChangeViewProjection({
+        preset: 'custom',
+        entries: nextMatrix,
+        ...(persisted.rowLabels ? { rowLabels: persisted.rowLabels } : {}),
+        ...(persisted.colLabels ? { colLabels: persisted.colLabels } : {}),
+      });
+    } else {
+      const persisted = getPersistedAxisLabels(
+        'matrix-equation',
+        nextLabels.rows,
+        nextLabels.cols
+      );
+      handleUpdateEquation(matrixEditorRequest.equationId, (prev) => {
+        const next: PlacedMatrixEquation = {
+          ...prev,
+          matrix: nextMatrix,
+        };
+        if (persisted.rowLabels) next.rowLabels = persisted.rowLabels;
+        else delete next.rowLabels;
+        if (persisted.colLabels) next.colLabels = persisted.colLabels;
+        else delete next.colLabels;
+        return next;
+      });
+    }
+    setMatrixEditorRequest(null);
+  };
+
   const handleSelectViewProjectionPreset = (preset: Exclude<ViewProjectionPresetId, 'custom'>) => {
     const meta = VIEW_PROJECTION_PRESETS.find((p) => p.id === preset);
     if (!meta) return;
@@ -6026,6 +6121,33 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       graphExpressionsRef.current = next;
       return next;
     });
+    particleOverlayDirtyRef.current = true;
+  };
+
+  const handleDuplicateGraphExpression = (id: string) => {
+    let createdId: string | null = null;
+    setGraphExpressions((prev) => {
+      const source = prev.find((expr) => expr.id === id);
+      if (!source) return prev;
+      const nextId = `graph-${++nextGraphExprIdRef.current}`;
+      createdId = nextId;
+      const color = EQUATION_COLOR_PALETTE[prev.length % EQUATION_COLOR_PALETTE.length];
+      const ox = source.origin?.[0] ?? 0;
+      const oy = source.origin?.[1] ?? 0;
+      const copy: GraphExpression = {
+        ...source,
+        id: nextId,
+        color,
+        origin: [Math.min(14, Math.max(-14, ox + 0.5)), oy],
+      };
+      const next = [...prev, copy];
+      graphExpressionsRef.current = next;
+      return next;
+    });
+    if (createdId) {
+      selectedGraphExpressionIdRef.current = createdId;
+      setSelectedGraphExpressionId(createdId);
+    }
     particleOverlayDirtyRef.current = true;
   };
 
@@ -6935,6 +7057,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             onOpenPresetLibrary: (tab) => setPresetLibraryTab(tab),
             onUpdateGraphExpression: handleUpdateGraphExpression,
             onDeleteGraphExpression: handleDeleteGraphExpression,
+            onOpenViewProjectionMatrixEditor: () =>
+              setMatrixEditorRequest({ host: 'view-projection' }),
+            onOpenEquationMatrixEditor: (equationId) =>
+              setMatrixEditorRequest({ host: 'matrix-equation', equationId }),
           }}
           brushRadius={brushRadius}
           onChangeBrushRadius={setBrushRadius}
@@ -6971,7 +7097,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         />
       )}
 
-      {/* Catastrophe Lab Spreadsheet Data Grid (Fold Generators + Control Space) */}
+      {/* Catastrophe Lab Spreadsheet Data Grid (All Project Object Types) */}
       {isCatastropheMode && (
         <CatastropheSpreadsheetModal
           open={catastropheSpreadsheetOpen}
@@ -6996,6 +7122,64 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           viewportSize={catastropheViewportSize}
           onResetControlView={handleResetControlView}
           onCreateBlankSetup={handleCreateBlankCatastropheSetup}
+          graphExpressions={graphExpressions}
+          compiledGraphExpressions={compiledGraphExpressionsMap}
+          selectedGraphExpressionId={selectedGraphExpressionId}
+          onSelectGraphExpression={setSelectedGraphExpressionId}
+          onAddGraphExpression={handleAddGraphExpression}
+          onDuplicateGraphExpression={handleDuplicateGraphExpression}
+          onUpdateGraphExpression={handleUpdateGraphExpression}
+          onDeleteGraphExpression={handleDeleteGraphExpression}
+          onOpenPresetLibrary={(tab) => setPresetLibraryTab(tab)}
+          viewProjection={viewProjection}
+          evaluatedViewProjection={evaluatedViewProjection}
+          onChangeViewProjection={handleChangeViewProjection}
+          onSelectViewProjectionPreset={handleSelectViewProjectionPreset}
+          matrixEquations={matrixEquations}
+          compiledEquations={compiledEquationsMap}
+          selectedEquationId={selectedEquationId}
+          onSelectEquation={setSelectedEquationId}
+          onAddEquation={(presetId) => handleAddEquationAt(presetId)}
+          onDuplicateEquation={handleDuplicateEquation}
+          onUpdateEquation={handleUpdateEquation}
+          onDeleteEquation={handleDeleteEquation}
+          mathParameters={mathParameters}
+          onChangeMathParameter={handleChangeMathParameter}
+          layers={catastropheLayers}
+          onChangeLayers={setCatastropheLayers}
+          arrowheadStyles={arrowheadStyles}
+          onChangeArrowheadStyles={setArrowheadStyles}
+          targetGrid={targetGridRef.current}
+          targetGridVersion={targetGridVersionRef.current}
+          paintedCellCount={paintedCellCount}
+          excludedPaintedCellCount={excludedPaintedCellCount}
+          brushRadius={brushRadius}
+          onChangeBrushRadius={setBrushRadius}
+          brushStrength={brushStrength}
+          onChangeBrushStrength={setBrushStrength}
+          brushFalloff={brushFalloff}
+          onChangeBrushFalloff={setBrushFalloff}
+          solverSeedMode={solverSeedMode}
+          onChangeSolverSeedMode={setSolverSeedMode}
+          solverPace={solverPace}
+          onChangeSolverPace={setSolverPace}
+          solverFitError={solverFitError}
+          solverEvaluations={solverEvaluations}
+          onClearPaintedField={handleClearPaintedField}
+          getParticlesSnapshot={() => particlesRef.current}
+          particleCount={particleCount}
+          particlesRunning={particlesRunning}
+          onToggleParticlesRunning={() => setParticlesRunning((prev) => !prev)}
+          particleSpeed={particleSpeed}
+          onChangeParticleSpeed={setParticleSpeed}
+          particleDamping={particleDamping}
+          onChangeParticleDamping={setParticleDamping}
+          particleForceSource={particleForceSource}
+          onChangeParticleForceSource={setParticleForceSource}
+          onSpawnWavefront={handleSpawnWavefront}
+          onClearParticles={handleClearParticles}
+          metricState={metricState}
+          onChangeMetricState={handleChangeMetricState}
         />
       )}
 
@@ -7007,6 +7191,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onClose={() => setPresetLibraryTab(null)}
           onAddGraphPreset={handleAddGraphPreset}
           onAddMatrixEquationPreset={(presetId) => handleAddEquationAt(presetId)}
+        />
+      )}
+
+      {/* Catastrophe Lab 4-Mode Pop-up Matrix Editor (View Projection & Placed Equations) */}
+      {isCatastropheMode && (
+        <MatrixEditorModal
+          open={activeMatrixEditor !== null}
+          target={activeMatrixEditor?.target ?? null}
+          initialCells={activeMatrixEditor?.initialCells ?? null}
+          params={mathParamValues}
+          onCancel={() => setMatrixEditorRequest(null)}
+          onApply={handleApplyMatrixEditor}
         />
       )}
 

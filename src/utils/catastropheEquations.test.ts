@@ -601,4 +601,38 @@ test('SVG export omits behind-horizon points and produces no -10000 fallback art
   );
 });
 
+test('typing cos(b) incrementally in View Projection never turns cos into a parameter or poisons _evalScope', () => {
+  const keystrokes = ['c', 'co', 'cos', 'cos(', 'cos(b', 'cos(b)'];
+  let params = syncMathParameters([], ['a']);
+
+  for (const typed of keystrokes) {
+    const entries: Matrix3x3Exprs = [
+      ['1', '0', '0'],
+      [typed, '1', '0'],
+      ['0', '0', '1'],
+    ];
+    const compiled = compileViewProjection(entries);
+    // Built-in math function name "cos" must never be discovered as a free parameter
+    assert.equal(compiled.symbols.includes('cos'), false);
+    params = syncMathParameters(params, compiled.symbols);
+    assert.equal(
+      params.some((p) => p.name === 'cos'),
+      false,
+      `syncMathParameters must not create a "cos" slider on keystroke "${typed}"`
+    );
+
+    const paramMap: Record<string, number> = {};
+    for (const p of params) paramMap[p.name] = p.value;
+    // Also simulate a legacy/stale params object containing { cos: 1 }
+    const evaluated = evaluateViewProjection(compiled, { ...paramMap, cos: 1 });
+
+    if (typed === 'cos(b)') {
+      assert.equal(evaluated.hasErrors, false, `cos(b) should evaluate cleanly, got ${evaluated.errors[3]}`);
+      assert.equal(evaluated.errors[3], null);
+      assert.ok(Math.abs(evaluated.rawMat[3] - Math.cos(paramMap.b)) < 1e-12);
+    }
+  }
+});
+
+
 

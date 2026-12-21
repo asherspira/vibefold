@@ -19,6 +19,7 @@
  *    or persistence schemas).
  */
 
+import * as mathjsNs from 'mathjs';
 import { parse, type EvalFunction, type MathNode } from 'mathjs';
 
 // ---------------------------------------------------------------------------
@@ -166,6 +167,24 @@ const BUILTIN_CONSTANTS: Readonly<Record<string, number>> = {
   phi: 1.618033988749895,
 };
 
+const MATHJS_NAMESPACE = mathjsNs as unknown as Record<string, unknown>;
+
+function isBuiltinMathFunction(name: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(MATHJS_NAMESPACE, name) &&
+    typeof MATHJS_NAMESPACE[name] === 'function'
+  );
+}
+
+function isProtectedScopeKey(name: string): boolean {
+  return (
+    name === 'x' ||
+    name === 'y' ||
+    Object.prototype.hasOwnProperty.call(BUILTIN_CONSTANTS, name) ||
+    isBuiltinMathFunction(name)
+  );
+}
+
 function extractFreeSymbols(node: MathNode, allowXY: boolean): { symbols: string[]; usesCoords: boolean } {
   const found = new Set<string>();
   let usesCoords = false;
@@ -178,7 +197,7 @@ function extractFreeSymbols(node: MathNode, allowXY: boolean): { symbols: string
     if (name === 'x' || name === 'y') {
       usesCoords = true;
     }
-    if (RESERVED_SYMBOLS.has(name)) {
+    if (RESERVED_SYMBOLS.has(name) || isBuiltinMathFunction(name)) {
       if (!allowXY && (name === 'x' || name === 'y')) {
         // Projection matrix cannot reference pixel-varying x, y directly
       }
@@ -228,6 +247,15 @@ function compileExpressionCell(raw: string, allowXY: boolean): CompiledCell {
   try {
     const ast = parse(trimmed);
     const { symbols, usesCoords } = extractFreeSymbols(ast, allowXY);
+    if (!allowXY && usesCoords) {
+      return {
+        raw,
+        compiled: null,
+        error: 'Coordinates x and y are not allowed in View Projection cells',
+        symbols,
+        usesCoords: true,
+      };
+    }
     const compiled = ast.compile();
     // Immediately validate constant expressions (no coordinates, no free params) so entries
     // like sqrt(-1), log(-2), or 1/0 surface a clear cell error instead of silently turning into 0.
@@ -245,6 +273,60 @@ function compileExpressionCell(raw: string, allowXY: boolean): CompiledCell {
     const msg = err instanceof Error ? err.message : 'Invalid expression';
     return { raw, compiled: null, error: msg, symbols: [], usesCoords: false };
   }
+}
+
+/**
+ * Compiles a single matrix expression cell using the exact same rules as the
+ * inline 3×3 View Projection and Placed Matrix Equation editors.
+ */
+export function compileMatrixCellForEditor(raw: string, allowXY: boolean): CompiledCell {
+  return compileExpressionCell(raw, allowXY);
+}
+
+/**
+ * Validates and evaluates a compiled matrix cell at the given parameter values
+ * and optional local coordinates (lx, ly).
+ */
+export function evaluateCompiledMatrixCell(
+  cell: CompiledCell,
+  params: Readonly<Record<string, number>>,
+  lx: number = 0,
+  ly: number = 0
+): { value: number | null; error: string | null } {
+  if (cell.error) {
+    return { value: null, error: cell.error };
+  }
+  if (!cell.compiled) {
+    return { value: null, error: 'Empty cell' };
+  }
+  const scope: Record<string, number> = { ...BUILTIN_CONSTANTS, x: lx, y: ly };
+  for (const key in params) {
+    if (
+      Object.prototype.hasOwnProperty.call(params, key) &&
+      !isProtectedScopeKey(key)
+    ) {
+      scope[key] = params[key];
+    }
+  }
+  const runtimeErr = validateCellRuntime(cell, scope);
+  if (!runtimeErr) {
+    const val = evalCompiledNumber(cell, scope, Number.NaN);
+    return Number.isFinite(val)
+      ? { value: val, error: null }
+      : { value: null, error: 'Non-finite result (∞)' };
+  }
+  if (cell.usesCoords) {
+    for (let k = 0; k < COORD_PROBE_POINTS.length; k++) {
+      const [px, py] = COORD_PROBE_POINTS[k];
+      scope.x = px;
+      scope.y = py;
+      const probeErr = validateCellRuntime(cell, scope);
+      if (!probeErr) {
+        return { value: null, error: null };
+      }
+    }
+  }
+  return { value: null, error: runtimeErr };
 }
 
 function evalCompiledNumber(
@@ -336,6 +418,22 @@ function populateScope(
   lx: number,
   ly: number
 ): void {
+  for (const existingKey in scope) {
+    if (
+      existingKey !== 'pi' &&
+      existingKey !== 'PI' &&
+      existingKey !== 'e' &&
+      existingKey !== 'E' &&
+      existingKey !== 'tau' &&
+      existingKey !== 'phi' &&
+      existingKey !== 'x' &&
+      existingKey !== 'y' &&
+      (!Object.prototype.hasOwnProperty.call(params, existingKey) ||
+        isProtectedScopeKey(existingKey))
+    ) {
+      delete scope[existingKey];
+    }
+  }
   scope.pi = Math.PI;
   scope.PI = Math.PI;
   scope.e = Math.E;
@@ -345,7 +443,10 @@ function populateScope(
   scope.x = lx;
   scope.y = ly;
   for (const key in params) {
-    if (Object.prototype.hasOwnProperty.call(params, key)) {
+    if (
+      Object.prototype.hasOwnProperty.call(params, key) &&
+      !isProtectedScopeKey(key)
+    ) {
       scope[key] = params[key];
     }
   }
@@ -966,6 +1067,10 @@ export const VIEW_PROJECTION_PRESETS: readonly ViewProjectionPresetMeta[] = [
 export interface ViewProjectionState {
   preset: ViewProjectionPresetId;
   entries: Matrix3x3Exprs;
+  /** Optional custom row axis labels (length 3 when present); omitted when equal to host defaults. */
+  rowLabels?: string[];
+  /** Optional custom column axis labels (length 3 when present); omitted when equal to host defaults. */
+  colLabels?: string[];
 }
 
 export function createDefaultViewProjectionState(): ViewProjectionState {
@@ -1144,7 +1249,9 @@ export function syncMathParameters(
   const byName = new Map<string, MathParameterDef>();
   for (const p of existing) byName.set(p.name, p);
 
-  const unique = Array.from(new Set(discoveredSymbols)).sort();
+  const unique = Array.from(new Set(discoveredSymbols))
+    .filter((name) => !RESERVED_SYMBOLS.has(name) && !isBuiltinMathFunction(name))
+    .sort();
   return unique.map((name) => {
     const prev = byName.get(name);
     if (prev) {
@@ -1186,6 +1293,10 @@ export interface PlacedMatrixEquation {
   name: string;
   /** Optional mathematical glyph shown inside the equation's origin medallion on canvas. */
   glyph?: string;
+  /** Optional custom row axis labels (length 3 when present); omitted when equal to host defaults. */
+  rowLabels?: string[];
+  /** Optional custom column axis labels (length 3 when present); omitted when equal to host defaults. */
+  colLabels?: string[];
   visible: boolean;
   algebra: AlgebraKind;
   color: string;

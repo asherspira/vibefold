@@ -1,0 +1,382 @@
+Catastrophe Lab — Pop-up Matrix Editor (4 Modes) · Software Development Specification
+Repository: asherspira/vibefold · Baseline inspected: main @ ee48979 (fix(math): address Phase 3D review findings and polyline wrapping (#6)) Baseline health at inspection: tsc --noEmit clean · 125/125 tests pass Status: Final — implementation-ready. Incorporates Asher's decisions on label persistence, commit-on-Apply, preset padding, and the Outer product name (§10). Source article for Mode 4: Tai-Danae Bradley, Viewing Matrices & Probability as Graphs, Math3ma — https://www.math3ma.com/blog/matrices-probability-graphs
+
+0. What exists today (grounding)
+0.1 The two existing matrix editing surfaces
+Both live in src/components/CatastropheEquationsSection.tsx and share one private component, Matrix3x3GridEditor (declared at line 61, props at line 53).
+
+#	Surface	Where rendered	Matrix type	State / setter	Vector cue drawn beside it	Presets
+A	View Projection (3×3) — the canvas transform P	CatastropheEquationsSection.tsx ~line 363 (section header "1. Independent 3×3 View Projection Matrix")	ViewProjectionState { preset: ViewProjectionPresetId; entries: Matrix3x3Exprs }	handleProjectionCellChange(r, c, value) → onChangeViewProjection({ preset: 'custom', entries }) → handleChangeViewProjection in WormholeTab.tsx (~5665)	× [wx, wy, 1]^T	VIEW_PROJECTION_PRESETS: Identity, Rotate (cos(a)/sin(a)), Skew, Scale, Projective, Mirror; reset-to-identity button
+B	Placed Matrix Equation (3×3) — selected equation M	CatastropheEquationsSection.tsx ~line 699 (comment "3×3 Homogeneous Equation Matrix")	PlacedMatrixEquation.matrix: Matrix3x3Exprs	handleEquationCellChange(eq, r, c, val) → onUpdateEquation(eq.id, …) → handleUpdateEquation in WormholeTab.tsx	× [x, y, 1]^T	MATRIX_EQUATION_PRESETS: Vortex, Saddle, Spiral, Cos Wave, Fold, Projective
+Other facts that shape the design:
+
+Cell type. Matrix3x3Exprs = [[string, string, string], [string, string, string], [string, string, string]] (src/utils/catastropheEquations.ts line 62). Cells are expression strings, not numbers — e.g. cos(a), -0.6*x, 0.35*cos(a). cloneMatrix3x3Exprs deep-copies.
+Only 3×3 exists. There is no 2×2 matrix editor. The numeric form is Mat3RowMajor (9 numbers, row-major).
+Cell compilation. Matrix cells are compiled by compileExpressionCell in catastropheEquations.ts using the app's global mathjs parse. Equation cells allow x, y (local coordinates); View Projection cells reject x, y (compileViewProjection compiles with allowXY = false). Built-in constants: pi, PI, e, E, tau, phi. Free symbols become shared parameter sliders.
+mathGraphCore/ is not used by matrix cells. It is the pure graphing-calculator core (private mathjs instance, graph functions, definitions). It is available in the codebase but matrix cells currently follow the catastropheEquations dialect. Decision: the pop-up editor validates cells with the same matrix compiler the host uses, so a cell accepted in the pop-up is accepted in the inline grid and vice versa. See §3.3.
+Existing read-outs. Each surface already shows det (View Projection shows "Singular" when |det| is tiny) and eigenvalues λ / λ(0,0) via eigenvaluesMat3 / formatEigenvaluesMat3. invertMat3 exists.
+Homogeneous semantics. Equation: [u, v, w]^T = M(lx, ly) · [lx, ly, 1]^T. Projection: P maps world → view.
+Undo/history. There is no undo stack for matrix edits today.
+Modal conventions. Existing modals (SceneJsonEditorModal, VectorExportModal, CatastrophePresetLibraryModal) use role="dialog", aria-modal="true", a fixed inset-0 z-40/z-50 dimmed backdrop with backdrop-blur, and close on Escape. CatastropheGlyphViewer uses createPortal.
+Typography. --font-mono: "IBM Plex Mono", --font-sans: "IBM Plex Sans" (src/index.css). Matrix cells use font-mono text-[10px] tabular-nums, slate backgrounds, cyan focus borders, rose error borders.
+Persistence. Scene JSON stores viewProjection.entries and each matrixEquations[].matrix (sceneExportJson.ts). New persisted label fields are optional and default-safe there; export already uses conditional spreads for optional fields (e.g. ...(eq.glyph ? { glyph: eq.glyph } : {})), and the same pattern is used for labels (§7.4.1).
+Not a matrix editor: the "Axis Calibration Matrix" in CatastropheSpreadsheetModal.tsx is an axis-label/unit table, not a mathematical matrix. It is out of scope.
+0.2 What the Math3ma article actually says
+Confirmed from the article text and its hand-drawn figures:
+
+"Every matrix corresponds to a weighted bipartite graph." An n × m matrix M is a function M : X × Y → ℝ, with X = {x₁…xₙ} one row-vertex per row (drawn green, left column) and Y = {y₁…yₘ} one column-vertex per column (drawn pink, right column).
+Edges are undirected and weighted. An edge joins green xᵢ to pink yⱼ and is labelled with Mᵢⱼ. If Mᵢⱼ = 0 the edge is omitted. There are no arrowheads in the article, and no self-loops — a diagonal entry Mᵢᵢ is simply the edge between row-vertex xᵢ and column-vertex yᵢ.
+Multiplication = travelling along paths. For M : X × Y → ℝ and N : Y × Z → ℝ, the edge xᵢ – zⱼ of MN is the sum over paths xᵢ – y – zⱼ of the products of the two edge weights.
+Symmetric matrices ↔ symmetric graphs; all-nonzero ↔ complete bipartite; direct sums (block matrices) ↔ disconnected graphs.
+Probability. "Every probability distribution P on a product of finite sets X × Y gives rise to a matrix whose ijth entry is p(xᵢ, yⱼ)." Edge labels are joint probabilities; the marginal of a vertex is the sum of the edges incident to it (row sums for xᵢ, column sums for yⱼ); a conditional is an edge weight divided by the incident-edge sum of the conditioning vertex, e.g. p(x₃ | y₂) = (1/4) / (3/8) = 2/3.
+Relations. Over the semi-ring ℤ₂ = {0, 1} (with 1 + 1 = 1), a matrix is a relation; edges mean "possible". Not needed for v1.
+Important correction to the brief's assumptions. The article does not use directed edges, self-loops, or a column→row arrow convention, and its probability example is a joint distribution (all entries sum to 1), not a column-stochastic transition matrix. The Mode 4 design below follows the article faithfully (bipartite, undirected, zeros omitted) and adds stochastic/Markov features only as an optional overlay.
+
+1. Overview & Goals
+Add a pop-up Matrix Editor opened by a small button at the bottom of each of the two existing 3×3 matrix editors:
+
+A — View Projection (3×3) Matrix3x3GridEditor instance (ariaPrefix="View Projection").
+B — Placed Matrix Equation (3×3) Matrix3x3GridEditor instance (ariaPrefix="Equation Matrix").
+The pop-up offers four ways to build the same matrix:
+
+Outer product — outer product of two vectors u vᵀ (Asher's "dot product of two vectors"; see §4 design note), extendable to a sum of rank-1 terms.
+Text block — a fixed-width monospace block where whitespace separates columns and newlines separate rows.
+Grid — a larger, comfortable grid of text fields (the familiar inline editor, expanded).
+Graph — the Math3ma weighted bipartite graph, kept clean and minimal, with Math3ma homage presets and context-aware row/column labels.
+Goals:
+
+Every mode edits expression strings, preserving symbolic cells (cos(a), x, parameters) wherever possible.
+Never silently destroy the user's matrix when switching into a mode that cannot represent it.
+Keep pure matrix logic separate from React and from Three.js/WebGL.
+Stay extensible to general m × n matrices, even though both hosts are 3×3 today.
+Non-goals (v1): resizing matrices, complex/PGA algebras, a full graph IDE, undo history across the whole app.
+
+2. Trigger & Modal Shell UX
+2.1 Trigger button
+Add an optional prop to Matrix3x3GridEditor:
+onOpenPopout?: () => void;
+
+
+When provided, render a full-width, slim button directly beneath the bracketed grid (below the cell-error line if present): [ ⤢ Matrix Editor… ] — font-mono text-[9.5px], border-slate-800 bg-slate-900/60 text-slate-400 hover:border-cyan-500/70 hover:text-cyan-100, lucide Maximize2 or Grid3x3 icon.
+aria-label: "Open Matrix Editor for View Projection" / "Open Matrix Editor for <equation name>".
+Each of the two call sites passes its own onOpenPopout, which sets the pop-up target.
+2.2 Shell
+Rendered with createPortal(…, document.body) so panel overflow/stacking never clips it.
+Backdrop fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm; panel role="dialog" aria-modal="true", max width ~720 px (wider on desktop: editor left, preview right), max height 90vh, internal scroll.
+Focus moves into the dialog on open and returns to the trigger button on close. Tab is trapped inside the dialog.
+Header: Matrix Editor · View Projection (3×3) or Matrix Editor · <equation name> (3×3), plus a close ✕.
+Mode switcher: four pills — Outer product · Text · Grid · Graph. Keys Alt+1…Alt+4 switch modes. The last-used mode is remembered per host for the session.
+Right-hand (or bottom on narrow screens) live preview:
+Read-only 3×3 mini matrix of the draft, with row labels on the left and column labels on top (§7.4).
+Summary stats computed from the numeric evaluation at current parameter values (and at local origin (0,0) for coordinate-dependent equation cells, labelled @(0,0)):
+det, trace, rank
+eigenvalues (reuse formatEigenvaluesMat3)
+probability badges (§7.6): Joint distribution, Column-stochastic, Row-stochastic, or —
+Cells that are symbolic show their expression; stats show — if any cell fails to evaluate.
+Footer: Revert to opened (restores the draft to the matrix as it was when the pop-up opened) · Cancel · Apply.
+2.3 Commit semantics — draft with explicit Apply
+The pop-up edits a draft Matrix3x3Exprs. The canvas does not change until Apply.
+Apply writes the draft through the existing host setter (onChangeViewProjection with preset: 'custom', or onUpdateEquation), so existing recompilation, parameter discovery and dirty flags keep working unchanged. Apply is disabled while the draft has any invalid cell.
+Cancel / ✕ discard the draft.
+Decision (Asher): commit on Apply only. There is no live sync to the canvas. While typing, a partially entered expression is often valid but not what the user intends, so writing intermediate states through would make the background flicker. The host state and canvas change only when the user clicks Apply or presses Cmd/Ctrl+Enter. Live updates happen only inside the pop-up (draft preview and stats).
+Escape: if a cell/edge inline editor is open, Escape closes that first; otherwise Escape = Cancel (if the draft differs from the opened matrix, show a small "Discard changes?" confirm).
+Cmd/Ctrl+Enter: Apply (from anywhere in the dialog, except while an inline edge editor handles it as "commit edge").
+Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z: undo/redo within the pop-up draft only (a small in-memory stack of draft snapshots + mode).
+3. Shared Data Model & Mode Switching
+3.1 Types (pure module)
+// src/utils/matrixEditor/types.ts
+export type MatrixHostKind = 'view-projection' | 'matrix-equation';
+/** General m×n expression matrix, row-major. Hosts are 3×3 today. */
+export type MatrixExprs = string[][];
+export interface MatrixDims { rows: number; cols: number }
+/** Labels for the two bipartite vertex sets (Math3ma: X = rows, Y = columns). */
+export interface MatrixAxisLabels {
+  rows: string[];   // length = rows  (green vertices x_i)
+  cols: string[];   // length = cols  (pink vertices  y_j)
+}
+export type MatrixEditorMode = 'outer-product' | 'text' | 'grid' | 'graph';
+export interface MatrixEditorTarget {
+  host: MatrixHostKind;
+  equationId?: string;          // for placed equations
+  title: string;
+  dims: MatrixDims;             // { rows: 3, cols: 3 } for both hosts
+  allowCoords: boolean;         // false for View Projection, true for equations
+  defaultLabels: MatrixAxisLabels;  // host context defaults (§7.4)
+  labels: MatrixAxisLabels;         // current labels (saved custom labels or defaults)
+}
+
+
+Persisted label fields (optional, omitted when equal to the host defaults — §7.4.1):
+
+// src/utils/catastropheEquations.ts
+export interface ViewProjectionState {
+  preset: ViewProjectionPresetId;
+  entries: Matrix3x3Exprs;
+  rowLabels?: string[];   // length 3 when present
+  colLabels?: string[];   // length 3 when present
+}
+export interface PlacedMatrixEquation {
+  // ...existing fields...
+  rowLabels?: string[];
+  colLabels?: string[];
+}
+
+
+Conversion helpers toMatrixExprs(m: Matrix3x3Exprs): MatrixExprs and toMatrix3x3Exprs(m: MatrixExprs): Matrix3x3Exprs (throws/returns error if not 3×3) keep the generic core separate from the 3×3 host types.
+
+3.2 Draft state
+interface MatrixEditorDraft {
+  cells: MatrixExprs;                  // canonical source of truth
+  labels: MatrixAxisLabels;
+  mode: MatrixEditorMode;
+  outerProduct: OuterProductState;     // Mode 1 (Outer product) working state
+  text: string;                        // Mode 2 working text
+  graph: GraphViewState;               // Mode 4 view options (layout is fixed)
+}
+
+
+The canonical value is always cells. Each mode derives its own view from cells on entry and writes back into cells on every valid edit.
+
+3.3 Expression evaluation
+Add a thin adapter evaluateMatrixCell(expr, ctx) in src/utils/matrixEditor/cellEval.ts that calls the host's existing matrix compiler (compileExpressionCell semantics: mathjs parse, constants pi/e/tau/phi, x/y allowed only when allowCoords), evaluated with the current parameter values.
+If compileExpressionCell is not exported, export a small wrapper compileMatrixCellForEditor(raw, allowXY) from catastropheEquations.ts rather than duplicating parsing rules.
+Accepted examples: 1/3, sqrt(2)/2, pi/4, cos(a), -sin(a), and (equations only) 0.35*cos(a), -0.6*x.
+Result classification per cell: { kind: 'number', value } · { kind: 'symbolic', value | null } (depends on parameters/x/y; value is its current numeric value) · { kind: 'error', message }.
+Display formatting of computed numbers: up to 6 significant digits, trim trailing zeros, −0 → 0; fractions are not auto-detected (keep user-entered 1/3 as 1/3).
+3.4 Mode switching rules
+From → To	Rule
+Any → Grid, Text, Graph	Lossless. Grid shows the cells; Text is generated by the formatter (§5.3) from the cells; Graph maps cell (i, j) to edge xᵢ – yⱼ.
+Any → Outer product	If rank(M) ≤ 1 (numerically, tolerance §4.5): lossless, auto-factor into one pair (u, v). If rank > 1: do not overwrite. Show the banner in §4.4 and keep the current matrix until the user chooses an action.
+Leaving Outer product	If the vector state is linked (produces the matrix), cells = Σ uₖ vₖᵀ. If the user chose "keep original", cells is unchanged.
+Text with parse errors → other mode	Switching is allowed, but the last valid parsed matrix remains cells; a notice says "Text has errors — showing last valid matrix".
+Symbolic cells: Graph and Grid display and edit them as text. Outer product decomposition uses current numeric values and therefore produces numeric output; the banner must say so when symbolic cells are involved.
+
+4. Mode 1 — Outer Product Editor
+4.1 Design note: "dot product" vs outer product
+The dot (inner) product of two vectors u · v = Σ uₖ vₖ is a scalar, so it cannot itself fill a matrix.
+The outer product u vᵀ does build a matrix directly from two vectors: each cell is a product of one component from each vector, Mᵢⱼ = uᵢ · vⱼ. For 3×3, u = [u₁, u₂, u₃]ᵀ, v = [v₁, v₂, v₃]ᵀ.
+Every outer product has rank ≤ 1 (all rows are multiples of vᵀ, all columns multiples of u). So one pair cannot produce, e.g., the identity or a rotation.
+Any matrix is a sum of outer products: M = Σₖ₌₁ʳ u⁽ᵏ⁾ (v⁽ᵏ⁾)ᵀ with r = rank(M) ≤ min(m, n). Equivalently M = U Vᵀ, and each cell is a dot product of a row of U with a row of V: Mᵢⱼ = U_row i · V_row j.
+So the mode honours Asher's wording — each cell is a product, and each cell of a multi-term matrix is a dot product of row vectors — while being able to build any matrix.
+
+4.2 UX
+        u⁽¹⁾          v⁽¹⁾                 M = u⁽¹⁾ (v⁽¹⁾)ᵀ
+   x′ [  1   ]     [  2  ] wx        [  2    0    1  ]
+   y′ [  0   ]  ×  [  0  ] wy   =    [  0    0    0  ]
+   w′ [ 0.5  ]     [ 0.5 ] 1         [  1    0   0.5 ]
+                                     + Add rank-1 term
+
+
+Default: one pair (u, v). u has rows entries (labelled with row labels), v has cols entries (labelled with column labels).
+Live formula line: M = u vᵀ or M = u⁽¹⁾(v⁽¹⁾)ᵀ + u⁽²⁾(v⁽²⁾)ᵀ + ….
+Cell breakdown: hovering/focusing a preview cell (i, j) shows e.g. M₂₃ = u₂·v₃ = 0·0.5 = 0, or for multiple terms M₂₃ = 0·0.5 + 1·2 = 2.
++ Add rank-1 term adds another pair, up to r = min(rows, cols) (3 for 3×3). Each term has a remove ✕ (except when only one remains) and can be scaled by editing its vectors.
+Vector entries accept expressions (sqrt(2)/2, cos(a)). Output cells are written as expressions: a single numeric product is simplified (1 * v → v, 0 * v → 0, -1 * v → -v); symbolic products are written u*(v) with parentheses; multiple terms are joined with + (and - handled by sign).
+Rank read-out: "rank 1", "rank 2"… computed from the produced matrix.
+4.3 Presets inside Outer product mode
+Optional small chips: Rank-1 ones (u = v = [1,1,1]), Projection onto x (u = v = [1,0,0]). Keep minimal.
+
+4.4 Opening Outer product mode on a rank > 1 matrix
+Banner (never auto-applies):
+
+This matrix has rank 2, so one vector pair can't reproduce it. [Use 2 rank-1 terms (exact)] · [Preview best rank-1 approximation] · [Start from blank pair] · [Keep original matrix]
+
+Use r rank-1 terms (exact): compute the SVD M = Σ σₖ aₖ bₖᵀ numerically and set u⁽ᵏ⁾ = √σₖ aₖ, v⁽ᵏ⁾ = √σₖ bₖ, dropping terms with σₖ ≤ tol. If the matrix has symbolic cells, add: "Decomposition uses current numeric values; symbolic entries become numbers."
+Preview best rank-1 approximation: show σ₁ a₁ b₁ᵀ beside the original with the approximation error ‖M − M₁‖_F = √(σ₂² + σ₃²). It replaces the draft only when the user clicks Use approximation.
+Start from blank pair: vector state becomes u = v = 0 in the editor only; draft cells stay unchanged until the user edits a vector.
+Keep original matrix: stay in Outer product mode in a read-only "not linked" state until another choice is made.
+4.5 Numerics
+SVD for ≤ 3×3 via eigen-decomposition of MᵀM (Jacobi rotations on the symmetric 3×3), implemented in the pure module; no new dependency.
+Rank tolerance: tol = max(rows, cols) · ε · σ_max with ε = 1e-9 (relative), treating non-finite evaluations as errors.
+Sign convention: make the largest-magnitude component of each aₖ positive for stable display.
+5. Mode 2 — Fixed-Width Text Block Editor
+5.1 UX
+A <textarea> in IBM Plex Mono, whitespace-pre, no wrapping, tab inserts spaces (or moves focus with a toggle), spellcheck off.
+Status line: 3 rows × 3 cols ✓ or an error.
+Buttons: Align / Format (re-renders the text with aligned columns), Copy.
+5.2 Parsing rules
+Rows:
+
+Split on \n (also accept \r\n). Ignore leading/trailing blank lines; an interior blank line is an error ("blank line inside matrix").
+Optional outer delimiters: surrounding [ ], ( ), or | bars on each line are stripped. LaTeX-style \begin{bmatrix} … \end{bmatrix} and row separators \\ are accepted as a convenience.
+Columns:
+
+Cells are separated by one or more spaces or tabs.
+A cell may contain internal spaces only inside parentheses: (1 + a), sin( pi/4 ). Track parenthesis depth while splitting.
+Commas also separate cells when they are outside parentheses (so spreadsheet/CSV pastes work), but not inside max(a, b).
+Optional trailing/leading commas or semicolons at line ends are ignored.
+Cells:
+
+Each token is a matrix cell expression, validated by §3.3.
+Errors (with line/column positions, highlighted in the textarea via an overlay or CodeMirror — CodeMirror is already a dependency and is used by the Scene JSON editor):
+
+Wrong number of rows: "Expected 3 rows, found 2".
+Wrong number of columns on a line: "Row 2 has 4 entries, expected 3".
+Invalid cell expression: "Row 1, column 3: Unexpected end of expression".
+x/y in a View Projection cell: reuse the host's error message.
+5.3 Align / Format
+Column width = max display width of the cells in that column; cells right-aligned; columns separated by two spaces.
+Example output:
+ cos(a)  -sin(a)  0
+ sin(a)   cos(a)  0
+      0        0  1
+
+
+Align never changes cell contents, only whitespace. Disabled while the text has errors.
+6. Mode 3 — Grid of Text Fields
+A 3×3 grid of text inputs, larger than the inline grid (≈ 14 px mono), with row labels at the left and column labels above (subtle, editable — §7.4).
+Keyboard: Tab/Shift+Tab move forward/back; arrow keys move between cells when the caret is at the start/end of the text (otherwise move the caret); Enter moves down; Shift+Enter moves up.
+Numeric scrubbing: drag horizontally on a cell's left padding to change a purely numeric cell (step 0.1, Shift = 0.01, Alt = 1). Non-numeric expression cells are not scrubbed.
+Paste: pasting a multi-cell block (tabs, spaces, commas or newlines) into any cell fills right/down from that cell using the Mode 2 parser; a single value pastes normally.
+Toolbar: Identity, Zero, Transpose, Negate, Invert (enabled only when every cell is numeric or parameter-only and |det| > 1e-12; inverse entries written as formatted numbers; if cells contain parameters, inverse is disabled with tooltip "Inverse of symbolic matrices not supported in v1").
+Validation and error styling identical to the inline Matrix3x3GridEditor (rose border + message).
+7. Mode 4 — Graph Editor (Math3ma)
+7.1 Mathematical mapping (from the article)
+Vertices come in two kinds: row vertices x₁…x_rows (left column, green) and column vertices y₁…y_cols (right column, pink).
+Each matrix entry Mᵢⱼ is the weight of the edge between row vertex xᵢ and column vertex yⱼ.
+Zero entries are not drawn (article convention). They appear only as faint dotted "ghost" edges on hover over the canvas background or when the user turns on Show zero edges.
+Edges are undirected, as drawn in the article. A small legend explains the reading direction for multiplication: "M sends column yⱼ into row xᵢ with weight Mᵢⱼ" (i.e. M v sums, for each row, the edges arriving from the columns). An optional arrow display is not included in v1 to stay faithful and minimal.
+Diagonal entries Mᵢᵢ are ordinary cross edges xᵢ – yᵢ; there are no self-loops in the bipartite picture.
+Works unchanged for rectangular matrices, so it is ready for future m × n hosts.
+7.2 Visual layout & interaction (clean and minimal)
+SVG canvas, roughly 360×300 px for 3×3. Fixed layout: row vertices evenly spaced in a left column, column vertices in a right column — exactly the article's arrangement. Nodes are not draggable in v1 (keeps it simple and legible).
+Node: filled circle (green / pink, muted to fit the dark slate theme), with its label beside it (§7.4).
+Edges: straight lines. Thickness scales with |weight| relative to the largest magnitude (min 1 px, max 4 px). Colour: positive = cyan/sky, negative = rose/amber, symbolic = violet with the expression as the label.
+Edge label: the cell expression (not just the evaluated number), in IBM Plex Mono, on a small dark pill at the edge midpoint. Labels are offset perpendicular to the edge to reduce overlaps; for 3×3 the nine possible edges cross in a predictable way and offsets are precomputed per edge.
+Edit weight: click an edge or its label → inline text input at the label, pre-filled with the expression. Enter commits, Escape cancels, invalid input shows the cell error and does not commit.
+Add edge: click a ghost (zero) edge, or click a row node then a column node, to open the same inline editor.
+Remove edge: set its weight to 0 (via the inline editor, or Delete/Backspace while the edge is selected).
+Select node: highlights its incident edges and shows the incident-weight sum (used by probability read-outs).
+Hover on an edge highlights the matching cell in the mini preview matrix, and vice versa.
+No zooming, panning, node creation/deletion, or multi-select in v1.
+7.3 Math3ma homage presets
+A Presets strip above the graph: "Math3ma presets — after Tai-Danae Bradley, Viewing Matrices & Probability as Graphs". Each preset card shows a tiny thumbnail of the graph and its native size.
+
+Extracted from the article's figures:
+
+Preset	Native size	Matrix entries (rows top→bottom)	Node labels (rows / columns)	Notes
+Math3ma · Every matrix is a graph	3×2	[-1, 0], [4, -3], [0, 2]	x₁, x₂, x₃ / y₁, y₂	Opening figure; edges −1, 4, −3, 2; two zeros omitted
+Math3ma · Multiplication paths: M	3×2	[-1, 2], [4, -3], [1, 2]	x₁, x₂, x₃ / y₁, y₂	Left factor in the multiplication figure
+Math3ma · Multiplication paths: N	2×2	[5, 1], [-7, -1]	y₁, y₂ / z₁, z₂	Right factor; product MN = [-19, -3], [41, 7], [-9, -1] (shown as info only)
+Math3ma · Symmetric pattern	3×3	[1, 0, 1], [0, 1, 0], [1, 0, 1]	x₁, x₂, x₃ / y₁, y₂, y₃	Figure for symmetric / MMᵀ, MᵀM discussion
+Math3ma · Complete bipartite	3×2	[-1, 2], [4, -3], [1, 2]	x₁, x₂, x₃ / y₁, y₂	"no zeros → all vertices connected"
+Math3ma · Joint probability	3×2	[1/8, 0], [1/2, 1/8], [0, 1/4]	x₁, x₂, x₃ / y₁, y₂	Joint distribution; marginals p(x) = 1/8, 5/8, 1/4, p(y) = 5/8, 3/8; p(x₃ | y₂) = 2/3
+Math3ma · Relation over ℤ₂	3×2	[1, 0], [1, 1], [0, 1]	x₁, x₂, x₃ / y₁, y₂	Addendum: relation as a 0/1 matrix
+Applying presets to the 3×3 hosts:
+
+3×3 preset (Symmetric pattern): loads directly.
+3×2 presets: cannot fill a 3×3 without a choice. Show the preset preview at native size, then offer:
+Embed as 3×3 (pad with zeros): append a third column of zeros → e.g. [-1, 0, 0], [4, -3, 0], [0, 2, 0]. The graph gains a third column node with no edges, exactly as a disconnected vertex would appear. Labels: the preset's labels plus the host's default third column label (1 / w).
+Cancel. Padded rows/columns are visibly marked "padded" in the preview.
+2×2 preset (N): Embed as 3×3 (pad with zeros) places N in the top-left 2×2 and pads the third column and third row with zeros: [5, 1, 0], [-7, -1, 0], [0, 0, 0]. This uses the same zero-padding rule as the 3×2 presets.
+Decision (Asher): pad with zeros for now. The padded third column stays 0, consistent with how the third row is already left as zeros in some places. Asher wants to see it in action before deciding further, so the padding rule lives in one pure function (embedPresetIn3x3 in presets.ts) and is easy to revisit — for example, switching the 2×2 case to homogeneous padding [5, 1, 0], [-7, -1, 0], [0, 0, 1] would be a one-line change. Note that the all-zero third row makes the embedded matrix singular, which is acceptable for viewing the graph.
+Presets replace the draft only after confirmation if the draft differs from the opened matrix.
+Preset labels are applied to the graph while previewing; on embedding, labels follow the rule above. Users can rename afterwards.
+Attribution line under the strip: "Graphs after Tai-Danae Bradley, Math3ma (math3ma.com)." No article images are copied; thumbnails are drawn by our own renderer.
+7.4 Context-aware & customizable row/column labels
+Defaults supplied by the host that opened the pop-up:
+View Projection: rows x′, y′, w′ (output side), columns wx, wy, 1 (input side, matching the existing × [wx, wy, 1]^T cue).
+Placed equation: rows u, v, w (output side, matching [u, v, w]^T = M · [lx, ly, 1]^T), columns x, y, 1.
+For a 2×2 host in future: x, y / x, y.
+Custom labels: double-click (or press Enter on) a node label to rename it, e.g. Sunny, Rainy, Cloudy, State A. Max 12 characters; empty reverts to default. A small "Reset labels" action restores host defaults.
+Labels appear on the graph nodes and, subtly, as row/column headers in Grid, Outer product (beside u and v entries) and the mini preview. The Text mode does not print labels (keeps the block pure), but shows them in its status line.
+Persistence: Decision (Asher): custom labels are saved in the scene JSON as optional fields, omitted when they equal the host's context defaults. See §7.4.1.
+7.4.1 Scene JSON persistence for labels
+Fields: rowLabels?: string[] and colLabels?: string[] on graphingCalculator.viewProjection and on each graphingCalculator.equations[] entry.
+Omit when default. On export, write a label array only if it differs from that host's context defaults (§7.4). Default vector-field equation matrices and default projection matrices therefore carry no redundant label data, and existing scene files stay byte-identical.
+Write custom labels. Custom labels such as Sunny, Rainy, Cloudy are written and round-trip through export/import.
+Rows and columns are decided independently: if only the column labels were customized, only colLabels is written.
+Export follows the existing conditional-spread pattern in sceneExportJson.ts:
+...(customRowLabels ? { rowLabels: customRowLabels } : {}),
+...(customColLabels ? { colLabels: customColLabels } : {}),
+
+
+Import is defensive: accept an array only if it has exactly 3 entries that are all non-empty strings (trimmed, max 12 characters, as in §7.4). Otherwise ignore that field and fall back to the host defaults. Missing fields mean defaults. Unknown extra fields are ignored as today.
+Apply writes both the draft cells and the draft labels to the host in one update. Reset labels returns to defaults, so the next export omits the fields.
+Labels are metadata only: they never affect compilation, evaluation, rendering of the field, or parameter discovery.
+7.5 Probability overlay (from the article)
+A toggle Probability view (off by default; auto-on when a joint-probability preset is loaded):
+
+Treats edge weights as joint probabilities p(xᵢ, yⱼ), as in the article.
+Node badges show marginals: row node xᵢ shows Σⱼ Mᵢⱼ (row sum); column node yⱼ shows Σᵢ Mᵢⱼ (column sum).
+Status badge: Joint distribution when all entries are ≥ 0 and all entries sum to 1 (tolerance 1e-9); otherwise lists what fails ("negative entry at (2,1)", "entries sum to 1.25").
+Selecting an edge and a conditioning vertex shows the conditional as the article does: p(xᵢ | yⱼ) = Mᵢⱼ / (column sum j), or p(yⱼ | xᵢ) = Mᵢⱼ / (row sum i).
+Normalize to joint distribution: divide every entry by the total sum (disabled if the sum is 0 or any entry is negative).
+7.6 Optional stochastic status (transition matrices)
+Because Asher mentioned "graphs of probabilities", also report, in the preview stats only:
+
+Column-stochastic: all entries ≥ 0 and every column sums to 1.
+Row-stochastic: all entries ≥ 0 and every row sums to 1.
+No extra editing behaviour in v1.
+
+8. Architecture, File Plan & Purity
+New pure modules (no React, no Three.js, no DOM):
+
+File	Responsibility
+src/utils/matrixEditor/types.ts	Types in §3.1
+src/utils/matrixEditor/cellEval.ts	Adapter to the matrix cell compiler; classification; number formatting
+src/utils/matrixEditor/textBlock.ts	Mode 2 parser, error positions, Align/Format
+src/utils/matrixEditor/outerProduct.ts	Outer products, sum of terms, expression building, rank, 3×3 SVD, rank-1 approximation
+src/utils/matrixEditor/matrixGraph.ts	Matrix ↔ bipartite edge list, marginals, joint/stochastic checks, conditionals, normalization
+src/utils/matrixEditor/presets.ts	Math3ma presets (§7.3) and embedding rules
+src/utils/matrixEditor/labels.ts	Host default labels, validation, labelsDifferFromDefaults for export omission
+src/utils/matrixEditor/ops.ts	Identity, zero, transpose, negate, invert, det, trace for expression matrices
+src/utils/matrixEditor.test.ts	Unit tests (add to the test script in package.json)
+New React components (folder src/components/matrixEditor/, since src/components/catastrophe/ does not exist):
+
+File	Responsibility
+MatrixEditorModal.tsx	Portal, dialog shell, mode pills, preview, footer, keyboard handling, draft/undo state
+OuterProductMode.tsx	Mode 1 (Outer product)
+TextBlockMode.tsx	Mode 2
+GridMode.tsx	Mode 3
+GraphMode.tsx	Mode 4 (SVG)
+MatrixPreview.tsx	Mini matrix + stats
+Edits to existing files:
+
+src/components/CatastropheEquationsSection.tsx: add onOpenPopout prop and button to Matrix3x3GridEditor; pass it at both call sites; add props for opening the modal.
+src/components/WormholeTab.tsx: hold matrixEditorTarget state, render MatrixEditorModal, route Apply to handleChangeViewProjection / handleUpdateEquation.
+src/utils/catastropheEquations.ts: export a cell-compile wrapper if needed; add optional rowLabels? / colLabels? to ViewProjectionState and PlacedMatrixEquation.
+src/utils/sceneExportJson.ts: export rowLabels / colLabels only when they differ from host defaults; import them defensively (§7.4.1).
+Purity rules: src/utils/matrixEditor/* imports only mathjs types and catastropheEquations pure helpers; never three, React, or DOM. Rendering of the graph is plain SVG in React.
+
+9. Edge Cases, Validation & Acceptance Checklist
+9.1 Edge cases
+Empty cell → host error "Empty cell"; Apply disabled.
+Expression evaluating to NaN/∞/complex → existing host error messages shown on the cell/edge.
+View Projection cell containing x or y → rejected in every mode.
+Very long expressions in graph labels → truncate with ellipsis, full text in tooltip and inline editor.
+All-zero matrix: Graph shows nodes only (plus ghost edges on hover); Outer product mode shows u = v = 0, rank 0.
+Negative zero and -0 formatting normalized.
+Text block with tabs, non-breaking spaces, or Unicode minus − → normalize to spaces / - before parsing.
+Switching modes rapidly never loses the last valid draft.
+Host matrix changes externally while pop-up is open (e.g. preset click behind the modal is impossible because of the backdrop; still, Apply writes unconditionally to the target id; if the target equation was deleted, close with a notice).
+9.2 Unit tests
+textBlock: parses aligned blocks, tabs, bracketed/| forms, parenthesized expressions with spaces, max(a, b), CSV; reports row/column counts and error positions; Align produces equal column widths and round-trips through parse.
+outerProduct: u vᵀ cell values; sum of terms; expression simplification; rank detection for identity (3), rotation (2), rank-1 outer product (1), zero (0); SVD reconstruction Σ uₖ vₖᵀ ≈ M within 1e-9; rank-1 approximation error equals √(σ₂²+σ₃²).
+matrixGraph: edge list omits zeros; edge (i, j) ↔ Mᵢⱼ; marginals of the Math3ma joint preset equal 1/8, 5/8, 1/4 and 5/8, 3/8; conditional p(x₃ | y₂) = 2/3; joint/column-/row-stochastic detection; normalization.
+presets: every preset's entries and native size match the table; embeddings produce 3×3 with zero padding (3×2 → zero third column; 2×2 → zero third column and third row).
+ops: transpose, negate, invert (and refusal when singular), det, trace.
+labels: host defaults; invalid/empty custom labels fall back.
+scene JSON labels: export omits labels equal to defaults; custom labels (e.g. Sunny, Rainy, Cloudy) round-trip; malformed imported label arrays fall back to defaults; scenes without label fields import unchanged.
+Existing 125 tests, tsc --noEmit, vite build remain green.
+9.3 Interactive acceptance criteria
+Each of the two matrix editors shows the Matrix Editor… button beneath the grid; it opens the pop-up titled for that host.
+Editing in any mode updates the draft preview and stats immediately; the canvas changes only on Apply; Cancel/Escape leave the canvas unchanged; Cmd/Ctrl+Enter applies.
+Symbolic cells (cos(a), -0.6*x) survive Grid ↔ Text ↔ Graph round-trips unchanged.
+Outer product mode on a rank-2 or rank-3 matrix shows the banner and never overwrites without a choice; "Use r terms (exact)" reproduces identity and rotation matrices.
+Text mode accepts a pasted fixed-width block, reports dimension/cell errors with positions, and Align / Format produces a crisp aligned block.
+Grid mode supports Tab/arrow/Enter navigation, block paste, and the toolbar operations.
+Graph mode shows the Math3ma bipartite layout: green row nodes left, pink column nodes right, undirected weighted edges, zero entries omitted, labels from the host context; clicking an edge edits its weight; clicking a zero position adds an edge; setting 0 removes it.
+Row/column labels can be renamed (e.g. Sunny, Rainy, Cloudy) and appear on graph nodes and as subtle headers in Grid/Outer product/preview.
+Math3ma presets are listed with attribution; the 3×3 symmetric preset loads directly; 3×2 and 2×2 presets preview at native size and embed only via the explicit zero-padding option.
+Probability view shows marginals on nodes, detects the joint distribution, and shows conditionals on edge + vertex selection.
+Keyboard focus is trapped in the dialog and returns to the trigger button on close.
+The mode pills read Outer product · Text · Grid · Graph.
+Typing intermediate expressions in the pop-up never changes the canvas; the canvas changes only on Apply or Cmd/Ctrl+Enter.
+Custom labels persist through scene JSON export/import; matrices with default labels export without rowLabels / colLabels.
+10. Decisions (resolved with Asher)
+#	Question	Decision
+1	Save row/column labels in scene JSON?	Yes. Optional rowLabels / colLabels fields, omitted when identical to the host's context defaults, so default vector-field and projection matrices carry no redundant label data, while custom labels such as Sunny, Rainy, Cloudy round-trip (§7.4.1).
+2	Draft + Apply, or live sync?	Draft + Apply. Commit only on Apply or Cmd/Ctrl+Enter; no live canvas updates, avoiding flicker while typing intermediate valid expressions (§2.3).
+3	Padding non-3×3 Math3ma presets into 3×3?	Pad with zeros for now. 3×2 presets get a zero third column; the 2×2 preset gets a zero third column and zero third row. Revisit after seeing it in action (§7.3).
+4	Mode 1 UI name?	Outer product (§1, §2.2, §4).

@@ -8,6 +8,7 @@ import {
   EyeOff,
   Library,
   MapPin,
+  Maximize2,
   Pause,
   Play,
   Plus,
@@ -56,6 +57,8 @@ interface Matrix3x3GridEditorProps {
   ariaPrefix: string;
   onChangeCell: (row: 0 | 1 | 2, col: 0 | 1 | 2, value: string) => void;
   vectorCue?: readonly [string, string, string];
+  onOpenPopout?: () => void;
+  popoutAriaLabel?: string;
 }
 
 const Matrix3x3GridEditor: React.FC<Matrix3x3GridEditorProps> = ({
@@ -64,6 +67,8 @@ const Matrix3x3GridEditor: React.FC<Matrix3x3GridEditorProps> = ({
   ariaPrefix,
   onChangeCell,
   vectorCue = ['x', 'y', '1'],
+  onOpenPopout,
+  popoutAriaLabel,
 }) => {
   const firstError = errors?.find((e) => e !== null) ?? null;
 
@@ -123,6 +128,18 @@ const Matrix3x3GridEditor: React.FC<Matrix3x3GridEditorProps> = ({
           <span className="truncate">{firstError}</span>
         </div>
       )}
+
+      {onOpenPopout && (
+        <button
+          type="button"
+          onClick={onOpenPopout}
+          aria-label={popoutAriaLabel ?? `Open Matrix Editor for ${ariaPrefix}`}
+          className="mt-0.5 flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded border border-slate-800 bg-slate-900/60 px-2 py-1 font-mono text-[9.5px] text-slate-400 transition hover:border-cyan-500/70 hover:text-cyan-100"
+        >
+          <Maximize2 className="h-2.5 w-2.5 shrink-0" />
+          <span>Matrix Editor…</span>
+        </button>
+      )}
     </div>
   );
 };
@@ -157,6 +174,8 @@ export interface CatastropheEquationsSectionProps {
   onOpenPresetLibrary: (objectType: PresetObjectTypeId) => void;
   onUpdateGraphExpression: (id: string, patch: Partial<GraphExpression>) => void;
   onDeleteGraphExpression: (id: string) => void;
+  onOpenViewProjectionMatrixEditor?: () => void;
+  onOpenEquationMatrixEditor?: (equationId: string) => void;
 }
 
 function formatAssumedGraphType(
@@ -222,6 +241,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   onOpenPresetLibrary,
   onUpdateGraphExpression,
   onDeleteGraphExpression,
+  onOpenViewProjectionMatrixEditor,
+  onOpenEquationMatrixEditor,
 }) => {
   const [openProjection, setOpenProjection] = useState<boolean>(true);
   const [openEquations, setOpenEquations] = useState<boolean>(true);
@@ -264,7 +285,7 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   const handleProjectionCellChange = (r: 0 | 1 | 2, c: 0 | 1 | 2, value: string) => {
     const nextEntries = cloneMatrix3x3Exprs(viewProjection.entries);
     nextEntries[r][c] = value;
-    onChangeViewProjection({ preset: 'custom', entries: nextEntries });
+    onChangeViewProjection({ ...viewProjection, preset: 'custom', entries: nextEntries });
   };
 
   const handleEquationCellChange = (
@@ -366,6 +387,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
               ariaPrefix="View Projection"
               onChangeCell={handleProjectionCellChange}
               vectorCue={['wx', 'wy', '1']}
+              onOpenPopout={onOpenViewProjectionMatrixEditor}
+              popoutAriaLabel="Open Matrix Editor for View Projection"
             />
 
             <div
@@ -704,6 +727,12 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                         handleEquationCellChange(selectedEquation, r, c, val)
                       }
                       vectorCue={['x', 'y', '1']}
+                      onOpenPopout={
+                        onOpenEquationMatrixEditor
+                          ? () => onOpenEquationMatrixEditor(selectedEquation.id)
+                          : undefined
+                      }
+                      popoutAriaLabel={`Open Matrix Editor for ${selectedEquation.name}`}
                     />
 
                     <div
