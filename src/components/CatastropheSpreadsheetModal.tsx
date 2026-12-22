@@ -68,6 +68,13 @@ import {
   type ViewProjectionPresetId,
   type ViewProjectionState,
 } from '../utils/catastropheEquations';
+import {
+  DEFAULT_OPERATOR_GLYPH,
+  formatLeadingOpsCsvColumns,
+  formatLeadingOpsSummary,
+  type UnionLeadingOperator,
+} from '../utils/mathGraphCore/leadingOperators';
+import { resolveUnionEndColor } from '../utils/mathGraphCore/branchGradient';
 import type { CatastropheArrowheadConfig } from '../utils/catastropheArrowheads';
 import {
   METRIC_PRESETS,
@@ -751,6 +758,12 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
     const headers = [
       'id',
       'equation',
+      'leading_ops',
+      'op_var',
+      'op_from',
+      'op_to',
+      'op_step',
+      'op_end_color',
       'assumed_type',
       'visible',
       'color',
@@ -768,9 +781,16 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
       const compiled = compiledGraphExpressions.get(expr.id);
       const ox = expr.origin?.[0] ?? 0;
       const oy = expr.origin?.[1] ?? 0;
+      const opCsv = formatLeadingOpsCsvColumns(expr.leadingOps);
       return [
         expr.id,
         expr.source,
+        opCsv.leading_ops,
+        opCsv.op_var,
+        opCsv.op_from,
+        opCsv.op_to,
+        opCsv.op_step,
+        opCsv.op_end_color,
         formatGraphExpressionAssumedType(compiled, expr.source),
         expr.visible ? 'true' : 'false',
         expr.color,
@@ -1858,7 +1878,7 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
               <thead className="sticky top-0 z-10 bg-slate-950">
                 <tr className="border-b border-slate-800/90 text-[8.5px] uppercase tracking-wider">
                   <th
-                    colSpan={5}
+                    colSpan={6}
                     className="border-r border-slate-800 bg-slate-900/90 px-2 py-1 text-cyan-300"
                   >
                     Graph Expression
@@ -1890,6 +1910,9 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                 </tr>
                 <tr className="border-b border-slate-800 bg-slate-900/80 text-[9px] font-semibold uppercase tracking-wider text-slate-400">
                   <th className="w-8 border-r border-slate-800/70 px-2 py-1.5 text-center">#</th>
+                  <th className="min-w-[8rem] border-r border-slate-800/70 px-2 py-1.5 text-cyan-300/90">
+                    Op
+                  </th>
                   <th className="min-w-[18rem] border-r border-slate-800/70 px-2 py-1.5 text-cyan-300">
                     Equation
                   </th>
@@ -1956,6 +1979,45 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                     >
                       <td className="border-r border-slate-800/70 px-2 py-1 text-center text-[10px] text-slate-400 tabular-nums">
                         {idx + 1}
+                      </td>
+                      <td className="border-r border-slate-800/70 px-2 py-1 text-[10px]">
+                        {!isDef && expr.leadingOps && expr.leadingOps.length > 0 ? (
+                          (() => {
+                            const unionOp = expr.leadingOps.find(
+                              (op): op is UnionLeadingOperator => op.kind === 'union'
+                            );
+                            const endHex = unionOp
+                              ? resolveUnionEndColor(expr.color, unionOp.endColor)
+                              : expr.color;
+                            return (
+                              <div className="flex flex-col gap-0.5">
+                                <span className="whitespace-nowrap font-mono text-[10px] text-cyan-200 tabular-nums">
+                                  {formatLeadingOpsSummary(expr.leadingOps)}
+                                </span>
+                                {unionOp && (
+                                  <div
+                                    aria-hidden="true"
+                                    className="h-1 w-full rounded-xs border border-slate-800/80"
+                                    style={{
+                                      background: `linear-gradient(90deg, ${expr.color} 0%, ${endHex} 100%)`,
+                                    }}
+                                  />
+                                )}
+                              </div>
+                            );
+                          })()
+                        ) : (
+                          <span
+                            className="font-mono text-[10px] text-slate-500"
+                            title={
+                              isDef
+                                ? 'Definition row (no leading operator)'
+                                : 'Plot as-is'
+                            }
+                          >
+                            {DEFAULT_OPERATOR_GLYPH}
+                          </span>
+                        )}
                       </td>
                       <td className="border-r border-slate-800/70 px-1 py-1">
                         <input

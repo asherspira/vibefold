@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -38,17 +38,35 @@ import {
 } from '../utils/catastropheEquations';
 import type { CatastropheInteractionMode } from '../utils/catastropheParticles';
 import {
+  DEFAULT_FAMILY_STEPS,
   STEPS_PRESETS,
   isCompiledGeometry,
   isCompiledParametric,
   isCompiledPointList,
   beginSampleEval,
+  resolveSteps,
   sampleBudgetError,
   validateStepsInput,
   type CompiledGraphExpr,
   type GraphExpression,
   type StepsKind,
 } from '../utils/mathGraphCore/graphCore';
+import {
+  cloneLeadingOps,
+  createDefaultUnionOperator,
+  type LeadingOperator,
+  type UnionLeadingOperator,
+} from '../utils/mathGraphCore/leadingOperators';
+import {
+  evaluateLeadingChain,
+  leafPlotSet,
+} from '../utils/mathGraphCore/leadingChain';
+import { checkLeadingOpShadowing } from '../utils/mathGraphCore/unionBranches';
+import {
+  LeadingOperatorDropdown,
+  type LeadingOperatorSelection,
+} from './leadingOperator/LeadingOperatorDropdown';
+import { UnionBoundsStrip } from './leadingOperator/UnionBoundsStrip';
 import type { PresetObjectTypeId } from '../utils/catastrophePresetLibrary';
 
 interface Matrix3x3GridEditorProps {
@@ -303,6 +321,59 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
 
   const visibleEqCount = equations.filter((e) => e.visible).length;
   const visibleGraphCount = graphExpressions.filter((e) => e.visible).length;
+
+  // Session-only memory so toggling ⋃ → ƒ → ⋃ restores prior bounds & endColor (§1.2)
+  const rememberedLeadingOpsRef = useRef<Map<string, LeadingOperator[]>>(new Map());
+
+  const sliderNameSet = useMemo(
+    () => new Set<string>(mathParameters.map((p) => p.name)),
+    [mathParameters]
+  );
+
+  const definedNameSet = useMemo(() => {
+    for (const compiled of compiledGraphExpressions.values()) {
+      if (compiled.resolvedDefinitions) {
+        return compiled.resolvedDefinitions.definedNames;
+      }
+    }
+    return new Set<string>();
+  }, [compiledGraphExpressions]);
+
+  const handleSelectLeadingOperator = (
+    expr: GraphExpression,
+    next: LeadingOperatorSelection
+  ) => {
+    if (next === 'none') {
+      if (expr.leadingOps && expr.leadingOps.length > 0) {
+        const cloned = cloneLeadingOps(expr.leadingOps);
+        if (cloned) rememberedLeadingOpsRef.current.set(expr.id, cloned);
+      }
+      onUpdateGraphExpression(expr.id, { leadingOps: undefined });
+      return;
+    }
+    const remembered = rememberedLeadingOpsRef.current.get(expr.id);
+    const nextOps =
+      remembered && remembered.length > 0
+        ? cloneLeadingOps(remembered)
+        : [createDefaultUnionOperator()];
+    onUpdateGraphExpression(expr.id, { leadingOps: nextOps });
+  };
+
+  const handleUpdateUnionOperator = (
+    expr: GraphExpression,
+    patch: Partial<UnionLeadingOperator>
+  ) => {
+    const current = expr.leadingOps ?? [];
+    const idx = current.findIndex((op) => op.kind === 'union');
+    if (idx < 0) return;
+    const base = current[idx] as UnionLeadingOperator;
+    const updated: UnionLeadingOperator = { ...base, ...patch };
+    if (updated.step === undefined) delete updated.step;
+    if (updated.endColor === undefined) delete updated.endColor;
+    const nextOps = current.map((op, i) => (i === idx ? updated : { ...op }));
+    rememberedLeadingOpsRef.current.set(expr.id, cloneLeadingOps(nextOps) ?? []);
+    onUpdateGraphExpression(expr.id, { leadingOps: nextOps });
+  };
 
   const handleCycleGraphColor = (expr: GraphExpression) => {
     const idx = EQUATION_COLOR_PALETTE.indexOf(expr.color);
@@ -1097,6 +1168,11 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                 {graphExpressions.map((expr, idx) => {
                   const compiled = compiledGraphExpressions.get(expr.id);
                   const isDefinition = compiled?.kind === 'definition';
+                  const unionOp = expr.leadingOps?.find(
+                    (op): op is UnionLeadingOperator => op.kind === 'union'
+                  );
+                  const hasLeadingOps = Boolean(expr.leadingOps && expr.leadingOps.length > 0);
+                  const activeLeadingKind: LeadingOperatorSelection = unionOp ? 'union' : 'none';
                   const isFamilyRow =
                     compiled?.kind === 'polyline-family' ||
                     (isCompiledGeometry(compiled) && compiled.closedFamily);
@@ -1113,13 +1189,34 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                   const stepsCheck = stepsKind
                     ? validateStepsInput(stepsKind, expr.steps)
                     : { error: null, note: null, resolved: null };
+
+                  const familySteps = isFamilyRow
+                    ? (resolveSteps('polyline-family', expr.steps) ?? DEFAULT_FAMILY_STEPS)
+                    : undefined;
+
+                  const plotSet =
+                    !isDefinition && hasLeadingOps && compiled
+                      ? evaluateLeadingChain(expr.leadingOps, leafPlotSet(compiled, paramValues), {
+                          params: paramValues,
+                          isImplicit:
+                            compiled.kind === 'implicit' || compiled.kind === 'inequality',
+                          familySteps,
+                          resolvedDefs: compiled.resolvedDefinitions,
+                        })
+                      : null;
+
+                  const probeParams =
+                    plotSet && plotSet.branches.length > 0
+                      ? plotSet.branches[0].scope
+                      : paramValues;
+
                   let dynamicRangeError: string | null = null;
                   if (
                     compiled &&
                     compiled.error === null &&
                     isCompiledParametric(compiled)
                   ) {
-                    const [tLo, tHi] = compiled.evaluateRange(paramValues);
+                    const [tLo, tHi] = compiled.evaluateRange(probeParams);
                     if (!Number.isFinite(tLo) || !Number.isFinite(tHi)) {
                       dynamicRangeError = 'Invalid t range';
                     } else if (tHi <= tLo) {
@@ -1138,7 +1235,7 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                         ? compiled.evaluateRange
                         : undefined;
                     if (rangeFn) {
-                      const [tLo, tHi] = rangeFn(paramValues);
+                      const [tLo, tHi] = rangeFn(probeParams);
                       if (!Number.isFinite(tLo) || !Number.isFinite(tHi)) {
                         dynamicRangeError = 'Invalid t range';
                       } else if (tHi <= tLo) {
@@ -1152,19 +1249,50 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                     isCompiledGeometry(compiled) &&
                     compiled.evaluateError
                   ) {
-                    dynamicRangeError = compiled.evaluateError(paramValues) ?? dynamicRangeError;
+                    dynamicRangeError = compiled.evaluateError(probeParams) ?? dynamicRangeError;
                   }
                   if (compiled && compiled.error === null && compiled.kind !== 'definition') {
                     beginSampleEval();
-                    compiled.evaluate({ ...paramValues, x: 0, y: 0 });
+                    compiled.evaluate({ ...probeParams, x: 0, y: 0 });
                     const budgetError = sampleBudgetError();
                     if (budgetError !== null) dynamicRangeError = budgetError;
                   }
-                  const rowError = compiled?.error ?? dynamicRangeError ?? stepsCheck.error;
+
+                  const operatorError = plotSet?.error ?? null;
+                  const rowError =
+                    compiled?.error ?? operatorError ?? dynamicRangeError ?? stepsCheck.error;
+
+                  const rowNotes: string[] = [];
+                  if (isDefinition && hasLeadingOps) {
+                    rowNotes.push('Leading operator ignored on definition rows');
+                  }
+                  if (plotSet) {
+                    for (const note of plotSet.notes) {
+                      if (!rowNotes.includes(note)) rowNotes.push(note);
+                    }
+                  }
+                  if (!isDefinition && hasLeadingOps) {
+                    const shadowWarnings = checkLeadingOpShadowing(
+                      expr.leadingOps,
+                      sliderNameSet,
+                      definedNameSet
+                    );
+                    for (const w of shadowWarnings) {
+                      if (!rowNotes.includes(w)) rowNotes.push(w);
+                    }
+                  }
+                  if (stepsCheck.note && !rowError) {
+                    rowNotes.push(stepsCheck.note);
+                  }
+
                   const isExplicitRow =
                     compiled?.kind === 'explicit-y' || compiled?.kind === 'explicit-x';
                   const isSelectedGraph = expr.id === selectedGraphExpressionId;
-                  const assumedTypeLabel = formatAssumedGraphType(compiled, expr.source);
+                  const baseAssumedTypeLabel = formatAssumedGraphType(compiled, expr.source);
+                  const assumedTypeLabel =
+                    !isDefinition && unionOp
+                      ? `Indexed union · ${baseAssumedTypeLabel}`
+                      : baseAssumedTypeLabel;
                   const ox = expr.origin?.[0] ?? 0;
                   const oy = expr.origin?.[1] ?? 0;
                   const isOriginOffset = Math.abs(ox) > 1e-4 || Math.abs(oy) > 1e-4;
@@ -1175,6 +1303,20 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                     <div
                       key={expr.id}
                       onMouseDown={() => onSelectGraphExpression?.(expr.id)}
+                      onKeyDown={(e) => {
+                        if (
+                          !isDefinition &&
+                          e.altKey &&
+                          e.shiftKey &&
+                          e.key.toLowerCase() === 'u'
+                        ) {
+                          e.preventDefault();
+                          handleSelectLeadingOperator(
+                            expr,
+                            activeLeadingKind === 'union' ? 'none' : 'union'
+                          );
+                        }
+                      }}
                       className={`flex flex-col gap-1 rounded border px-1.5 py-1 transition ${
                         rowError
                           ? 'border-rose-500/70 bg-rose-950/20'
@@ -1195,7 +1337,11 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           <button
                             type="button"
                             onClick={() => handleCycleGraphColor(expr)}
-                            title="Click to cycle curve color"
+                            title={
+                              unionOp
+                                ? 'Click to cycle start colour'
+                                : 'Click to cycle curve color'
+                            }
                             aria-label={`Change color for expression ${idx + 1}`}
                             className="h-3.5 w-3.5 shrink-0 rounded-sm border border-white/25 transition hover:scale-110"
                             style={{
@@ -1204,6 +1350,13 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                             }}
                           />
                         )}
+
+                        <LeadingOperatorDropdown
+                          rowIndex={idx}
+                          activeKind={isDefinition ? 'none' : activeLeadingKind}
+                          disabled={isDefinition}
+                          onSelect={(next) => handleSelectLeadingOperator(expr, next)}
+                        />
 
                         <input
                           type="text"
@@ -1259,6 +1412,24 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           </button>
                         </div>
                       </div>
+
+                      {!isDefinition && unionOp && (
+                        <UnionBoundsStrip
+                          exprId={expr.id}
+                          rowIndex={idx}
+                          rowColor={expr.color}
+                          operator={unionOp}
+                          branchCount={plotSet ? plotSet.branches.length : null}
+                          hasOperatorError={operatorError !== null}
+                          hasWarning={Boolean(
+                            plotSet &&
+                              (plotSet.notes.length > 0 || plotSet.branches.length === 0)
+                          )}
+                          onChangeOperator={(patch) =>
+                            handleUpdateUnionOperator(expr, patch)
+                          }
+                        />
+                      )}
 
                       {isParametricRow && (
                         <div className="flex items-center gap-1.5 pl-5">
@@ -1339,8 +1510,17 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           key points
                         </label>
                       )}
-                      {stepsCheck.note && !rowError && (
-                        <div className="pl-5 font-mono text-[9px] text-amber-300/90">{stepsCheck.note}</div>
+                      {rowNotes.length > 0 && !rowError && (
+                        <div className="flex flex-col gap-0.5 pl-5">
+                          {rowNotes.map((note, nIdx) => (
+                            <div
+                              key={nIdx}
+                              className="font-mono text-[9px] text-amber-300/90"
+                            >
+                              {note}
+                            </div>
+                          ))}
+                        </div>
                       )}
 
                       <div className="flex items-center justify-between gap-2 pl-5 text-[9px]">

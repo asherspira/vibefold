@@ -45,7 +45,7 @@ export interface DefinitionAstInfo {
 }
 
 export interface ResolveDefinitionsHelpers {
-  parseExpr(src: string): { ast: MathNode | null; error: string | null };
+  parseExpr(src: string, params?: readonly string[]): { ast: MathNode | null; error: string | null };
   inspectAst(ast: MathNode): DefinitionAstInfo;
   isReservedName(name: string): boolean;
   builtinConstants: Readonly<Record<string, number>>;
@@ -172,7 +172,7 @@ export function resolveDefinitions(
 
     definedNames.add(c.name);
 
-    const parsed = helpers.parseExpr(c.body);
+    const parsed = helpers.parseExpr(c.body, c.params);
     if (parsed.error !== null || !parsed.ast) {
       errorsByRowId.set(c.rowId, parsed.error ?? 'Invalid expression');
       failedNames.add(c.name);

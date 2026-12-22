@@ -44,9 +44,21 @@ import {
   type KeyPoint,
 } from './mathGraphCore/keypoints';
 import type { DragTarget } from './mathGraphCore/tuples';
+import { resolveBranchColor } from './mathGraphCore/branchGradient';
+import {
+  evaluateLeadingChain,
+  leafPlotSet,
+} from './mathGraphCore/leadingChain';
+import type {
+  LeadingOperator,
+  UnionLeadingOperator,
+} from './mathGraphCore/leadingOperators';
+import {
+  MAX_UNION_KEYPOINT_BRANCHES,
+  extractLeadingOpsRangeSymbols,
+} from './mathGraphCore/unionBranches';
 
-export interface CachedGraphEntry {
-  key: string;
+export interface CachedGraphGeometryData {
   explicit?: SampledCurve;
   parametric?: SampledCurve;
   implicit?: ImplicitSampleResult;
@@ -54,6 +66,16 @@ export interface CachedGraphEntry {
   points?: { vertices: Float64Array[]; family: boolean };
   geometry?: { outlines: Float64Array[]; fills: Float64Array[][]; filled: boolean; outline: boolean };
   sampleDots?: Float64Array;
+}
+
+export interface CachedGraphBranch extends CachedGraphGeometryData {
+  colorT: number;
+  label?: string;
+}
+
+export interface CachedGraphEntry extends CachedGraphGeometryData {
+  key: string;
+  branches?: CachedGraphBranch[];
 }
 
 export interface CachedKeyPoints {
@@ -1285,6 +1307,20 @@ function drawOriginHandleForGraphExpression(
   ctx.restore();
 }
 
+function serializeLeadingOpsGeometryKey(
+  ops: readonly LeadingOperator[] | undefined
+): string {
+  if (!ops || ops.length === 0) return '';
+  return ops
+    .map((op) => {
+      if (op.kind === 'integral') {
+        return `${op.kind}:${op.var}:${op.from}:${op.to}:${op.samples ?? ''}`;
+      }
+      return `${op.kind}:${op.var}:${op.from}:${op.to}:${op.step ?? ''}`;
+    })
+    .join(';');
+}
+
 function buildGraphRowCacheKey(
   expr: GraphExpression,
   compiled: CompiledGraphExpr,
@@ -1295,6 +1331,7 @@ function buildGraphRowCacheKey(
 ): string {
   const ox = expr.origin?.[0] ?? 0;
   const oy = expr.origin?.[1] ?? 0;
+  const leadingKey = serializeLeadingOpsGeometryKey(expr.leadingOps);
   const parts: string[] = [
     expr.source,
     expr.tMin ?? '',
@@ -1311,11 +1348,27 @@ function buildGraphRowCacheKey(
     bounds.minY.toFixed(4),
     bounds.maxY.toFixed(4),
     definitionsFingerprint,
+    leadingKey,
   ];
 
+  const seenSyms = new Set<string>();
   for (let i = 0; i < compiled.symbols.length; i++) {
     const k = compiled.symbols[i];
+    seenSyms.add(k);
     parts.push(`${k}=${(params[k] ?? 0).toFixed(4)}`);
+  }
+
+  if (expr.leadingOps && expr.leadingOps.length > 0) {
+    const rangeSyms = extractLeadingOpsRangeSymbols(
+      expr.leadingOps,
+      compiled.resolvedDefinitions
+    );
+    for (let i = 0; i < rangeSyms.length; i++) {
+      const k = rangeSyms[i];
+      if (seenSyms.has(k)) continue;
+      seenSyms.add(k);
+      parts.push(`op:${k}=${(params[k] ?? 0).toFixed(4)}`);
+    }
   }
 
   return parts.join('|');
@@ -1426,6 +1479,550 @@ function chainSegmentsToPolylines(segments: Float64Array): Float64Array[] {
   return polylines;
 }
 
+function sampleSingleGraphBranch(
+  expr: GraphExpression,
+  compiled: CompiledGraphExpr,
+  scope: Readonly<Record<string, number>>,
+  localBounds: { minX: number; maxX: number; minY: number; maxY: number },
+  samplesX: number,
+  samplesY: number,
+  impRes: number
+): CachedGraphGeometryData | null {
+  if (isCompiledGeometry(compiled) && compiled.evaluateError?.(scope)) {
+    return null;
+  }
+
+  const isExplicit =
+    compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
+  const isParametric = isCompiledParametric(compiled);
+  const isPointList = isCompiledPointList(compiled);
+  const isGeometry = isCompiledGeometry(compiled);
+  const isPolyFamily =
+    (isPointList && compiled.kind === 'polyline-family') ||
+    (isGeometry && compiled.closedFamily);
+
+  if (isExplicit) {
+    const rowResolution = compiled.kind === 'explicit-x' ? samplesY : samplesX;
+    return {
+      explicit: sampleExplicitCurve(compiled, scope, localBounds, rowResolution),
+    };
+  }
+
+  if (isParametric) {
+    const stepsCheck = validateStepsInput(
+      compiled.kind === 'polar' ? 'polar' : 'parametric',
+      expr.steps
+    );
+    if (stepsCheck.error !== null) return null;
+    const [tMinVal, tMaxVal] = compiled.evaluateRange(scope);
+    if (!Number.isFinite(tMinVal) || !Number.isFinite(tMaxVal) || tMaxVal <= tMinVal) {
+      return null;
+    }
+    const turns = Math.max(1, (tMaxVal - tMinVal) / (2 * Math.PI));
+    const adaptive = Math.min(8000, Math.round(samplesX * Math.min(turns, 12)));
+    const rowResolution = stepsCheck.resolved ?? adaptive;
+    const parametric = sampleParametricCurve(
+      compiled,
+      scope,
+      tMinVal,
+      tMaxVal,
+      localBounds,
+      rowResolution
+    );
+    const out: CachedGraphGeometryData = { parametric };
+    if (expr.steps !== undefined && expr.steps !== 'auto' && rowResolution <= 80) {
+      const dots: number[] = [];
+      const dt = (tMaxVal - tMinVal) / Math.max(rowResolution - 1, 1);
+      for (let s = 0; s < rowResolution; s++) {
+        const t = s === rowResolution - 1 ? tMaxVal : tMinVal + s * dt;
+        const [px, py] = compiled.evaluatePoint(t, scope);
+        if (Number.isFinite(px) && Number.isFinite(py)) dots.push(px, py);
+      }
+      out.sampleDots = Float64Array.from(dots);
+    }
+    return out;
+  }
+
+  if (isPointList) {
+    let tMinVal = 0;
+    let tMaxVal = Math.PI * 2;
+    let familySteps = 24;
+    if (compiled.kind === 'polyline-family') {
+      const stepsCheck = validateStepsInput('polyline-family', expr.steps);
+      if (stepsCheck.error !== null) return null;
+      familySteps = stepsCheck.resolved ?? 24;
+      if (typeof compiled.evaluateRange === 'function') {
+        const [lo, hi] = compiled.evaluateRange(scope);
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return null;
+        tMinVal = lo;
+        tMaxVal = hi;
+      }
+    }
+    const vertices: Float64Array[] = [];
+    if (compiled.kind === 'polyline-family') {
+      const dt = (tMaxVal - tMinVal) / Math.max(familySteps - 1, 1);
+      for (let s = 0; s < familySteps; s++) {
+        const t = s === familySteps - 1 ? tMaxVal : tMinVal + s * dt;
+        const verts = compiled.evaluateVertices(t, scope);
+        if (verts.some((v) => !Number.isFinite(v[0]) || !Number.isFinite(v[1]))) continue;
+        vertices.push(flattenVertices(verts));
+      }
+    } else {
+      vertices.push(flattenVertices(compiled.evaluateVertices(0, scope)));
+    }
+    return {
+      points: { vertices, family: compiled.kind === 'polyline-family' },
+    };
+  }
+
+  if (isGeometry) {
+    let tMinVal = 0;
+    let tMaxVal = Math.PI * 2;
+    let familySteps = 24;
+    if (isPolyFamily) {
+      const stepsCheck = validateStepsInput('polyline-family', expr.steps);
+      if (stepsCheck.error !== null) return null;
+      familySteps = stepsCheck.resolved ?? 24;
+      if (typeof compiled.evaluateRange === 'function') {
+        const [lo, hi] = compiled.evaluateRange(scope);
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return null;
+        tMinVal = lo;
+        tMaxVal = hi;
+      }
+    }
+    const outlines: Float64Array[] = [];
+    const fills: Float64Array[][] = [];
+    const steps = compiled.closedFamily ? familySteps : 1;
+    const dt = compiled.closedFamily
+      ? (tMaxVal - tMinVal) / Math.max(steps - 1, 1)
+      : 0;
+    for (let s = 0; s < steps; s++) {
+      const t = compiled.closedFamily
+        ? s === steps - 1
+          ? tMaxVal
+          : tMinVal + s * dt
+        : 0;
+      const outs = compiled.evaluateOutline(scope, t);
+      for (let o = 0; o < outs.length; o++) {
+        if (outs[o].some((v) => !Number.isFinite(v[0]) || !Number.isFinite(v[1]))) continue;
+        outlines.push(flattenVertices(outs[o]));
+      }
+      if (compiled.filled) {
+        const tris = compiled.evaluateFill(scope, t);
+        for (let k = 0; k < tris.length; k++) {
+          fills.push(tris[k].map((p) => Float64Array.from(p)));
+        }
+      }
+    }
+    return {
+      geometry: {
+        outlines,
+        fills,
+        filled: compiled.filled,
+        outline: compiled.outline,
+      },
+    };
+  }
+
+  const implicit = sampleImplicitField(compiled, scope, localBounds, impRes);
+  return {
+    implicit,
+    polylines: chainSegmentsToPolylines(implicit.segments),
+  };
+}
+
+function drawSampledGraphGeometry(
+  ctx: CanvasRenderingContext2D,
+  compiled: CompiledGraphExpr,
+  data: CachedGraphGeometryData,
+  color: string,
+  ox: number,
+  oy: number,
+  width: number,
+  height: number,
+  controlCenter: readonly [number, number],
+  orthoScale: number,
+  viewProj: Mat3RowMajor,
+  isDark: boolean,
+  maxJumpPx: number,
+  maxTriEdgePx: number
+): void {
+  const isExplicit =
+    compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
+  const isParametric = isCompiledParametric(compiled);
+  const isPointList = isCompiledPointList(compiled);
+  const isGeometry = isCompiledGeometry(compiled);
+
+  if (isPointList && data.points) {
+    const family = data.points.family;
+    const n = data.points.vertices.length;
+    const alpha = family ? familyAlpha(n) : 1;
+    for (let v = 0; v < data.points.vertices.length; v++) {
+      const strip = data.points.vertices[v];
+      if (compiled.kind === 'point') {
+        if (strip.length < 2) continue;
+        const pt = controlToScreenProjected(
+          strip[0] + ox,
+          strip[1] + oy,
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        if (!pt) continue;
+        ctx.beginPath();
+        ctx.arc(pt[0], pt[1], 4, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = isDark ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+        ctx.stroke();
+        continue;
+      }
+
+      ctx.beginPath();
+      let started = false;
+      let prevX = 0;
+      let prevY = 0;
+      let hasSegment = false;
+      for (let p = 0; p < strip.length; p += 2) {
+        const pt = controlToScreenProjected(
+          strip[p] + ox,
+          strip[p + 1] + oy,
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        if (!pt) {
+          started = false;
+          continue;
+        }
+        if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+          started = false;
+        }
+        if (!started) {
+          ctx.moveTo(pt[0], pt[1]);
+          started = true;
+        } else {
+          ctx.lineTo(pt[0], pt[1]);
+          hasSegment = true;
+        }
+        prevX = pt[0];
+        prevY = pt[1];
+      }
+      if (hasSegment) {
+        ctx.globalAlpha = alpha;
+        if (!family) {
+          ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+          ctx.lineWidth = 3.8;
+          ctx.stroke();
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = family ? 1.6 : 2.1;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      if (!family) {
+        for (let p = 0; p < strip.length; p += 2) {
+          const pt = controlToScreenProjected(
+            strip[p] + ox,
+            strip[p + 1] + oy,
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) continue;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+      }
+    }
+    return;
+  }
+
+  if (isGeometry && data.geometry) {
+    const geom = data.geometry;
+    if (geom.filled && geom.fills.length > 0) {
+      ctx.beginPath();
+      let hasTri = false;
+      for (let k = 0; k < geom.fills.length; k++) {
+        const tri = geom.fills[k];
+        if (tri.length < 3) continue;
+        const p0 = controlToScreenProjected(tri[0][0] + ox, tri[0][1] + oy, width, height, controlCenter, orthoScale, viewProj);
+        const p1 = controlToScreenProjected(tri[1][0] + ox, tri[1][1] + oy, width, height, controlCenter, orthoScale, viewProj);
+        const p2 = controlToScreenProjected(tri[2][0] + ox, tri[2][1] + oy, width, height, controlCenter, orthoScale, viewProj);
+        if (!p0 || !p1 || !p2) continue;
+        if (
+          Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxTriEdgePx ||
+          Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > maxTriEdgePx ||
+          Math.hypot(p0[0] - p2[0], p0[1] - p2[1]) > maxTriEdgePx
+        ) {
+          continue;
+        }
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.lineTo(p2[0], p2[1]);
+        ctx.closePath();
+        hasTri = true;
+      }
+      if (hasTri) {
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.18;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+    if (geom.outline) {
+      const family = compiled.closedFamily;
+      const alpha = family ? familyAlpha(geom.outlines.length) : 1;
+      ctx.beginPath();
+      let hasContour = false;
+      for (let pIdx = 0; pIdx < geom.outlines.length; pIdx++) {
+        const poly = geom.outlines[pIdx];
+        let started = false;
+        let prevX = 0;
+        let prevY = 0;
+        for (let p = 0; p < poly.length; p += 2) {
+          const pt = controlToScreenProjected(
+            poly[p] + ox,
+            poly[p + 1] + oy,
+            width,
+            height,
+            controlCenter,
+            orthoScale,
+            viewProj
+          );
+          if (!pt) {
+            started = false;
+            continue;
+          }
+          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+            started = false;
+          }
+          if (!started) {
+            ctx.moveTo(pt[0], pt[1]);
+            started = true;
+          } else {
+            ctx.lineTo(pt[0], pt[1]);
+            hasContour = true;
+          }
+          prevX = pt[0];
+          prevY = pt[1];
+        }
+      }
+      if (hasContour) {
+        ctx.globalAlpha = alpha;
+        if (!family) {
+          ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+          ctx.lineWidth = 3.8;
+          ctx.stroke();
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = family ? 1.6 : 2.1;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    }
+    return;
+  }
+
+  if (isExplicit || isParametric) {
+    const sampled = isExplicit ? data.explicit : data.parametric;
+    if (!sampled || sampled.strips.length === 0) return;
+
+    ctx.beginPath();
+    let hasSegment = false;
+
+    for (let sIdx = 0; sIdx < sampled.strips.length; sIdx++) {
+      const strip = sampled.strips[sIdx];
+      let started = false;
+      let prevX = 0;
+      let prevY = 0;
+
+      for (let p = 0; p < strip.length; p += 2) {
+        const pt = controlToScreenProjected(
+          strip[p] + ox,
+          strip[p + 1] + oy,
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        if (!pt) {
+          started = false;
+          continue;
+        }
+        if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+          started = false;
+        }
+        if (!started) {
+          ctx.moveTo(pt[0], pt[1]);
+          started = true;
+        } else {
+          ctx.lineTo(pt[0], pt[1]);
+          hasSegment = true;
+        }
+        prevX = pt[0];
+        prevY = pt[1];
+      }
+    }
+
+    if (!hasSegment) return;
+
+    ctx.setLineDash([]);
+    ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 3.8;
+    ctx.stroke();
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+
+    if (data.sampleDots && data.sampleDots.length >= 2) {
+      for (let p = 0; p < data.sampleDots.length; p += 2) {
+        const pt = controlToScreenProjected(
+          data.sampleDots[p] + ox,
+          data.sampleDots[p + 1] + oy,
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        if (!pt) continue;
+        ctx.beginPath();
+        ctx.arc(pt[0], pt[1], 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+    }
+    return;
+  }
+
+  // Implicit equation or 2D inequality: draw translucent fill first, then contour boundary
+  const implicit = data.implicit;
+  if (!implicit) return;
+
+  if (implicit.fill.length >= 6) {
+    const fill = implicit.fill;
+    ctx.beginPath();
+    let hasTri = false;
+
+    for (let k = 0; k < fill.length; k += 6) {
+      const p0 = controlToScreenProjected(
+        fill[k] + ox,
+        fill[k + 1] + oy,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      const p1 = controlToScreenProjected(
+        fill[k + 2] + ox,
+        fill[k + 3] + oy,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      const p2 = controlToScreenProjected(
+        fill[k + 4] + ox,
+        fill[k + 5] + oy,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      if (!p0 || !p1 || !p2) continue;
+
+      if (
+        Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxTriEdgePx ||
+        Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > maxTriEdgePx ||
+        Math.hypot(p0[0] - p2[0], p0[1] - p2[1]) > maxTriEdgePx
+      ) {
+        continue;
+      }
+
+      ctx.moveTo(p0[0], p0[1]);
+      ctx.lineTo(p1[0], p1[1]);
+      ctx.lineTo(p2[0], p2[1]);
+      ctx.closePath();
+      hasTri = true;
+    }
+
+    if (hasTri) {
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.18;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  const polylines = data.polylines;
+  if (polylines && polylines.length > 0) {
+    ctx.beginPath();
+    let hasContour = false;
+
+    for (let pIdx = 0; pIdx < polylines.length; pIdx++) {
+      const poly = polylines[pIdx];
+      let started = false;
+      let prevX = 0;
+      let prevY = 0;
+
+      for (let p = 0; p < poly.length; p += 2) {
+        const pt = controlToScreenProjected(
+          poly[p] + ox,
+          poly[p + 1] + oy,
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj
+        );
+        if (!pt) {
+          started = false;
+          continue;
+        }
+        if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+          started = false;
+        }
+        if (!started) {
+          ctx.moveTo(pt[0], pt[1]);
+          started = true;
+        } else {
+          ctx.lineTo(pt[0], pt[1]);
+          hasContour = true;
+        }
+        prevX = pt[0];
+        prevY = pt[1];
+      }
+    }
+
+    if (hasContour) {
+      ctx.setLineDash(implicit.dashed ? [7, 5] : []);
+      ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
+      ctx.lineWidth = 3.8;
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.1;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+}
+
 /**
  * Samples visible explicit curves (`y = f(x)`, bare `f(x)`, `x = g(y)`),
  * implicit equations (`F(x, y) = 0`), and 2D inequalities (`<`, `<=`, `>`, `>=`)
@@ -1512,9 +2109,6 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     ) {
       continue;
     }
-    if (isCompiledGeometry(compiled) && compiled.evaluateError?.(params)) {
-      continue;
-    }
 
     const ox = expr.origin?.[0] ?? 0;
     const oy = expr.origin?.[1] ?? 0;
@@ -1525,6 +2119,7 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       maxY: bounds.maxY - oy,
     };
 
+    const hasLeadingOps = Boolean(expr.leadingOps && expr.leadingOps.length > 0);
     const isExplicit =
       compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x';
     const isParametric = isCompiledParametric(compiled);
@@ -1534,11 +2129,114 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       (isPointList && compiled.kind === 'polyline-family') ||
       (isGeometry && compiled.closedFamily);
 
-    let tMinVal = 0;
-    let tMaxVal = Math.PI * 2;
-    let rowResolution: number;
-    let familySteps = 24;
+    // Leading-operator path (e.g. Indexed Union ⋃)
+    if (hasLeadingOps) {
+      let familySteps: number | undefined;
+      if (isPolyFamily) {
+        const stepsCheck = validateStepsInput('polyline-family', expr.steps);
+        if (stepsCheck.error !== null) continue;
+        familySteps = stepsCheck.resolved ?? 24;
+      }
+      const rowResolution = isExplicit
+        ? compiled.kind === 'explicit-x'
+          ? samplesY
+          : samplesX
+        : isParametric
+          ? (resolveSteps(compiled.kind === 'polar' ? 'polar' : 'parametric', expr.steps) ??
+            samplesX)
+          : isPolyFamily
+            ? (familySteps ?? 24)
+            : isPointList || isGeometry
+              ? 1
+              : impRes;
 
+      const rowKey = buildGraphRowCacheKey(
+        expr,
+        compiled,
+        params,
+        bounds,
+        rowResolution,
+        definitionsFingerprint
+      );
+
+      let entry = cache.graphEntriesById.get(expr.id);
+      if (!entry || entry.key !== rowKey) {
+        const plotSet = evaluateLeadingChain(
+          expr.leadingOps,
+          leafPlotSet(compiled, params),
+          {
+            params,
+            isImplicit:
+              compiled.kind === 'implicit' || compiled.kind === 'inequality',
+            familySteps,
+            resolvedDefs: compiled.resolvedDefinitions,
+          }
+        );
+        const sampledBranches: CachedGraphBranch[] = [];
+        if (plotSet.error === null && plotSet.branches.length > 0) {
+          const branchImpRes =
+            plotSet.branches.length > 20
+              ? Math.max(48, Math.round(impRes * 0.6))
+              : plotSet.branches.length > 8
+                ? Math.max(64, Math.round(impRes * 0.78))
+                : impRes;
+
+          for (let b = 0; b < plotSet.branches.length; b++) {
+            const br = plotSet.branches[b];
+            const geomData = sampleSingleGraphBranch(
+              expr,
+              br.expr,
+              br.scope,
+              localBounds,
+              samplesX,
+              samplesY,
+              branchImpRes
+            );
+            if (!geomData) continue;
+            sampledBranches.push({
+              ...geomData,
+              colorT: br.colorT,
+              label: br.label,
+            });
+          }
+        }
+        entry = { key: rowKey, branches: sampledBranches };
+        cache.graphEntriesById.set(expr.id, entry);
+      }
+
+      const unionOp = expr.leadingOps?.find(
+        (op): op is UnionLeadingOperator => op.kind === 'union'
+      );
+      const branches = entry.branches ?? [];
+      for (let b = 0; b < branches.length; b++) {
+        const br = branches[b];
+        const branchColor = resolveBranchColor(expr.color, unionOp?.endColor, br.colorT);
+        drawSampledGraphGeometry(
+          ctx,
+          compiled,
+          br,
+          branchColor,
+          ox,
+          oy,
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj,
+          isDark,
+          maxJumpPx,
+          maxTriEdgePx
+        );
+      }
+      continue;
+    }
+
+    // Fast path for plain rows (no leading operators)
+    if (isCompiledGeometry(compiled) && compiled.evaluateError?.(params)) {
+      continue;
+    }
+
+    let rowResolution: number;
     if (isExplicit) {
       rowResolution = compiled.kind === 'explicit-x' ? samplesY : samplesX;
     } else if (isParametric) {
@@ -1551,27 +2249,13 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
       if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
         continue;
       }
-      tMinVal = lo;
-      tMaxVal = hi;
-      const turns = Math.max(1, (tMaxVal - tMinVal) / (2 * Math.PI));
+      const turns = Math.max(1, (hi - lo) / (2 * Math.PI));
       const adaptive = Math.min(8000, Math.round(samplesX * Math.min(turns, 12)));
       rowResolution = stepsCheck.resolved ?? adaptive;
     } else if (isPolyFamily) {
       const stepsCheck = validateStepsInput('polyline-family', expr.steps);
       if (stepsCheck.error !== null) continue;
-      familySteps = stepsCheck.resolved ?? 24;
-      const rangeExpr = compiled as CompiledGraphExpr & {
-        evaluateRange?: (vars: Readonly<Record<string, number>>) => [number, number];
-      };
-      if (typeof rangeExpr.evaluateRange === 'function') {
-        const [lo, hi] = rangeExpr.evaluateRange(params);
-        if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
-          continue;
-        }
-        tMinVal = lo;
-        tMaxVal = hi;
-      }
-      rowResolution = familySteps;
+      rowResolution = stepsCheck.resolved ?? 24;
     } else if (isPointList || isGeometry) {
       rowResolution = 1;
     } else {
@@ -1589,469 +2273,42 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
 
     let entry = cache.graphEntriesById.get(expr.id);
     if (!entry || entry.key !== rowKey) {
-      if (isExplicit) {
-        entry = {
-          key: rowKey,
-          explicit: sampleExplicitCurve(compiled, params, localBounds, rowResolution),
-        };
-      } else if (isParametric) {
-        const parametric = sampleParametricCurve(
-          compiled,
-          params,
-          tMinVal,
-          tMaxVal,
-          localBounds,
-          rowResolution
-        );
-        entry = {
-          key: rowKey,
-          parametric,
-        };
-        if (expr.steps !== undefined && expr.steps !== 'auto' && rowResolution <= 80) {
-          const dots: number[] = [];
-          const dt = (tMaxVal - tMinVal) / Math.max(rowResolution - 1, 1);
-          for (let s = 0; s < rowResolution; s++) {
-            const t = s === rowResolution - 1 ? tMaxVal : tMinVal + s * dt;
-            const [px, py] = compiled.evaluatePoint(t, params);
-            if (Number.isFinite(px) && Number.isFinite(py)) dots.push(px, py);
-          }
-          entry.sampleDots = Float64Array.from(dots);
-        }
-      } else if (isPointList) {
-        const vertices: Float64Array[] = [];
-        if (compiled.kind === 'polyline-family') {
-          const dt = (tMaxVal - tMinVal) / Math.max(familySteps - 1, 1);
-          for (let s = 0; s < familySteps; s++) {
-            const t = s === familySteps - 1 ? tMaxVal : tMinVal + s * dt;
-            const verts = compiled.evaluateVertices(t, params);
-            if (verts.some((v) => !Number.isFinite(v[0]) || !Number.isFinite(v[1]))) continue;
-            vertices.push(flattenVertices(verts));
-          }
-        } else {
-          vertices.push(flattenVertices(compiled.evaluateVertices(0, params)));
-        }
-        entry = {
-          key: rowKey,
-          points: { vertices, family: compiled.kind === 'polyline-family' },
-        };
-      } else if (isGeometry) {
-        const outlines: Float64Array[] = [];
-        const fills: Float64Array[][] = [];
-        const steps = compiled.closedFamily ? familySteps : 1;
-        const dt = compiled.closedFamily
-          ? (tMaxVal - tMinVal) / Math.max(steps - 1, 1)
-          : 0;
-        for (let s = 0; s < steps; s++) {
-          const t = compiled.closedFamily
-            ? s === steps - 1
-              ? tMaxVal
-              : tMinVal + s * dt
-            : 0;
-          const outs = compiled.evaluateOutline(params, t);
-          for (let o = 0; o < outs.length; o++) {
-            if (outs[o].some((v) => !Number.isFinite(v[0]) || !Number.isFinite(v[1]))) continue;
-            outlines.push(flattenVertices(outs[o]));
-          }
-          if (compiled.filled) {
-            const tris = compiled.evaluateFill(params, t);
-            for (let k = 0; k < tris.length; k++) {
-              fills.push(tris[k].map((p) => Float64Array.from(p)));
-            }
-          }
-        }
-        entry = {
-          key: rowKey,
-          geometry: {
-            outlines,
-            fills,
-            filled: compiled.filled,
-            outline: compiled.outline,
-          },
-        };
-      } else {
-        const implicit = sampleImplicitField(compiled, params, localBounds, rowResolution);
-        entry = {
-          key: rowKey,
-          implicit,
-          polylines: chainSegmentsToPolylines(implicit.segments),
-        };
-      }
+      const sampled = sampleSingleGraphBranch(
+        expr,
+        compiled,
+        params,
+        localBounds,
+        samplesX,
+        samplesY,
+        rowResolution
+      );
+      if (!sampled) continue;
+      entry = { key: rowKey, ...sampled };
       cache.graphEntriesById.set(expr.id, entry);
     }
 
-    if (isPointList && entry.points) {
-      const family = entry.points.family;
-      const n = entry.points.vertices.length;
-      const alpha = family ? familyAlpha(n) : 1;
-      for (let v = 0; v < entry.points.vertices.length; v++) {
-        const strip = entry.points.vertices[v];
-        if (compiled.kind === 'point') {
-          if (strip.length < 2) continue;
-          const pt = controlToScreenProjected(
-            strip[0] + ox,
-            strip[1] + oy,
-            width,
-            height,
-            controlCenter,
-            orthoScale,
-            viewProj
-          );
-          if (!pt) continue;
-          ctx.beginPath();
-          ctx.arc(pt[0], pt[1], 4, 0, Math.PI * 2);
-          ctx.fillStyle = expr.color;
-          ctx.fill();
-          ctx.lineWidth = 1.5;
-          ctx.strokeStyle = isDark ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.95)';
-          ctx.stroke();
-          continue;
-        }
-
-        ctx.beginPath();
-        let started = false;
-        let prevX = 0;
-        let prevY = 0;
-        let hasSegment = false;
-        for (let p = 0; p < strip.length; p += 2) {
-          const pt = controlToScreenProjected(
-            strip[p] + ox,
-            strip[p + 1] + oy,
-            width,
-            height,
-            controlCenter,
-            orthoScale,
-            viewProj
-          );
-          if (!pt) {
-            started = false;
-            continue;
-          }
-          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
-            started = false;
-          }
-          if (!started) {
-            ctx.moveTo(pt[0], pt[1]);
-            started = true;
-          } else {
-            ctx.lineTo(pt[0], pt[1]);
-            hasSegment = true;
-          }
-          prevX = pt[0];
-          prevY = pt[1];
-        }
-        if (hasSegment) {
-          ctx.globalAlpha = alpha;
-          if (!family) {
-            ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
-            ctx.lineWidth = 3.8;
-            ctx.stroke();
-          }
-          ctx.strokeStyle = expr.color;
-          ctx.lineWidth = family ? 1.6 : 2.1;
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-        }
-        if (!family) {
-          for (let p = 0; p < strip.length; p += 2) {
-            const pt = controlToScreenProjected(
-              strip[p] + ox,
-              strip[p + 1] + oy,
-              width,
-              height,
-              controlCenter,
-              orthoScale,
-              viewProj
-            );
-            if (!pt) continue;
-            ctx.beginPath();
-            ctx.arc(pt[0], pt[1], 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = expr.color;
-            ctx.fill();
-          }
-        }
-      }
-      continue;
-    }
-
-    if (isGeometry && entry.geometry) {
-      const geom = entry.geometry;
-      if (geom.filled && geom.fills.length > 0) {
-        ctx.beginPath();
-        let hasTri = false;
-        for (let k = 0; k < geom.fills.length; k++) {
-          const tri = geom.fills[k];
-          if (tri.length < 3) continue;
-          const p0 = controlToScreenProjected(tri[0][0] + ox, tri[0][1] + oy, width, height, controlCenter, orthoScale, viewProj);
-          const p1 = controlToScreenProjected(tri[1][0] + ox, tri[1][1] + oy, width, height, controlCenter, orthoScale, viewProj);
-          const p2 = controlToScreenProjected(tri[2][0] + ox, tri[2][1] + oy, width, height, controlCenter, orthoScale, viewProj);
-          if (!p0 || !p1 || !p2) continue;
-          if (
-            Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxTriEdgePx ||
-            Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > maxTriEdgePx ||
-            Math.hypot(p0[0] - p2[0], p0[1] - p2[1]) > maxTriEdgePx
-          ) {
-            continue;
-          }
-          ctx.moveTo(p0[0], p0[1]);
-          ctx.lineTo(p1[0], p1[1]);
-          ctx.lineTo(p2[0], p2[1]);
-          ctx.closePath();
-          hasTri = true;
-        }
-        if (hasTri) {
-          ctx.fillStyle = expr.color;
-          ctx.globalAlpha = 0.18;
-          ctx.fill();
-          ctx.globalAlpha = 1;
-        }
-      }
-      if (geom.outline) {
-        const family = compiled.closedFamily;
-        const alpha = family ? familyAlpha(geom.outlines.length) : 1;
-        ctx.beginPath();
-        let hasContour = false;
-        for (let pIdx = 0; pIdx < geom.outlines.length; pIdx++) {
-          const poly = geom.outlines[pIdx];
-          let started = false;
-          let prevX = 0;
-          let prevY = 0;
-          for (let p = 0; p < poly.length; p += 2) {
-            const pt = controlToScreenProjected(
-              poly[p] + ox,
-              poly[p + 1] + oy,
-              width,
-              height,
-              controlCenter,
-              orthoScale,
-              viewProj
-            );
-            if (!pt) {
-              started = false;
-              continue;
-            }
-            if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
-              started = false;
-            }
-            if (!started) {
-              ctx.moveTo(pt[0], pt[1]);
-              started = true;
-            } else {
-              ctx.lineTo(pt[0], pt[1]);
-              hasContour = true;
-            }
-            prevX = pt[0];
-            prevY = pt[1];
-          }
-        }
-        if (hasContour) {
-          ctx.globalAlpha = alpha;
-          if (!family) {
-            ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
-            ctx.lineWidth = 3.8;
-            ctx.stroke();
-          }
-          ctx.strokeStyle = expr.color;
-          ctx.lineWidth = family ? 1.6 : 2.1;
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-        }
-      }
-      continue;
-    }
-
-    if (isExplicit || isParametric) {
-      const sampled = isExplicit ? entry.explicit : entry.parametric;
-      if (!sampled || sampled.strips.length === 0) continue;
-
-      ctx.beginPath();
-      let hasSegment = false;
-
-      for (let sIdx = 0; sIdx < sampled.strips.length; sIdx++) {
-        const strip = sampled.strips[sIdx];
-        let started = false;
-        let prevX = 0;
-        let prevY = 0;
-
-        for (let p = 0; p < strip.length; p += 2) {
-          const pt = controlToScreenProjected(
-            strip[p] + ox,
-            strip[p + 1] + oy,
-            width,
-            height,
-            controlCenter,
-            orthoScale,
-            viewProj
-          );
-          if (!pt) {
-            started = false;
-            continue;
-          }
-          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
-            started = false;
-          }
-          if (!started) {
-            ctx.moveTo(pt[0], pt[1]);
-            started = true;
-          } else {
-            ctx.lineTo(pt[0], pt[1]);
-            hasSegment = true;
-          }
-          prevX = pt[0];
-          prevY = pt[1];
-        }
-      }
-
-      if (!hasSegment) continue;
-
-      ctx.setLineDash([]);
-      ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
-      ctx.lineWidth = 3.8;
-      ctx.stroke();
-
-      ctx.strokeStyle = expr.color;
-      ctx.lineWidth = 2.1;
-      ctx.stroke();
-
-      if (entry.sampleDots && entry.sampleDots.length >= 2) {
-        for (let p = 0; p < entry.sampleDots.length; p += 2) {
-          const pt = controlToScreenProjected(
-            entry.sampleDots[p] + ox,
-            entry.sampleDots[p + 1] + oy,
-            width,
-            height,
-            controlCenter,
-            orthoScale,
-            viewProj
-          );
-          if (!pt) continue;
-          ctx.beginPath();
-          ctx.arc(pt[0], pt[1], 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = expr.color;
-          ctx.fill();
-        }
-      }
-      continue;
-    }
-
-    // Implicit equation or 2D inequality: draw translucent fill first, then contour boundary
-    const implicit = entry.implicit;
-    if (!implicit) continue;
-
-    if (implicit.fill.length >= 6) {
-      const fill = implicit.fill;
-      ctx.beginPath();
-      let hasTri = false;
-
-      for (let k = 0; k < fill.length; k += 6) {
-        const p0 = controlToScreenProjected(
-          fill[k] + ox,
-          fill[k + 1] + oy,
-          width,
-          height,
-          controlCenter,
-          orthoScale,
-          viewProj
-        );
-        const p1 = controlToScreenProjected(
-          fill[k + 2] + ox,
-          fill[k + 3] + oy,
-          width,
-          height,
-          controlCenter,
-          orthoScale,
-          viewProj
-        );
-        const p2 = controlToScreenProjected(
-          fill[k + 4] + ox,
-          fill[k + 5] + oy,
-          width,
-          height,
-          controlCenter,
-          orthoScale,
-          viewProj
-        );
-        if (!p0 || !p1 || !p2) continue;
-
-        // Guard against extreme projective horizon stretching
-        if (
-          Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > maxTriEdgePx ||
-          Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > maxTriEdgePx ||
-          Math.hypot(p0[0] - p2[0], p0[1] - p2[1]) > maxTriEdgePx
-        ) {
-          continue;
-        }
-
-        ctx.moveTo(p0[0], p0[1]);
-        ctx.lineTo(p1[0], p1[1]);
-        ctx.lineTo(p2[0], p2[1]);
-        ctx.closePath();
-        hasTri = true;
-      }
-
-      if (hasTri) {
-        ctx.fillStyle = expr.color;
-        ctx.globalAlpha = 0.18;
-        ctx.fill();
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    const polylines = entry.polylines;
-    if (polylines && polylines.length > 0) {
-      ctx.beginPath();
-      let hasContour = false;
-
-      for (let pIdx = 0; pIdx < polylines.length; pIdx++) {
-        const poly = polylines[pIdx];
-        let started = false;
-        let prevX = 0;
-        let prevY = 0;
-
-        for (let p = 0; p < poly.length; p += 2) {
-          const pt = controlToScreenProjected(
-            poly[p] + ox,
-            poly[p + 1] + oy,
-            width,
-            height,
-            controlCenter,
-            orthoScale,
-            viewProj
-          );
-          if (!pt) {
-            started = false;
-            continue;
-          }
-          if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
-            started = false;
-          }
-          if (!started) {
-            ctx.moveTo(pt[0], pt[1]);
-            started = true;
-          } else {
-            ctx.lineTo(pt[0], pt[1]);
-            hasContour = true;
-          }
-          prevX = pt[0];
-          prevY = pt[1];
-        }
-      }
-
-      if (hasContour) {
-        ctx.setLineDash(implicit.dashed ? [7, 5] : []);
-        ctx.strokeStyle = isDark ? 'rgba(2, 6, 23, 0.58)' : 'rgba(255, 255, 255, 0.72)';
-        ctx.lineWidth = 3.8;
-        ctx.stroke();
-
-        ctx.strokeStyle = expr.color;
-        ctx.lineWidth = 2.1;
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    }
+    drawSampledGraphGeometry(
+      ctx,
+      compiled,
+      entry,
+      expr.color,
+      ox,
+      oy,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj,
+      isDark,
+      maxJumpPx,
+      maxTriEdgePx
+    );
   }
 
   const keyRows = [];
   const sourcesById = new Map<string, string>();
+  const keyPointColorById = new Map<string, string>();
+  const keyPointEnabledById = new Map<string, boolean>();
   for (let i = 0; i < expressions.length; i++) {
     const expr = expressions[i];
     if (!expr.visible) continue;
@@ -2059,8 +2316,67 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     if (!compiled || compiled.error !== null || compiled.kind === null || compiled.kind === 'definition') {
       continue;
     }
-    sourcesById.set(expr.id, expr.source);
     const entry = cache.graphEntriesById.get(expr.id);
+    if (expr.leadingOps && expr.leadingOps.length > 0) {
+      const branches = entry?.branches ?? [];
+      if (branches.length === 0 || branches.length > MAX_UNION_KEYPOINT_BRANCHES) {
+        continue;
+      }
+      const unionOp = expr.leadingOps.find(
+        (op): op is UnionLeadingOperator => op.kind === 'union'
+      );
+      const plotSet = evaluateLeadingChain(
+        expr.leadingOps,
+        leafPlotSet(compiled, params),
+        {
+          params,
+          isImplicit: compiled.kind === 'implicit' || compiled.kind === 'inequality',
+          resolvedDefs: compiled.resolvedDefinitions,
+        }
+      );
+      for (let b = 0; b < branches.length; b++) {
+        const br = branches[b];
+        const branchScope = plotSet.branches[b]?.scope;
+        const brId = `${expr.id}::b${b}`;
+        sourcesById.set(brId, br.label ? `${expr.source} [${br.label}]` : expr.source);
+        keyPointColorById.set(
+          brId,
+          resolveBranchColor(expr.color, unionOp?.endColor, br.colorT)
+        );
+        keyPointEnabledById.set(brId, expr.showKeyPoints !== false);
+        const scopedCompiled: CompiledGraphExpr = branchScope
+          ? {
+              ...compiled,
+              evaluate: (vars) => compiled.evaluate({ ...branchScope, ...vars }),
+              evaluateSlope: compiled.evaluateSlope
+                ? (vars) => compiled.evaluateSlope!({ ...branchScope, ...vars })
+                : undefined,
+            }
+          : compiled;
+        keyRows.push({
+          id: brId,
+          expr: scopedCompiled,
+          origin: expr.origin,
+          showKeyPoints: expr.showKeyPoints,
+          sampled: br.explicit
+            ? { strips: br.explicit.strips }
+            : br.parametric
+              ? { strips: br.parametric.strips }
+              : br.polylines
+                ? { polylines: br.polylines }
+                : br.points
+                  ? { strips: br.points.vertices }
+                  : br.geometry
+                    ? { polylines: br.geometry.outlines }
+                    : undefined,
+        });
+      }
+      continue;
+    }
+
+    sourcesById.set(expr.id, expr.source);
+    keyPointColorById.set(expr.id, expr.color);
+    keyPointEnabledById.set(expr.id, expr.showKeyPoints !== false);
     keyRows.push({
       id: expr.id,
       expr: compiled,
@@ -2090,7 +2406,12 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     bounds.minY.toFixed(4),
     bounds.maxY.toFixed(4),
     paramKey,
-    expressions.map((e) => `${e.id}:${e.source}:${e.origin?.[0] ?? 0}:${e.origin?.[1] ?? 0}:${e.showKeyPoints === false ? 0 : 1}:${e.tMin ?? ''}:${e.tMax ?? ''}:${e.steps ?? 'auto'}`).join(';'),
+    expressions
+      .map(
+        (e) =>
+          `${e.id}:${e.source}:${e.origin?.[0] ?? 0}:${e.origin?.[1] ?? 0}:${e.showKeyPoints === false ? 0 : 1}:${e.tMin ?? ''}:${e.tMax ?? ''}:${e.steps ?? 'auto'}:${serializeLeadingOpsGeometryKey(e.leadingOps)}`
+      )
+      .join(';'),
     compiledMap.size,
   ].join('|');
   const now = Date.now();
@@ -2111,9 +2432,9 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
 
   for (let i = 0; i < keyPoints.length; i++) {
     const kp = keyPoints[i];
-    const row = expressions.find((e) => e.id === kp.rowIds[0]);
-    if (!row) continue;
-    if (kp.rowIds.some((id) => expressions.find((e) => e.id === id)?.showKeyPoints === false)) {
+    const dotColor = keyPointColorById.get(kp.rowIds[0]);
+    if (!dotColor) continue;
+    if (kp.rowIds.some((id) => keyPointEnabledById.get(id) === false)) {
       continue;
     }
     const pt = controlToScreenProjected(
@@ -2128,7 +2449,7 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     if (!pt) continue;
     ctx.beginPath();
     ctx.arc(pt[0], pt[1], 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = row.color;
+    ctx.fillStyle = dotColor;
     ctx.fill();
     ctx.lineWidth = 1.25;
     ctx.strokeStyle = isDark ? 'rgba(248, 250, 252, 0.92)' : 'rgba(255, 255, 255, 0.95)';
@@ -2171,12 +2492,13 @@ export function renderGraphExpressionsOverlay(opts: RenderGraphExpressionsOption
     const expr = expressions[i];
     if (!expr.visible) continue;
     const compiled = compiledMap.get(expr.id);
+    const hasLeading = Boolean(expr.leadingOps && expr.leadingOps.length > 0);
     if (
       !compiled ||
       compiled.error !== null ||
       compiled.kind === null ||
       compiled.kind === 'definition' ||
-      pointRowHasDraggableMarker(compiled)
+      (!hasLeading && pointRowHasDraggableMarker(compiled))
     ) {
       continue;
     }
@@ -2257,6 +2579,7 @@ export function hitTestGraphDraggablePoint(
   for (let i = expressions.length - 1; i >= 0; i--) {
     const expr = expressions[i];
     if (!expr.visible) continue;
+    if (expr.leadingOps && expr.leadingOps.length > 0) continue;
     const compiled = compiledMap.get(expr.id);
     if (!compiled || compiled.error !== null) continue;
     const targets =

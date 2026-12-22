@@ -166,6 +166,11 @@ import {
   type CompiledGraphExpr,
   type GraphExpression,
 } from '../utils/mathGraphCore/graphCore';
+import {
+  cloneLeadingOps,
+  getLeadingOpBoundVars,
+} from '../utils/mathGraphCore/leadingOperators';
+import { extractLeadingOpsRangeSymbols } from '../utils/mathGraphCore/unionBranches';
 import type { KeyPoint } from '../utils/mathGraphCore/keypoints';
 import {
   dragTargetsFromSource,
@@ -599,22 +604,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     moveY: 0,
   });
 
-  // Isolated application workspace mode: 'explorer' (default) vs 'catastrophe' (Catastrophe Lab)
-  const [appMode, setAppMode] = useState<'explorer' | 'catastrophe'>('explorer');
+  // Isolated application workspace mode: 'explorer' vs 'catastrophe' (Catastrophe Lab, default)
+  const [appMode, setAppMode] = useState<'explorer' | 'catastrophe'>('catastrophe');
 
   // Isolated Catastrophe Lab state (never mutates Wormhole Explorer graph or camera)
-  const [catastrophePreset, setCatastrophePreset] = useState<CatastropheLabPresetId | 'custom'>('cusp-fold');
+  const [catastrophePreset, setCatastrophePreset] = useState<CatastropheLabPresetId | 'custom'>('custom');
   const [catastropheGraph, setCatastropheGraph] = useState<MultiverseGraph>(() =>
-    createCatastropheLabGraph('cusp-fold')
+    createBlankCatastropheLabGraph()
   );
-  const [selectedGeneratorId, setSelectedGeneratorId] = useState<string | null>('gen-1');
+  const [selectedGeneratorId, setSelectedGeneratorId] = useState<string | null>(null);
   const [orthoScale, setOrthoScale] = useState<number>(4.0);
   const [controlCenter, setControlCenter] = useState<[number, number]>([0, 0]);
   const [controlGridDensity, setControlGridDensity] = useState<number>(1.5);
-  const [axisDomains, setAxisDomains] = useState<ControlAxisDomains>(() => ({
-    x: { ...CATASTROPHE_PRESETS[0].xAxis },
-    y: { ...CATASTROPHE_PRESETS[0].yAxis },
-  }));
+  const [axisDomains, setAxisDomains] = useState<ControlAxisDomains>(() =>
+    createBlankAxisDomains()
+  );
   const [catastropheLayers, setCatastropheLayers] = useState<CatastropheLayersState>({
     cartesianGrid: true,
     displacementVectors: true,
@@ -739,6 +743,37 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     return res;
   }, [compiledViewProjection, mathParamValues]);
 
+  const collectGraphRowFreeSymbols = (
+    expr: Pick<GraphExpression, 'visible' | 'leadingOps'>,
+    compiled: CompiledGraphExpr | undefined,
+    out: Set<string>
+  ) => {
+    if (!expr.visible || !compiled || compiled.error !== null) return;
+    const isParametricOrPolar =
+      compiled.kind === 'parametric' ||
+      compiled.kind === 'polar' ||
+      compiled.kind === 'polyline-family' ||
+      (isCompiledGeometry(compiled) && compiled.closedFamily);
+    const boundVars =
+      compiled.kind === 'definition'
+        ? new Set<string>()
+        : new Set<string>(getLeadingOpBoundVars(expr.leadingOps));
+    for (const sym of compiled.symbols) {
+      if (isParametricOrPolar && (sym === 't' || sym === 'theta')) continue;
+      if (boundVars.has(sym)) continue;
+      out.add(sym);
+    }
+    if (compiled.kind !== 'definition' && expr.leadingOps && expr.leadingOps.length > 0) {
+      const rangeSyms = extractLeadingOpsRangeSymbols(
+        expr.leadingOps,
+        compiled.resolvedDefinitions
+      );
+      for (const sym of rangeSyms) {
+        out.add(sym);
+      }
+    }
+  };
+
   // Auto-discover free parameter symbols (e.g. a, k, sx, sy) across the projection matrix, placed equations, and visible graph expressions
   useEffect(() => {
     const discovered = new Set<string>(compiledViewProjection.symbols);
@@ -748,18 +783,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
     }
     for (const expr of graphExpressions) {
-      if (!expr.visible) continue;
-      const compiled = compiledGraphExpressionsMap.get(expr.id);
-      if (!compiled || compiled.error !== null) continue;
-      const isParametricOrPolar =
-        compiled.kind === 'parametric' ||
-        compiled.kind === 'polar' ||
-        compiled.kind === 'polyline-family' ||
-        (isCompiledGeometry(compiled) && compiled.closedFamily);
-      for (const sym of compiled.symbols) {
-        if (isParametricOrPolar && (sym === 't' || sym === 'theta')) continue;
-        discovered.add(sym);
-      }
+      collectGraphRowFreeSymbols(expr, compiledGraphExpressionsMap.get(expr.id), discovered);
     }
     setMathParameters((prev) => {
       const next = syncMathParameters(prev, Array.from(discovered));
@@ -1241,7 +1265,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uMaxSteps: { value: DEFAULT_STEPS },
       uMaxCrossings: { value: DEFAULT_MAX_CROSSINGS },
       uDiagnosticMode: { value: 0 },
-      uAppMode: { value: 0 },
+      uAppMode: { value: appModeRef.current === 'catastrophe' ? 1 : 0 },
       uOrthoScale: { value: 4.0 },
       uControlCenter: { value: new THREE.Vector2(0, 0) },
       uViewProjInv: { value: new THREE.Matrix3() },
@@ -5781,11 +5805,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           for (const s of c.symbols) discovered.add(s);
         }
         for (const expr of graphExpressionsRef.current) {
-          if (!expr.visible) continue;
-          const comp = compiledGraphExpressionsRef.current.get(expr.id);
-          if (comp && comp.error === null) {
-            for (const s of comp.symbols) discovered.add(s);
-          }
+          collectGraphRowFreeSymbols(
+            expr,
+            compiledGraphExpressionsRef.current.get(expr.id),
+            discovered
+          );
         }
         return syncMathParameters(prev, Array.from(discovered), defaults).map((p) =>
           p.name in defaults ? { ...p, value: defaults[p.name] } : p
@@ -5845,11 +5869,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           for (const s of c.symbols) discovered.add(s);
         }
         for (const expr of graphExpressionsRef.current) {
-          if (!expr.visible) continue;
-          const comp = compiledGraphExpressionsRef.current.get(expr.id);
-          if (comp && comp.error === null) {
-            for (const s of comp.symbols) discovered.add(s);
-          }
+          collectGraphRowFreeSymbols(
+            expr,
+            compiledGraphExpressionsRef.current.get(expr.id),
+            discovered
+          );
         }
         for (const s of compiled.symbols) discovered.add(s);
         return syncMathParameters(prev, Array.from(discovered), defaults);
@@ -6013,11 +6037,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           for (const s of c.symbols) discovered.add(s);
         }
         for (const expr of graphExpressionsRef.current) {
-          if (!expr.visible) continue;
-          const comp = compiledGraphExpressionsRef.current.get(expr.id);
-          if (comp && comp.error === null) {
-            for (const s of comp.symbols) discovered.add(s);
-          }
+          collectGraphRowFreeSymbols(
+            expr,
+            compiledGraphExpressionsRef.current.get(expr.id),
+            discovered
+          );
         }
         for (const s of compiled.symbols) discovered.add(s);
         return syncMathParameters(prev, Array.from(discovered), defaults);
@@ -6062,6 +6086,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const added: GraphExpression[] = preset.expressions.map((source, idx) => {
         const nextId = `graph-${++nextGraphExprIdRef.current}`;
         lastAddedId = nextId;
+        const clonedOps = cloneLeadingOps(preset.leadingOpsByRow?.[idx]);
+        const tMin = preset.tMinByRow?.[idx];
+        const tMax = preset.tMaxByRow?.[idx];
+        const steps = preset.stepsByRow?.[idx];
         return {
           id: nextId,
           source,
@@ -6071,6 +6099,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               (startColorIdx + idx) % EQUATION_COLOR_PALETTE.length
             ],
           origin: [0, 0] as [number, number],
+          ...(tMin !== undefined ? { tMin } : {}),
+          ...(tMax !== undefined ? { tMax } : {}),
+          ...(steps !== undefined ? { steps } : {}),
+          ...(clonedOps !== undefined ? { leadingOps: clonedOps } : {}),
         };
       });
 
@@ -6085,28 +6117,29 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     const effectiveParams = paramOverrides ?? preset.defaultParams;
     if (effectiveParams && Object.keys(effectiveParams).length > 0) {
-      const presetCompiled = compileGraphList(
-        preset.expressions.map((source, idx) => ({
-          id: `preset-${idx}`,
-          source,
-        }))
-      );
+      const presetRows = preset.expressions.map((source, idx) => ({
+        id: `preset-${idx}`,
+        source,
+        visible: true,
+        tMin: preset.tMinByRow?.[idx],
+        tMax: preset.tMaxByRow?.[idx],
+        leadingOps: cloneLeadingOps(preset.leadingOpsByRow?.[idx]),
+      }));
+      const presetCompiled = compileGraphList(presetRows);
       setMathParameters((prev) => {
         const discovered = new Set<string>(compiledViewProjRef.current.symbols);
         for (const c of compiledEquationsRef.current.values()) {
           for (const s of c.symbols) discovered.add(s);
         }
         for (const expr of graphExpressionsRef.current) {
-          if (!expr.visible) continue;
-          const comp = compiledGraphExpressionsRef.current.get(expr.id);
-          if (comp && comp.error === null) {
-            for (const s of comp.symbols) discovered.add(s);
-          }
+          collectGraphRowFreeSymbols(
+            expr,
+            compiledGraphExpressionsRef.current.get(expr.id),
+            discovered
+          );
         }
-        for (const comp of presetCompiled.values()) {
-          if (comp.error === null) {
-            for (const s of comp.symbols) discovered.add(s);
-          }
+        for (const row of presetRows) {
+          collectGraphRowFreeSymbols(row, presetCompiled.get(row.id), discovered);
         }
         for (const key of Object.keys(effectiveParams)) {
           discovered.add(key);
@@ -6137,11 +6170,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const color = EQUATION_COLOR_PALETTE[prev.length % EQUATION_COLOR_PALETTE.length];
       const ox = source.origin?.[0] ?? 0;
       const oy = source.origin?.[1] ?? 0;
+      const clonedOps = cloneLeadingOps(source.leadingOps);
       const copy: GraphExpression = {
         ...source,
         id: nextId,
         color,
         origin: [Math.min(14, Math.max(-14, ox + 0.5)), oy],
+        ...(clonedOps !== undefined ? { leadingOps: clonedOps } : { leadingOps: undefined }),
       };
       const next = [...prev, copy];
       graphExpressionsRef.current = next;

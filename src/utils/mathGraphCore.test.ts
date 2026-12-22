@@ -764,10 +764,16 @@ test('predefined graph expression presets compile cleanly with valid default par
     assert.ok(preset.expressions.length > 0);
 
     const compiled = compileGraphList(
-      preset.expressions.map((source, idx) => ({
-        id: `${preset.id}-${idx}`,
-        source,
-      }))
+      preset.expressions.map((source, idx) => {
+        const ops = preset.leadingOpsByRow?.[idx];
+        return {
+          id: `${preset.id}-${idx}`,
+          source,
+          tMin: preset.tMinByRow?.[idx],
+          tMax: preset.tMaxByRow?.[idx],
+          leadingOps: ops ? [...ops] : undefined,
+        };
+      })
     );
 
     const allSymbols = new Set<string>();
@@ -1488,6 +1494,8 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
       './tuples.ts',
       './geometry',
       './geometry.ts',
+      './leadingOperators',
+      './leadingOperators.ts',
     ]),
     'functions.ts': new Set(['mathjs']),
     'definitions.ts': new Set(['mathjs']),
@@ -1499,8 +1507,37 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
       './graphCore.ts',
     ]),
     'implicit.ts': new Set(['./graphCore', './graphCore.ts']),
-    'presets.ts': new Set([]),
+    'presets.ts': new Set([
+      './leadingOperators',
+      './leadingOperators.ts',
+      './mactutorPresets',
+      './mactutorPresets.ts',
+    ]),
+    'mactutorPresets.ts': new Set(['./presets', './presets.ts']),
     'rewrite.ts': new Set([]),
+    'algebra.ts': new Set([]),
+    'leadingOperators.ts': new Set([]),
+    'branchGradient.ts': new Set([]),
+    'unionBranches.ts': new Set([
+      './definitions',
+      './definitions.ts',
+      './graphCore',
+      './graphCore.ts',
+      './leadingOperators',
+      './leadingOperators.ts',
+    ]),
+    'leadingChain.ts': new Set([
+      './algebra',
+      './algebra.ts',
+      './definitions',
+      './definitions.ts',
+      './graphCore',
+      './graphCore.ts',
+      './leadingOperators',
+      './leadingOperators.ts',
+      './unionBranches',
+      './unionBranches.ts',
+    ]),
     'tuples.ts': new Set([
       'mathjs',
       './definitions',

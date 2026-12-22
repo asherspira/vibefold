@@ -34,7 +34,13 @@ import {
   type ParametricCompileHelpers,
   type SplitTupleResult,
 } from './parametric.ts';
-import { rewriteGraphSyntax, SUM_PROD_ITERATION_CAP, SUM_PROD_SAMPLE_BUDGET } from './rewrite.ts';
+import {
+  expandImplicitMultiplication,
+  rewriteGraphSyntax,
+  SUM_PROD_ITERATION_CAP,
+  SUM_PROD_SAMPLE_BUDGET,
+  type ImplicitMulOptions,
+} from './rewrite.ts';
 import {
   compilePointList,
   isCompiledPointList,
@@ -49,10 +55,15 @@ import {
   parseGeometrySource,
   type CompiledGeometry,
 } from './geometry.ts';
+import {
+  getLeadingOpBoundVars,
+  type LeadingOperator,
+} from './leadingOperators.ts';
 
-export type { GraphDefinition, GraphScope, CompiledParametric };
+export type { GraphDefinition, GraphScope, ResolvedDefinitions, CompiledParametric };
 export type { CompiledPointList, DragTarget, SplitTupleListResult };
 export type { CompiledGeometry };
+export type { LeadingOperator };
 export {
   DEFAULT_PARAMETRIC_T_MIN,
   DEFAULT_PARAMETRIC_T_MAX,
@@ -185,6 +196,8 @@ export interface GraphExpression {
   steps?: number | 'auto';
   /** Per-row key-point dots; default true for explicit rows. */
   showKeyPoints?: boolean;
+  /** Optional prefix chain of leading operators (outermost first). Omitted or [] = plot as-is. */
+  leadingOps?: LeadingOperator[];
 }
 
 export type StepsKind = 'parametric' | 'polar' | 'polyline-family';
@@ -236,6 +249,8 @@ export interface CompiledGraphExpr {
   evaluate(vars: Readonly<Record<string, number>>): number;
   /** Optional symbolic slope for explicit rows, used by key-point extrema. */
   evaluateSlope?(vars: Readonly<Record<string, number>>): number;
+  /** Sheet-wide resolved definitions (unmasked), used by leading-operator bound expressions. */
+  resolvedDefinitions?: ResolvedDefinitions;
 }
 
 export interface MathEvaluator {
@@ -292,6 +307,47 @@ const UNSUPPORTED_NODE_TYPES = new Set<string>([
 ]);
 
 const graphMathRecord = graphMath as unknown as Record<string, unknown>;
+
+const SYNTAX_KEYWORDS = new Set<string>([
+  'sum',
+  'prod',
+  'diff',
+  'diff0',
+  'diff1',
+  'diff2',
+  'diff3',
+  'diff4',
+  'diff5',
+  '__gsum',
+  '__gprod',
+  '__gdiff',
+  'theta',
+]);
+
+type ParseImplicitMulContext = Omit<
+  ImplicitMulOptions,
+  'isBuiltinIdentifier' | 'isBuiltinFunction'
+>;
+
+function isBuiltinFunctionName(name: string): boolean {
+  if (name.length < 2) return false;
+  if (SYNTAX_KEYWORDS.has(name)) return true;
+  if (
+    Object.prototype.hasOwnProperty.call(GRAPH_FUNCTIONS, name) &&
+    typeof GRAPH_FUNCTIONS[name] === 'function'
+  ) {
+    return true;
+  }
+  return typeof graphMathRecord[name] === 'function';
+}
+
+function isBuiltinIdentifier(name: string): boolean {
+  if (RESERVED_SYMBOLS.has(name)) return true;
+  if (SYNTAX_KEYWORDS.has(name)) return true;
+  if (Object.prototype.hasOwnProperty.call(GRAPH_FUNCTIONS, name)) return true;
+  const val = graphMathRecord[name];
+  return typeof val === 'function' || typeof val === 'number';
+}
 
 function isReservedDefinitionName(name: string): boolean {
   if (RESERVED_SYMBOLS.has(name)) return true;
@@ -616,7 +672,7 @@ function rewritePiecewiseBraces(src: string): { text: string; error: string | nu
   return { text: out, error: null };
 }
 
-const INDEX_RESERVED = new Set<string>([
+export const INDEX_RESERVED = new Set<string>([
   'x',
   'y',
   'pi',
@@ -936,8 +992,11 @@ function findIndexedCompileError(ast: MathNode): string | null {
   return null;
 }
 
-function parseAndLower(src: string): { ast: MathNode | null; error: string | null } {
-  const parsed = parseWithPiecewise(src);
+function parseAndLower(
+  src: string,
+  mulCtx?: ParseImplicitMulContext
+): { ast: MathNode | null; error: string | null } {
+  const parsed = parseWithPiecewise(src, mulCtx);
   if (parsed.error !== null || !parsed.ast) return parsed;
   const lowered = lowerDiffAst(parsed.ast);
   if (lowered.error !== null || !lowered.ast) {
@@ -950,7 +1009,10 @@ function parseAndLower(src: string): { ast: MathNode | null; error: string | nul
   return { ast: lowered.ast, error: null };
 }
 
-function parseWithPiecewise(src: string): { ast: MathNode | null; error: string | null } {
+function parseWithPiecewise(
+  src: string,
+  mulCtx?: ParseImplicitMulContext
+): { ast: MathNode | null; error: string | null } {
   const syntax = rewriteGraphSyntax(src);
   if (syntax.error !== null) {
     return { ast: null, error: syntax.error };
@@ -959,8 +1021,13 @@ function parseWithPiecewise(src: string): { ast: MathNode | null; error: string 
   if (rewritten.error !== null) {
     return { ast: null, error: rewritten.error };
   }
+  const expandedText = expandImplicitMultiplication(rewritten.text, {
+    ...mulCtx,
+    isBuiltinIdentifier,
+    isBuiltinFunction: isBuiltinFunctionName,
+  });
   try {
-    const parsed = graphMath.parse(rewritten.text);
+    const parsed = graphMath.parse(expandedText);
     const indexedError = findIndexedCompileError(parsed);
     if (indexedError !== null) {
       return { ast: null, error: indexedError };
@@ -1291,11 +1358,17 @@ interface DefinitionBodyInfo {
 function collectDefinitionBodyInfo(
   candidates: readonly DefinitionCandidate[]
 ): Map<string, DefinitionBodyInfo> {
+  const candidateNames = new Set<string>(candidates.map((c) => c.name));
   const bodies = new Map<string, DefinitionBodyInfo>();
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i];
     if (bodies.has(candidate.name)) continue;
-    const parsed = parseWithPiecewise(candidate.body);
+    const parsed = parseWithPiecewise(candidate.body, {
+      boundVars: candidate.params.length > 0 ? new Set(candidate.params) : undefined,
+      definedNames: candidateNames,
+      allowCoords: true,
+      allowCurveParams: false,
+    });
     if (parsed.error !== null || !parsed.ast) continue;
     const info = inspectAst(parsed.ast);
     if (info.unsupported) continue;
@@ -1411,6 +1484,7 @@ interface PreclassifiedRow {
   source: string;
   tMin?: string;
   tMax?: string;
+  leadingOps?: readonly LeadingOperator[];
   rel: ParsedRelation;
   isDefinitionRow: boolean;
   isPolarRow?: boolean;
@@ -1420,13 +1494,185 @@ interface PreclassifiedRow {
   headerError?: string;
 }
 
+/**
+ * Masks sheet-level constant/function definitions shadowed by a row's leading
+ * operator bound index variables so row-local bindings take precedence (§1.3).
+ */
+function maskResolvedDefinitions(
+  base: ResolvedDefinitions,
+  boundVars: ReadonlySet<string>
+): ResolvedDefinitions {
+  if (boundVars.size === 0) return base;
+  const maskedDefinedNames = new Set<string>();
+  base.definedNames.forEach((name) => {
+    if (!boundVars.has(name)) maskedDefinedNames.add(name);
+  });
+  const maskedFailedNames = new Set<string>();
+  base.failedNames.forEach((name) => {
+    if (!boundVars.has(name)) maskedFailedNames.add(name);
+  });
+  const maskedExpandedByName = new Map<string, readonly string[]>();
+  base.expandedSymbolsByName.forEach((syms, name) => {
+    if (!boundVars.has(name)) maskedExpandedByName.set(name, syms);
+  });
+  return {
+    ...base,
+    definedNames: maskedDefinedNames,
+    failedNames: maskedFailedNames,
+    expandedSymbolsByName: maskedExpandedByName,
+    applyLiveScope(vars, target) {
+      base.applyLiveScope(vars, target);
+      boundVars.forEach((bv) => {
+        const val = vars[bv];
+        target[bv] = typeof val === 'number' ? val : 0;
+      });
+    },
+  };
+}
+
+export interface CompiledScalarExpr {
+  symbols: readonly string[];
+  error: string | null;
+  evaluate(vars: Readonly<Record<string, number>>): number;
+}
+
+/**
+ * Compiles a scalar bound expression (e.g. union `from`, `to`, `step`) using the
+ * same math parser, constants, functions, and optional resolved sheet definitions
+ * as parametric `tMin`/`tMax`.
+ */
+export function compileScalarGraphExpression(
+  source: string,
+  opts?: {
+    forbiddenVars?: readonly string[];
+    resolvedDefs?: ResolvedDefinitions;
+  }
+): CompiledScalarExpr {
+  const trimmed = source.trim();
+  if (!trimmed) {
+    return { symbols: [], error: 'Expression is empty', evaluate: () => NaN };
+  }
+
+  const parsed = parseAndLower(trimmed, {
+    definedNames: opts?.resolvedDefs?.definedNames,
+    allowCoords: false,
+    allowCurveParams: false,
+  });
+  if (parsed.error !== null || !parsed.ast) {
+    return {
+      symbols: [],
+      error: parsed.error ?? 'Invalid expression',
+      evaluate: () => NaN,
+    };
+  }
+
+  const ast = parsed.ast;
+  const info = inspectAst(ast);
+  if (info.unsupported) {
+    return { symbols: [], error: 'Unsupported expression form', evaluate: () => NaN };
+  }
+
+  const forbidden = new Set<string>(opts?.forbiddenVars ?? ['x', 'y']);
+  if ((forbidden.has('x') && info.usesX) || (forbidden.has('y') && info.usesY)) {
+    return { symbols: [], error: 'Cannot reference x or y', evaluate: () => NaN };
+  }
+  for (let i = 0; i < info.symbols.length; i++) {
+    if (forbidden.has(info.symbols[i])) {
+      return {
+        symbols: [],
+        error: `Cannot reference '${info.symbols[i]}'`,
+        evaluate: () => NaN,
+      };
+    }
+  }
+
+  const resolvedDefs = opts?.resolvedDefs;
+  if (
+    resolvedDefs &&
+    (forbidden.has('x') || forbidden.has('y')) &&
+    expressionLeaksOuterXY(info, resolvedDefs)
+  ) {
+    return { symbols: [], error: 'Cannot reference x or y', evaluate: () => NaN };
+  }
+
+  let symbols: string[];
+  if (resolvedDefs) {
+    const symRes = resolveRowSymbols(info.symbols, info.calledFunctions, resolvedDefs);
+    if (symRes.unavailableName !== null) {
+      return {
+        symbols: [],
+        error: `'${symRes.unavailableName}' is not available`,
+        evaluate: () => NaN,
+      };
+    }
+    symbols = symRes.symbols;
+  } else {
+    symbols = [...info.symbols];
+  }
+
+  const arityErr = findCallArityError(ast, resolvedDefs?.paramCountByName ?? new Map());
+  if (arityErr !== null) {
+    return { symbols: [], error: arityErr, evaluate: () => NaN };
+  }
+
+  const probeVars: Record<string, number> = {};
+  const probeScope: Record<string, unknown> = { ...BUILTIN_CONSTANTS };
+  for (let i = 0; i < symbols.length; i++) {
+    probeVars[symbols[i]] = 1;
+    probeScope[symbols[i]] = 1;
+  }
+  if (resolvedDefs) {
+    resolvedDefs.setActiveVars(probeVars);
+    resolvedDefs.applyLiveScope(probeVars, probeScope);
+  }
+
+  const { compiled, error } = compileAndProbe(ast, probeScope);
+  if (error !== null || !compiled) {
+    return { symbols: [], error: error ?? 'Invalid expression', evaluate: () => NaN };
+  }
+
+  const evalScope: Record<string, unknown> = { ...BUILTIN_CONSTANTS };
+  for (let i = 0; i < symbols.length; i++) evalScope[symbols[i]] = 0;
+  if (resolvedDefs) {
+    resolvedDefs.applyLiveScope({}, evalScope);
+  }
+
+  return {
+    symbols,
+    error: null,
+    evaluate(vars: Readonly<Record<string, number>>): number {
+      beginSampleEval();
+      if (resolvedDefs) resolvedDefs.setActiveVars(vars);
+      for (let i = 0; i < symbols.length; i++) {
+        const name = symbols[i];
+        const val = vars[name];
+        evalScope[name] = typeof val === 'number' ? val : 0;
+      }
+      if (resolvedDefs) resolvedDefs.applyLiveScope(vars, evalScope);
+      try {
+        return coerceRealNumber(compiled.evaluate(evalScope));
+      } catch {
+        return NaN;
+      }
+    },
+  };
+}
+
 function tupleListDependsOnCurveParam(
   tuples: readonly { xExpr: string; yExpr: string }[],
-  bodies: ReadonlyMap<string, DefinitionBodyInfo>
+  bodies: ReadonlyMap<string, DefinitionBodyInfo>,
+  boundVars?: ReadonlySet<string>,
+  definedNames?: ReadonlySet<string>
 ): boolean {
+  const mulCtx: ParseImplicitMulContext = {
+    boundVars,
+    definedNames,
+    allowCoords: true,
+    allowCurveParams: true,
+  };
   for (let i = 0; i < tuples.length; i++) {
-    const xParsed = parseWithPiecewise(tuples[i].xExpr);
-    const yParsed = parseWithPiecewise(tuples[i].yExpr);
+    const xParsed = parseWithPiecewise(tuples[i].xExpr, mulCtx);
+    const yParsed = parseWithPiecewise(tuples[i].yExpr, mulCtx);
     if (xParsed.ast && rhsDependsOnCurveParam(inspectAst(xParsed.ast), bodies)) return true;
     if (yParsed.ast && rhsDependsOnCurveParam(inspectAst(yParsed.ast), bodies)) return true;
   }
@@ -1481,7 +1727,7 @@ function attachSlope(
  * are visible to both earlier and later rows, including parametric and polar curves.
  */
 export function compileGraphList(
-  rows: readonly Pick<GraphExpression, 'id' | 'source' | 'tMin' | 'tMax'>[]
+  rows: readonly Pick<GraphExpression, 'id' | 'source' | 'tMin' | 'tMax' | 'leadingOps'>[]
 ): Map<string, CompiledGraphExpr> {
   const result = new Map<string, CompiledGraphExpr>();
   if (rows.length === 0) return result;
@@ -1499,6 +1745,7 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
         isDefinitionRow: false,
         isGeometryRow: true,
@@ -1513,6 +1760,7 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
         isDefinitionRow: false,
         tupleList,
@@ -1527,6 +1775,7 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel: { op: '=', lhs: null, rhs: row.source.trim(), error: null },
         isDefinitionRow: false,
         parametricTuple: tuple,
@@ -1542,19 +1791,37 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel,
         isDefinitionRow: false,
       });
       continue;
     }
 
-    const header = detectDefinitionHeader(rel.lhs);
+    const rowBoundVars = new Set<string>(getLeadingOpBoundVars(row.leadingOps));
+    const lhsIsPureCoordProduct =
+      rel.lhs.length >= 2 && /^[xy]+$/.test(rel.lhs);
+    const lhsSplitsWithBoundVar =
+      rowBoundVars.size > 0 &&
+      expandImplicitMultiplication(rel.lhs, {
+        boundVars: rowBoundVars,
+        allowCoords: true,
+        allowCurveParams: false,
+        isBuiltinIdentifier,
+        isBuiltinFunction: isBuiltinFunctionName,
+      }) !== rel.lhs;
+
+    const header =
+      lhsIsPureCoordProduct || lhsSplitsWithBoundVar
+        ? null
+        : detectDefinitionHeader(rel.lhs);
     if (header === null) {
       preclassified.push({
         id: row.id,
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel,
         isDefinitionRow: false,
       });
@@ -1567,6 +1834,7 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel,
         isDefinitionRow: true,
         headerError: header.error,
@@ -1587,6 +1855,7 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel,
         isDefinitionRow: true,
       });
@@ -1602,13 +1871,18 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel,
         isDefinitionRow: false,
       });
       continue;
     }
 
-    const rhsParsed = parseWithPiecewise(rel.rhs);
+    const rhsParsed = parseWithPiecewise(rel.rhs, {
+      boundVars: rowBoundVars.size > 0 ? rowBoundVars : undefined,
+      allowCoords: true,
+      allowCurveParams: header.name === 'r',
+    });
     if (rhsParsed.error === null && rhsParsed.ast) {
       const rhsInfo = inspectAst(rhsParsed.ast);
       if (header.name === 'r' && isPolarRhsInfo(rhsInfo)) {
@@ -1617,6 +1891,7 @@ export function compileGraphList(
           source: row.source,
           tMin: row.tMin,
           tMax: row.tMax,
+          leadingOps: row.leadingOps,
           rel,
           isDefinitionRow: false,
           isPolarRow: true,
@@ -1630,6 +1905,7 @@ export function compileGraphList(
           source: row.source,
           tMin: row.tMin,
           tMax: row.tMax,
+          leadingOps: row.leadingOps,
           rel,
           isDefinitionRow: false,
         });
@@ -1642,6 +1918,7 @@ export function compileGraphList(
         source: row.source,
         tMin: row.tMin,
         tMax: row.tMax,
+        leadingOps: row.leadingOps,
         rel,
         isDefinitionRow: false,
       });
@@ -1661,6 +1938,7 @@ export function compileGraphList(
       source: row.source,
       tMin: row.tMin,
       tMax: row.tMax,
+      leadingOps: row.leadingOps,
       rel,
       isDefinitionRow: true,
     });
@@ -1668,12 +1946,19 @@ export function compileGraphList(
 
   // Reclassify `r = ...` rows that depend on t/theta only through referenced definitions.
   const definitionBodies = collectDefinitionBodyInfo(defCandidates);
+  const candidateDefNames = new Set<string>(defCandidates.map((c) => c.name));
   for (let i = 0; i < preclassified.length; i++) {
     const item = preclassified[i];
     if (!item.isDefinitionRow || item.headerError || item.rel.lhs !== 'r' || item.rel.error !== null) {
       continue;
     }
-    const rhsParsed = parseWithPiecewise(item.rel.rhs);
+    const itemBoundVars = new Set<string>(getLeadingOpBoundVars(item.leadingOps));
+    const rhsParsed = parseWithPiecewise(item.rel.rhs, {
+      boundVars: itemBoundVars.size > 0 ? itemBoundVars : undefined,
+      definedNames: candidateDefNames,
+      allowCoords: true,
+      allowCurveParams: true,
+    });
     if (rhsParsed.error !== null || !rhsParsed.ast) continue;
     const rhsInfo = inspectAst(rhsParsed.ast);
     if (rhsInfo.unsupported) continue;
@@ -1690,6 +1975,7 @@ export function compileGraphList(
     }
   }
 
+  const finalDefCandidateNames = new Set<string>(defCandidates.map((c) => c.name));
   const userParamCounts = new Map<string, number>();
   for (let i = 0; i < defCandidates.length; i++) {
     const candidate = defCandidates[i];
@@ -1707,14 +1993,25 @@ export function compileGraphList(
   for (let i = 0; i < defCandidates.length; i++) {
     const candidate = defCandidates[i];
     if (activeDiffDefs.has(candidate.name)) continue;
-    const parsed = parseWithPiecewise(candidate.body);
+    const parsed = parseWithPiecewise(candidate.body, {
+      boundVars: candidate.params.length > 0 ? new Set(candidate.params) : undefined,
+      definedNames: finalDefCandidateNames,
+      allowCoords: true,
+      allowCurveParams: false,
+    });
     if (parsed.error !== null || !parsed.ast) continue;
     activeDiffDefs.set(candidate.name, { params: candidate.params, ast: parsed.ast });
   }
 
   // Phase 2: Resolve all definitions in topological order
   const resolvedDefs = resolveDefinitions(defCandidates, {
-    parseExpr: parseAndLower,
+    parseExpr: (src, params) =>
+      parseAndLower(src, {
+        boundVars: params && params.length > 0 ? new Set(params) : undefined,
+        definedNames: finalDefCandidateNames,
+        allowCoords: true,
+        allowCurveParams: false,
+      }),
     inspectAst,
     isReservedName: isReservedDefinitionName,
     builtinConstants: BUILTIN_CONSTANTS,
@@ -1723,8 +2020,7 @@ export function compileGraphList(
     validateAst,
   });
 
-  const parametricHelpers: ParametricCompileHelpers = {
-    parseExpr: parseAndLower,
+  const baseParametricHelpers: Omit<ParametricCompileHelpers, 'parseExpr'> = {
     inspectAst,
     compileAndProbe,
     resolveRowSymbols,
@@ -1739,87 +2035,117 @@ export function compileGraphList(
     const item = preclassified[i];
     const { id, rel, isDefinitionRow, headerError } = item;
 
+    const boundVars = new Set<string>(
+      isDefinitionRow ? [] : getLeadingOpBoundVars(item.leadingOps)
+    );
+    const rowDefs =
+      boundVars.size > 0 ? maskResolvedDefinitions(resolvedDefs, boundVars) : resolvedDefs;
+    const rowBoundOpt = boundVars.size > 0 ? boundVars : undefined;
+    const rowParametricHelpers: ParametricCompileHelpers = {
+      ...baseParametricHelpers,
+      parseExpr: (src, opts) =>
+        parseAndLower(src, {
+          boundVars: rowBoundOpt,
+          definedNames: rowDefs.definedNames,
+          allowCoords: opts?.allowCoords ?? true,
+          allowCurveParams: opts?.allowCurveParams ?? true,
+        }),
+      expressionLeaksOuterXY:
+        boundVars.size > 0
+          ? (info) => expressionLeaksOuterXY(info, rowDefs)
+          : baseParametricHelpers.expressionLeaksOuterXY,
+    };
+
     if (item.isGeometryRow) {
-      result.set(
-        id,
-        compileGeometryRow(
-          item.source,
-          item.tMin,
-          item.tMax,
-          resolvedDefs,
-          parametricHelpers,
-          (info) => rhsDependsOnCurveParam(info, definitionBodies),
-          prepareParametricRange
-        )
+      const compiledGeo = compileGeometryRow(
+        item.source,
+        item.tMin,
+        item.tMax,
+        rowDefs,
+        rowParametricHelpers,
+        (info) => rhsDependsOnCurveParam(info, definitionBodies),
+        prepareParametricRange
       );
+      compiledGeo.resolvedDefinitions = resolvedDefs;
+      result.set(id, compiledGeo);
       continue;
     }
 
     if (item.tupleList?.matched) {
       if (item.tupleList.error !== null) {
-        result.set(id, makeErrorExpr(item.tupleList.error, null));
+        const errExpr = makeErrorExpr(item.tupleList.error, null);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
       const tuples = item.tupleList.tuples;
-      const dependsOnParam = tupleListDependsOnCurveParam(tuples, definitionBodies);
+      const dependsOnParam = tupleListDependsOnCurveParam(
+        tuples,
+        definitionBodies,
+        rowBoundOpt,
+        rowDefs.definedNames
+      );
       if (tuples.length === 1 && dependsOnParam) {
-        result.set(
-          id,
-          compileParametricTuple(
-            tuples[0].xExpr,
-            tuples[0].yExpr,
-            item.tMin,
-            item.tMax,
-            resolvedDefs,
-            parametricHelpers
-          )
+        const compiledParam = compileParametricTuple(
+          tuples[0].xExpr,
+          tuples[0].yExpr,
+          item.tMin,
+          item.tMax,
+          rowDefs,
+          rowParametricHelpers
         );
+        compiledParam.resolvedDefinitions = resolvedDefs;
+        result.set(id, compiledParam);
         continue;
       }
       const kind =
         tuples.length === 1 ? 'point' : dependsOnParam ? 'polyline-family' : 'polyline';
-      result.set(
-        id,
-        compilePointList(
-          tuples,
-          kind,
-          item.tMin,
-          item.tMax,
-          resolvedDefs,
-          parametricHelpers,
-          prepareParametricRange
-        )
+      const compiledPts = compilePointList(
+        tuples,
+        kind,
+        item.tMin,
+        item.tMax,
+        rowDefs,
+        rowParametricHelpers,
+        prepareParametricRange
       );
+      compiledPts.resolvedDefinitions = resolvedDefs;
+      result.set(id, compiledPts);
       continue;
     }
 
     if (item.parametricTuple?.matched) {
       if (item.parametricTuple.error !== null) {
-        result.set(id, makeErrorExpr(item.parametricTuple.error, null));
+        const errExpr = makeErrorExpr(item.parametricTuple.error, null);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
-      result.set(
-        id,
-        compileParametricTuple(
-          item.parametricTuple.xExpr,
-          item.parametricTuple.yExpr,
-          item.tMin,
-          item.tMax,
-          resolvedDefs,
-          parametricHelpers
-        )
+      const compiledParam = compileParametricTuple(
+        item.parametricTuple.xExpr,
+        item.parametricTuple.yExpr,
+        item.tMin,
+        item.tMax,
+        rowDefs,
+        rowParametricHelpers
       );
+      compiledParam.resolvedDefinitions = resolvedDefs;
+      result.set(id, compiledParam);
       continue;
     }
 
     if (isDefinitionRow) {
       if (headerError) {
-        result.set(id, makeErrorExpr(headerError, null));
+        const errExpr = makeErrorExpr(headerError, null);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
       const defErr = resolvedDefs.errorsByRowId.get(id) ?? null;
       if (defErr !== null) {
-        result.set(id, makeErrorExpr(defErr, null));
+        const errExpr = makeErrorExpr(defErr, null);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
       const defSyms = resolvedDefs.expandedSymbolsByRowId.get(id) ?? [];
@@ -1828,64 +2154,80 @@ export function compileGraphList(
         op: '=',
         symbols: defSyms,
         error: null,
+        resolvedDefinitions: resolvedDefs,
         evaluate: () => NaN,
       });
       continue;
     }
 
     if (rel.error !== null || rel.op === null) {
-      result.set(id, makeErrorExpr(rel.error));
+      const errExpr = makeErrorExpr(rel.error);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
 
-    const rhsParsed = parseAndLower(rel.rhs);
+    const rowMulCtx: ParseImplicitMulContext = {
+      boundVars: rowBoundOpt,
+      definedNames: rowDefs.definedNames,
+      allowCoords: true,
+      allowCurveParams: item.isPolarRow === true,
+    };
+    const rhsParsed = parseAndLower(rel.rhs, rowMulCtx);
     if (rhsParsed.error !== null || !rhsParsed.ast) {
-      result.set(id, makeErrorExpr(rhsParsed.error));
+      const errExpr = makeErrorExpr(rhsParsed.error);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
     const rhsAst = rhsParsed.ast;
     const rhsInfo = inspectAst(rhsAst);
     if (rhsInfo.unsupported) {
-      result.set(id, makeErrorExpr('Unsupported expression form'));
+      const errExpr = makeErrorExpr('Unsupported expression form');
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
 
     if (item.isPolarRow) {
-      result.set(
-        id,
-        compilePolarRow(
-          rhsAst,
-          rhsInfo,
-          item.tMin,
-          item.tMax,
-          resolvedDefs,
-          parametricHelpers
-        )
+      const compiledPolar = compilePolarRow(
+        rhsAst,
+        rhsInfo,
+        item.tMin,
+        item.tMax,
+        rowDefs,
+        rowParametricHelpers
       );
+      compiledPolar.resolvedDefinitions = resolvedDefs;
+      result.set(id, compiledPolar);
       continue;
     }
 
     // Bare expression (no top-level relational operator): explicit-y f(x)
     if (rel.lhs === null) {
       if (rhsInfo.usesY) {
-        result.set(id, makeErrorExpr('Use = or an inequality for expressions with y'));
+        const errExpr = makeErrorExpr('Use = or an inequality for expressions with y');
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
 
       const symRes = resolveRowSymbols(
         rhsInfo.symbols,
         rhsInfo.calledFunctions,
-        resolvedDefs
+        rowDefs
       );
       if (symRes.unavailableName !== null) {
-        result.set(id, makeErrorExpr(`'${symRes.unavailableName}' is not available`));
+        const errExpr = makeErrorExpr(`'${symRes.unavailableName}' is not available`);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
       const symbols = symRes.symbols;
 
       const probeVars: Record<string, number> = { x: 1, y: 1 };
       for (let k = 0; k < symbols.length; k++) probeVars[symbols[k]] = 1;
-      resolvedDefs.setActiveVars(probeVars);
+      rowDefs.setActiveVars(probeVars);
 
       const probeScope: Record<string, unknown> = {
         ...BUILTIN_CONSTANTS,
@@ -1893,17 +2235,21 @@ export function compileGraphList(
         y: 1,
       };
       for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
-      resolvedDefs.applyLiveScope(probeVars, probeScope);
+      rowDefs.applyLiveScope(probeVars, probeScope);
 
       const arityError = validateAst(rhsAst);
       if (arityError !== null) {
-        result.set(id, makeErrorExpr(arityError));
+        const errExpr = makeErrorExpr(arityError);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
 
       const { compiled, error } = compileAndProbe(rhsAst, probeScope);
       if (error !== null || !compiled) {
-        result.set(id, makeErrorExpr(error));
+        const errExpr = makeErrorExpr(error);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
 
@@ -1913,16 +2259,17 @@ export function compileGraphList(
         y: NaN,
       };
       for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
-      resolvedDefs.applyLiveScope({}, evalScope);
+      rowDefs.applyLiveScope({}, evalScope);
 
       result.set(id, {
         kind: 'explicit-y',
         op: '=',
         symbols,
         error: null,
+        resolvedDefinitions: resolvedDefs,
         evaluate(vars: Readonly<Record<string, number>>): number {
           beginSampleEval();
-          resolvedDefs.setActiveVars(vars);
+          rowDefs.setActiveVars(vars);
           evalScope.x = vars.x ?? NaN;
           evalScope.y = vars.y ?? NaN;
           for (let k = 0; k < symbols.length; k++) {
@@ -1930,7 +2277,7 @@ export function compileGraphList(
             const val = vars[name];
             evalScope[name] = typeof val === 'number' ? val : 0;
           }
-          resolvedDefs.applyLiveScope(vars, evalScope);
+          rowDefs.applyLiveScope(vars, evalScope);
           try {
             return coerceRealNumber(compiled.evaluate(evalScope));
           } catch {
@@ -1939,20 +2286,24 @@ export function compileGraphList(
         },
       });
       const bareCompiled = result.get(id)!;
-      attachSlope(bareCompiled, rhsAst, 'x', symbols, resolvedDefs);
+      attachSlope(bareCompiled, rhsAst, 'x', symbols, rowDefs);
       continue;
     }
 
     // Two-sided relation: parse and inspect LHS as well
-    const lhsParsed = parseAndLower(rel.lhs);
+    const lhsParsed = parseAndLower(rel.lhs, rowMulCtx);
     if (lhsParsed.error !== null || !lhsParsed.ast) {
-      result.set(id, makeErrorExpr(lhsParsed.error));
+      const errExpr = makeErrorExpr(lhsParsed.error);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
     const lhsAst = lhsParsed.ast;
     const lhsInfo = inspectAst(lhsAst);
     if (lhsInfo.unsupported) {
-      result.set(id, makeErrorExpr('Unsupported expression form'));
+      const errExpr = makeErrorExpr('Unsupported expression form');
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
 
@@ -1964,17 +2315,19 @@ export function compileGraphList(
       const symRes = resolveRowSymbols(
         rhsInfo.symbols,
         rhsInfo.calledFunctions,
-        resolvedDefs
+        rowDefs
       );
       if (symRes.unavailableName !== null) {
-        result.set(id, makeErrorExpr(`'${symRes.unavailableName}' is not available`));
+        const errExpr = makeErrorExpr(`'${symRes.unavailableName}' is not available`);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
       const symbols = symRes.symbols;
 
       const probeVars: Record<string, number> = { x: 1, y: 1 };
       for (let k = 0; k < symbols.length; k++) probeVars[symbols[k]] = 1;
-      resolvedDefs.setActiveVars(probeVars);
+      rowDefs.setActiveVars(probeVars);
 
       const probeScope: Record<string, unknown> = {
         ...BUILTIN_CONSTANTS,
@@ -1982,17 +2335,21 @@ export function compileGraphList(
         y: 1,
       };
       for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
-      resolvedDefs.applyLiveScope(probeVars, probeScope);
+      rowDefs.applyLiveScope(probeVars, probeScope);
 
       const arityError = validateAst(rhsAst);
       if (arityError !== null) {
-        result.set(id, makeErrorExpr(arityError));
+        const errExpr = makeErrorExpr(arityError);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
 
       const { compiled, error } = compileAndProbe(rhsAst, probeScope);
       if (error !== null || !compiled) {
-        result.set(id, makeErrorExpr(error));
+        const errExpr = makeErrorExpr(error);
+        errExpr.resolvedDefinitions = resolvedDefs;
+        result.set(id, errExpr);
         continue;
       }
 
@@ -2002,7 +2359,7 @@ export function compileGraphList(
         y: NaN,
       };
       for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
-      resolvedDefs.applyLiveScope({}, evalScope);
+      rowDefs.applyLiveScope({}, evalScope);
 
       const kind: GraphPlotKind = isExplicitY ? 'explicit-y' : 'explicit-x';
       result.set(id, {
@@ -2010,9 +2367,10 @@ export function compileGraphList(
         op: '=',
         symbols,
         error: null,
+        resolvedDefinitions: resolvedDefs,
         evaluate(vars: Readonly<Record<string, number>>): number {
           beginSampleEval();
-          resolvedDefs.setActiveVars(vars);
+          rowDefs.setActiveVars(vars);
           evalScope.x = vars.x ?? NaN;
           evalScope.y = vars.y ?? NaN;
           for (let k = 0; k < symbols.length; k++) {
@@ -2020,7 +2378,7 @@ export function compileGraphList(
             const val = vars[name];
             evalScope[name] = typeof val === 'number' ? val : 0;
           }
-          resolvedDefs.applyLiveScope(vars, evalScope);
+          rowDefs.applyLiveScope(vars, evalScope);
           try {
             return coerceRealNumber(compiled.evaluate(evalScope));
           } catch {
@@ -2028,7 +2386,7 @@ export function compileGraphList(
           }
         },
       });
-      attachSlope(result.get(id)!, rhsAst, isExplicitY ? 'x' : 'y', symbols, resolvedDefs);
+      attachSlope(result.get(id)!, rhsAst, isExplicitY ? 'x' : 'y', symbols, rowDefs);
       continue;
     }
 
@@ -2038,16 +2396,18 @@ export function compileGraphList(
     const mergedCalledFns = Array.from(
       new Set<string>([...lhsInfo.calledFunctions, ...rhsInfo.calledFunctions])
     );
-    const symRes = resolveRowSymbols(mergedRawSyms, mergedCalledFns, resolvedDefs);
+    const symRes = resolveRowSymbols(mergedRawSyms, mergedCalledFns, rowDefs);
     if (symRes.unavailableName !== null) {
-      result.set(id, makeErrorExpr(`'${symRes.unavailableName}' is not available`));
+      const errExpr = makeErrorExpr(`'${symRes.unavailableName}' is not available`);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
     const symbols = symRes.symbols;
 
     const probeVars: Record<string, number> = { x: 1, y: 1 };
     for (let k = 0; k < symbols.length; k++) probeVars[symbols[k]] = 1;
-    resolvedDefs.setActiveVars(probeVars);
+    rowDefs.setActiveVars(probeVars);
 
     const probeScope: Record<string, unknown> = {
       ...BUILTIN_CONSTANTS,
@@ -2055,27 +2415,35 @@ export function compileGraphList(
       y: 1,
     };
     for (let k = 0; k < symbols.length; k++) probeScope[symbols[k]] = 1;
-    resolvedDefs.applyLiveScope(probeVars, probeScope);
+    rowDefs.applyLiveScope(probeVars, probeScope);
 
     const lhsArityError = validateAst(lhsAst);
     if (lhsArityError !== null) {
-      result.set(id, makeErrorExpr(lhsArityError));
+      const errExpr = makeErrorExpr(lhsArityError);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
     const rhsArityError = validateAst(rhsAst);
     if (rhsArityError !== null) {
-      result.set(id, makeErrorExpr(rhsArityError));
+      const errExpr = makeErrorExpr(rhsArityError);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
 
     const lhsRes = compileAndProbe(lhsAst, probeScope);
     if (lhsRes.error !== null || !lhsRes.compiled) {
-      result.set(id, makeErrorExpr(lhsRes.error));
+      const errExpr = makeErrorExpr(lhsRes.error);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
     const rhsRes = compileAndProbe(rhsAst, probeScope);
     if (rhsRes.error !== null || !rhsRes.compiled) {
-      result.set(id, makeErrorExpr(rhsRes.error));
+      const errExpr = makeErrorExpr(rhsRes.error);
+      errExpr.resolvedDefinitions = resolvedDefs;
+      result.set(id, errExpr);
       continue;
     }
 
@@ -2088,7 +2456,7 @@ export function compileGraphList(
       y: NaN,
     };
     for (let k = 0; k < symbols.length; k++) evalScope[symbols[k]] = 0;
-    resolvedDefs.applyLiveScope({}, evalScope);
+    rowDefs.applyLiveScope({}, evalScope);
 
     const kind: GraphPlotKind = rel.op === '=' ? 'implicit' : 'inequality';
     const op = rel.op;
@@ -2097,9 +2465,10 @@ export function compileGraphList(
       op,
       symbols,
       error: null,
+      resolvedDefinitions: resolvedDefs,
       evaluate(vars: Readonly<Record<string, number>>): number {
         beginSampleEval();
-        resolvedDefs.setActiveVars(vars);
+        rowDefs.setActiveVars(vars);
         evalScope.x = vars.x ?? NaN;
         evalScope.y = vars.y ?? NaN;
         for (let k = 0; k < symbols.length; k++) {
@@ -2107,7 +2476,7 @@ export function compileGraphList(
           const val = vars[name];
           evalScope[name] = typeof val === 'number' ? val : 0;
         }
-        resolvedDefs.applyLiveScope(vars, evalScope);
+        rowDefs.applyLiveScope(vars, evalScope);
         try {
           const lv = coerceRealNumber(lhsCompiled.evaluate(evalScope));
           if (!Number.isFinite(lv)) return NaN;

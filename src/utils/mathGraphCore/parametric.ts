@@ -49,7 +49,10 @@ export interface ParametricAstInspection {
 }
 
 export interface ParametricCompileHelpers {
-  parseExpr: (src: string) => { ast: MathNode | null; error: string | null };
+  parseExpr: (
+    src: string,
+    opts?: { allowCoords?: boolean; allowCurveParams?: boolean }
+  ) => { ast: MathNode | null; error: string | null };
   inspectAst: (node: MathNode) => ParametricAstInspection;
   compileAndProbe: (
     ast: MathNode,
@@ -176,7 +179,7 @@ function parseAndInspectRangeBound(
   helpers: ParametricCompileHelpers
 ): { ast: MathNode | null; info: ParametricAstInspection | null; error: string | null } {
   const text = (rawText ?? '').trim() || fallbackText;
-  const parsed = helpers.parseExpr(text);
+  const parsed = helpers.parseExpr(text, { allowCoords: false, allowCurveParams: false });
   if (parsed.error !== null || !parsed.ast) {
     return { ast: null, info: null, error: `Invalid ${label}: ${parsed.error ?? 'syntax error'}` };
   }

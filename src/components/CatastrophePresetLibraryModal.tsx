@@ -14,14 +14,24 @@ import {
   type MatrixEquationPresetId,
 } from '../utils/catastropheEquations';
 import {
+  DEFAULT_FAMILY_STEPS,
   compileGraphList,
+  isCompiledGeometry,
   isCompiledParametric,
+  isCompiledPointList,
+  resolveSteps,
   sampleExplicitCurve,
   sampleParametricCurve,
   type GraphBounds,
   type GraphPlotKind,
 } from '../utils/mathGraphCore/graphCore';
 import { sampleImplicitField } from '../utils/mathGraphCore/implicit';
+import {
+  evaluateLeadingChain,
+  leafPlotSet,
+} from '../utils/mathGraphCore/leadingChain';
+import { formatLeadingOpsSummary } from '../utils/mathGraphCore/leadingOperators';
+import { resolveBranchColor } from '../utils/mathGraphCore/branchGradient';
 import {
   DEFAULT_GRAPH_PREVIEW_BOUNDS,
   type GraphExpressionPreset,
@@ -61,6 +71,14 @@ function formatPlotKindLabel(kind: GraphPlotKind | null): string {
       return 'Parametric curve';
     case 'polar':
       return 'Polar curve';
+    case 'point':
+      return 'Point';
+    case 'polyline':
+      return 'Polyline';
+    case 'polyline-family':
+      return 'Polyline family';
+    case 'geometry':
+      return 'Geometry';
     default:
       return 'Expression';
   }
@@ -164,17 +182,38 @@ function drawGraphPresetPreview(
   params: Readonly<Record<string, number>>
 ): void {
   const pb = preset.previewBounds ?? DEFAULT_GRAPH_PREVIEW_BOUNDS;
+  const rawSpanX = Math.max(pb.xMax - pb.xMin, 1e-6);
+  const rawSpanY = Math.max(pb.yMax - pb.yMin, 1e-6);
+  const canvasAspect = Math.max(w, 1) / Math.max(h, 1);
+  const boundsAspect = rawSpanX / rawSpanY;
+  const cx = 0.5 * (pb.xMin + pb.xMax);
+  const cy = 0.5 * (pb.yMin + pb.yMax);
+  let halfX = 0.5 * rawSpanX;
+  let halfY = 0.5 * rawSpanY;
+  if (boundsAspect < canvasAspect) {
+    halfX = halfY * canvasAspect;
+  } else if (boundsAspect > canvasAspect) {
+    halfY = halfX / canvasAspect;
+  }
   const bounds: GraphBounds = {
-    minX: pb.xMin,
-    maxX: pb.xMax,
-    minY: pb.yMin,
-    maxY: pb.yMax,
+    minX: cx - halfX,
+    maxX: cx + halfX,
+    minY: cy - halfY,
+    maxY: cy + halfY,
   };
 
   const { toSx, toSy } = drawPreviewGrid(ctx, w, h, bounds);
 
   const compiledMap = compileGraphList(
-    preset.expressions.map((source, idx) => ({ id: `p-${idx}`, source }))
+    preset.expressions.map((source, idx) => ({
+      id: `p-${idx}`,
+      source,
+      tMin: preset.tMinByRow?.[idx],
+      tMax: preset.tMaxByRow?.[idx],
+      leadingOps: preset.leadingOpsByRow?.[idx]
+        ? preset.leadingOpsByRow[idx]!.map((op) => ({ ...op }))
+        : undefined,
+    }))
   );
 
   ctx.save();
@@ -192,85 +231,223 @@ function drawGraphPresetPreview(
       return;
     }
 
-    const color = EQUATION_COLOR_PALETTE[idx % EQUATION_COLOR_PALETTE.length];
+    const baseColor = EQUATION_COLOR_PALETTE[idx % EQUATION_COLOR_PALETTE.length];
+    const rowOps = preset.leadingOpsByRow?.[idx];
+    const unionOp = rowOps?.find((op) => op.kind === 'union');
+    const rowSteps = preset.stepsByRow?.[idx];
+    const isFamily =
+      compiled.kind === 'polyline-family' ||
+      (isCompiledGeometry(compiled) && compiled.closedFamily);
+    const familySteps = isFamily
+      ? (resolveSteps('polyline-family', rowSteps) ?? DEFAULT_FAMILY_STEPS)
+      : undefined;
 
-    if (compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x') {
-      const sampled = sampleExplicitCurve(compiled, params, bounds, 320);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.setLineDash([]);
-      for (const strip of sampled.strips) {
-        if (strip.length < 4) continue;
+    const plotSet = evaluateLeadingChain(rowOps, leafPlotSet(compiled, params), {
+      params,
+      isImplicit: compiled.kind === 'implicit' || compiled.kind === 'inequality',
+      familySteps,
+      resolvedDefs: compiled.resolvedDefinitions,
+    });
+    if (plotSet.error !== null) return;
+
+    const isUnion = Boolean(rowOps && rowOps.length > 0);
+    const implicitRes = plotSet.branches.length > 10 ? 72 : plotSet.branches.length > 4 ? 96 : 128;
+
+    for (let b = 0; b < plotSet.branches.length; b++) {
+      const branch = plotSet.branches[b];
+      const branchScope = branch.scope;
+      const color = isUnion
+        ? resolveBranchColor(baseColor, unionOp?.endColor, branch.colorT)
+        : baseColor;
+
+      if (compiled.kind === 'explicit-y' || compiled.kind === 'explicit-x') {
+        const sampled = sampleExplicitCurve(compiled, branchScope, bounds, 260);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isUnion ? 1.65 : 2;
+        ctx.setLineDash([]);
+        for (const strip of sampled.strips) {
+          if (strip.length < 4) continue;
+          ctx.beginPath();
+          ctx.moveTo(toSx(strip[0]), toSy(strip[1]));
+          for (let k = 2; k < strip.length; k += 2) {
+            ctx.lineTo(toSx(strip[k]), toSy(strip[k + 1]));
+          }
+          ctx.stroke();
+        }
+        continue;
+      }
+
+      if (isCompiledParametric(compiled)) {
+        const [tMin, tMax] = compiled.evaluateRange(branchScope);
+        if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+          continue;
+        }
+        const turns = Math.max(1, (tMax - tMin) / (2 * Math.PI));
+        const sampled = sampleParametricCurve(
+          compiled,
+          branchScope,
+          tMin,
+          tMax,
+          bounds,
+          Math.min(1800, Math.round(300 * Math.min(turns, 5)))
+        );
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isUnion ? 1.65 : 2;
+        ctx.setLineDash([]);
+        for (const strip of sampled.strips) {
+          if (strip.length < 4) continue;
+          ctx.beginPath();
+          ctx.moveTo(toSx(strip[0]), toSy(strip[1]));
+          for (let k = 2; k < strip.length; k += 2) {
+            ctx.lineTo(toSx(strip[k]), toSy(strip[k + 1]));
+          }
+          ctx.stroke();
+        }
+        continue;
+      }
+
+      if (isCompiledGeometry(compiled)) {
+        const tValues: number[] = [0];
+        if (compiled.closedFamily && compiled.evaluateRange) {
+          const [tMin, tMax] = compiled.evaluateRange(branchScope);
+          if (Number.isFinite(tMin) && Number.isFinite(tMax) && tMax > tMin) {
+            const count = familySteps ?? DEFAULT_FAMILY_STEPS;
+            tValues.length = 0;
+            for (let i = 0; i < count; i++) {
+              tValues.push(tMin + ((tMax - tMin) * i) / Math.max(1, count - 1));
+            }
+          }
+        }
+        for (let ti = 0; ti < tValues.length; ti++) {
+          const tVal = tValues[ti];
+          const alphaScale =
+            tValues.length > 1 ? 0.35 + (0.65 * ti) / Math.max(1, tValues.length - 1) : 1;
+          if (compiled.filled) {
+            const fills = compiled.evaluateFill(branchScope, tVal);
+            ctx.save();
+            ctx.fillStyle = color;
+            ctx.globalAlpha = 0.22 * alphaScale;
+            for (const poly of fills) {
+              if (poly.length < 3) continue;
+              ctx.beginPath();
+              ctx.moveTo(toSx(poly[0][0]), toSy(poly[0][1]));
+              for (let k = 1; k < poly.length; k++) {
+                ctx.lineTo(toSx(poly[k][0]), toSy(poly[k][1]));
+              }
+              ctx.closePath();
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+          if (compiled.outline) {
+            const outlines = compiled.evaluateOutline(branchScope, tVal);
+            ctx.save();
+            ctx.strokeStyle = color;
+            ctx.lineWidth = isUnion ? 1.65 : 2;
+            ctx.globalAlpha = alphaScale;
+            ctx.setLineDash([]);
+            for (const ring of outlines) {
+              if (ring.length < 2) continue;
+              ctx.beginPath();
+              ctx.moveTo(toSx(ring[0][0]), toSy(ring[0][1]));
+              for (let k = 1; k < ring.length; k++) {
+                ctx.lineTo(toSx(ring[k][0]), toSy(ring[k][1]));
+              }
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+        continue;
+      }
+
+      if (isCompiledPointList(compiled)) {
+        if (compiled.kind === 'point') {
+          const pts = compiled.evaluateVertices(0, branchScope);
+          if (pts.length > 0) {
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(toSx(pts[0][0]), toSy(pts[0][1]), 3.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          continue;
+        }
+        if (compiled.kind === 'polyline') {
+          const pts = compiled.evaluateVertices(0, branchScope);
+          if (pts.length >= 2) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.75;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(toSx(pts[0][0]), toSy(pts[0][1]));
+            for (let k = 1; k < pts.length; k++) {
+              ctx.lineTo(toSx(pts[k][0]), toSy(pts[k][1]));
+            }
+            ctx.stroke();
+          }
+          continue;
+        }
+        // polyline-family
+        const [tMin, tMax] = compiled.evaluateRange
+          ? compiled.evaluateRange(branchScope)
+          : [0, 2 * Math.PI];
+        if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+          continue;
+        }
+        const count = familySteps ?? DEFAULT_FAMILY_STEPS;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([]);
+        for (let i = 0; i < count; i++) {
+          const frac = count <= 1 ? 0 : i / (count - 1);
+          const tVal = tMin + (tMax - tMin) * frac;
+          const pts = compiled.evaluateVertices(tVal, branchScope);
+          if (pts.length < 2) continue;
+          ctx.globalAlpha = 0.28 + 0.62 * frac;
+          ctx.beginPath();
+          ctx.moveTo(toSx(pts[0][0]), toSy(pts[0][1]));
+          for (let k = 1; k < pts.length; k++) {
+            ctx.lineTo(toSx(pts[k][0]), toSy(pts[k][1]));
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+        continue;
+      }
+
+      // Implicit equation or 2D inequality
+      const sampled = sampleImplicitField(compiled, branchScope, bounds, implicitRes);
+
+      if (sampled.fill.length >= 6) {
+        ctx.save();
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.22;
         ctx.beginPath();
-        ctx.moveTo(toSx(strip[0]), toSy(strip[1]));
-        for (let k = 2; k < strip.length; k += 2) {
-          ctx.lineTo(toSx(strip[k]), toSy(strip[k + 1]));
+        const fill = sampled.fill;
+        for (let k = 0; k < fill.length; k += 6) {
+          ctx.moveTo(toSx(fill[k]), toSy(fill[k + 1]));
+          ctx.lineTo(toSx(fill[k + 2]), toSy(fill[k + 3]));
+          ctx.lineTo(toSx(fill[k + 4]), toSy(fill[k + 5]));
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (sampled.segments.length >= 4) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isUnion ? 1.55 : 1.75;
+        ctx.setLineDash(sampled.dashed ? [5, 4] : []);
+        ctx.beginPath();
+        const segs = sampled.segments;
+        for (let k = 0; k < segs.length; k += 4) {
+          ctx.moveTo(toSx(segs[k]), toSy(segs[k + 1]));
+          ctx.lineTo(toSx(segs[k + 2]), toSy(segs[k + 3]));
         }
         ctx.stroke();
+        ctx.setLineDash([]);
       }
-      return;
-    }
-
-    if (isCompiledParametric(compiled)) {
-      const [tMin, tMax] = compiled.evaluateRange(params);
-      if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
-        return;
-      }
-      const turns = Math.max(1, (tMax - tMin) / (2 * Math.PI));
-      const sampled = sampleParametricCurve(
-        compiled,
-        params,
-        tMin,
-        tMax,
-        bounds,
-        Math.min(2400, Math.round(360 * Math.min(turns, 6)))
-      );
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.setLineDash([]);
-      for (const strip of sampled.strips) {
-        if (strip.length < 4) continue;
-        ctx.beginPath();
-        ctx.moveTo(toSx(strip[0]), toSy(strip[1]));
-        for (let k = 2; k < strip.length; k += 2) {
-          ctx.lineTo(toSx(strip[k]), toSy(strip[k + 1]));
-        }
-        ctx.stroke();
-      }
-      return;
-    }
-
-    // Implicit equation or 2D inequality
-    const sampled = sampleImplicitField(compiled, params, bounds, 128);
-
-    if (sampled.fill.length >= 6) {
-      ctx.save();
-      ctx.fillStyle = color;
-      ctx.globalAlpha = 0.22;
-      ctx.beginPath();
-      const fill = sampled.fill;
-      for (let k = 0; k < fill.length; k += 6) {
-        ctx.moveTo(toSx(fill[k]), toSy(fill[k + 1]));
-        ctx.lineTo(toSx(fill[k + 2]), toSy(fill[k + 3]));
-        ctx.lineTo(toSx(fill[k + 4]), toSy(fill[k + 5]));
-        ctx.closePath();
-      }
-      ctx.fill();
-      ctx.restore();
-    }
-
-    if (sampled.segments.length >= 4) {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.75;
-      ctx.setLineDash(sampled.dashed ? [5, 4] : []);
-      ctx.beginPath();
-      const segs = sampled.segments;
-      for (let k = 0; k < segs.length; k += 4) {
-        ctx.moveTo(toSx(segs[k]), toSy(segs[k + 1]));
-        ctx.lineTo(toSx(segs[k + 2]), toSy(segs[k + 3]));
-      }
-      ctx.stroke();
-      ctx.setLineDash([]);
     }
   });
 
@@ -512,6 +689,11 @@ export const CatastrophePresetLibraryModal: React.FC<
       selectedItem.preset.expressions.map((source, idx) => ({
         id: `meta-${idx}`,
         source,
+        tMin: selectedItem.preset.tMinByRow?.[idx],
+        tMax: selectedItem.preset.tMaxByRow?.[idx],
+        leadingOps: selectedItem.preset.leadingOpsByRow?.[idx]
+          ? selectedItem.preset.leadingOpsByRow[idx]!.map((op) => ({ ...op }))
+          : undefined,
       }))
     );
     const first = compiled.get('meta-0');
@@ -663,7 +845,7 @@ export const CatastrophePresetLibraryModal: React.FC<
               </div>
 
               {allGroups.length > 1 && (
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex max-h-24 flex-wrap items-center gap-1 overflow-y-auto">
                   <button
                     type="button"
                     onClick={() => setSelectedCategoryId('all')}
@@ -719,7 +901,14 @@ export const CatastrophePresetLibraryModal: React.FC<
                           const isSelected = selectedItem?.id === item.id;
                           const formulaPreview =
                             item.objectType === 'graph-expressions'
-                              ? item.preset.expressions.join(' ; ')
+                              ? item.preset.expressions
+                                  .map((expr, rIdx) => {
+                                    const opPrefix = formatLeadingOpsSummary(
+                                      item.preset.leadingOpsByRow?.[rIdx]
+                                    );
+                                    return opPrefix ? `${opPrefix}  ${expr}` : expr;
+                                  })
+                                  .join(' ; ')
                               : item.objectType === 'matrix-equations'
                                 ? `[${item.preset.matrix[0].join(', ')}] · [${item.preset.matrix[1].join(', ')}]`
                                 : '';
@@ -895,13 +1084,71 @@ export const CatastrophePresetLibraryModal: React.FC<
 
                     {selectedItem.objectType === 'graph-expressions' && (
                       <div className="flex flex-col gap-1 rounded border border-slate-800 bg-slate-950/90 px-3 py-2 font-mono text-xs text-cyan-200">
-                        {selectedItem.preset.expressions.map((expr, idx) => (
-                          <div key={idx} className="break-all">
-                            {expr}
-                          </div>
-                        ))}
+                        {selectedItem.preset.expressions.map((expr, idx) => {
+                          const opSummary = formatLeadingOpsSummary(
+                            selectedItem.preset.leadingOpsByRow?.[idx]
+                          );
+                          const tMin = selectedItem.preset.tMinByRow?.[idx];
+                          const tMax = selectedItem.preset.tMaxByRow?.[idx];
+                          const hasCustomRange = tMin !== undefined || tMax !== undefined;
+                          return (
+                            <div
+                              key={idx}
+                              className="flex flex-wrap items-baseline justify-between gap-2 break-all"
+                            >
+                              <span>
+                                {opSummary && (
+                                  <span className="mr-2 text-cyan-400">{opSummary}</span>
+                                )}
+                                <span>{expr}</span>
+                              </span>
+                              {hasCustomRange && (
+                                <span className="shrink-0 text-[10px] text-slate-400">
+                                  [{tMin ?? '0'}, {tMax ?? '2*pi'}]
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
+
+                    {selectedItem.objectType === 'graph-expressions' &&
+                      selectedItem.preset.attribution && (
+                        <div className="rounded border border-slate-800/80 bg-slate-900/50 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+                          <div>
+                            Source:{' '}
+                            <a
+                              href={selectedItem.preset.attribution.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-cyan-300 underline decoration-cyan-500/50 underline-offset-2 transition hover:text-cyan-200"
+                            >
+                              {selectedItem.preset.attribution.sourceName}
+                            </a>
+                            {selectedItem.preset.attribution.institution
+                              ? `, ${selectedItem.preset.attribution.institution}`
+                              : ''}
+                            {selectedItem.preset.attribution.authors
+                              ? ` (${selectedItem.preset.attribution.authors})`
+                              : ''}
+                            {' · '}
+                            <a
+                              href={selectedItem.preset.attribution.licenseUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-cyan-300 underline decoration-cyan-500/50 underline-offset-2 transition hover:text-cyan-200"
+                            >
+                              {selectedItem.preset.attribution.licenseName}
+                            </a>
+                          </div>
+                          {selectedItem.preset.attribution.note && (
+                            <div className="mt-0.5 text-[10px] text-slate-500">
+                              {selectedItem.preset.attribution.note}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                     {selectedItem.objectType === 'matrix-equations' && (
                       <div className="flex items-center gap-2 rounded border border-slate-800 bg-slate-950/90 px-3 py-2 font-mono text-xs text-cyan-200">
