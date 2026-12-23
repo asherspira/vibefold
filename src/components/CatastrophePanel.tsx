@@ -172,6 +172,7 @@ interface CatastrophePanelProps {
   >;
   particleForceSource: ParticleForceSource;
   onChangeParticleForceSource: (source: ParticleForceSource) => void;
+  onOpenWarpSolver?: () => void;
 }
 
 function ArrowheadPreviewSvg({
@@ -640,6 +641,7 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
   equationsProps,
   particleForceSource,
   onChangeParticleForceSource,
+  onOpenWarpSolver,
 }) => {
   const isMetricMode = metricState.solverMode === 'metric';
   const activeMetricPreset = getMetricPresetMeta(metricState.metricPreset);
@@ -1856,11 +1858,11 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
       {/* Fold Generators (SDFs — SDF Mode only) */}
       {!isMetricMode && (
       <div className="flex flex-col gap-2 border-t border-slate-800/90 pt-2.5">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
             Fold Generators
           </span>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center justify-end gap-1">
             <button
               type="button"
               onClick={() => handleAddGenerator(1)}
@@ -1888,6 +1890,18 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
               <Plus className="h-2.5 w-2.5" />
               <span>Sink</span>
             </button>
+            {onOpenWarpSolver && (
+              <button
+                type="button"
+                onClick={onOpenWarpSolver}
+                className="flex items-center gap-0.5 whitespace-nowrap rounded border border-cyan-500/55 bg-cyan-950/40 px-1.5 py-0.5 text-[9px] font-medium text-cyan-200 transition hover:border-cyan-400 hover:text-cyan-100"
+                title="Sketch a space warp with point pins to fit an SDF generator"
+              >
+                <Plus className="h-2.5 w-2.5" />
+                <MoveUpRight className="h-2.5 w-2.5 text-cyan-300" />
+                <span>From Warp</span>
+              </button>
+            )}
           </div>
         </div>
 

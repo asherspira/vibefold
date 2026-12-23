@@ -2157,7 +2157,10 @@ const ISO_LAYER_WRITES = `
     if (uCatastropheLayers.x > 0.5) {
       sheetFlat = evalCartesianGrid(finalPos.xy, dFinalX, dFinalY, uControlGridDensity, sheetFlat);
     }
-    isoFlat = vec4(sheetFlat, 1.0);
+    float riemannH = (hitBounceCap || currentUniverse > 0)
+      ? 0.0
+      : clamp(sign(signedRatio2d) * tanh(abs(signedRatio2d)), -1.0, 1.0);
+    isoFlat = vec4(sheetFlat, 0.5 + 0.5 * riemannH);
 
     bool baselineSheet = currentUniverse == 0 && crossings == 0 && !hitBounceCap;
     isoFold = vec4(

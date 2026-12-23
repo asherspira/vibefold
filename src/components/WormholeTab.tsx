@@ -18,7 +18,12 @@ import {
   normalizeActiveShapeIds,
   WORMHOLE_VERTEX_SHADER,
 } from './wormholeShader';
-import { CATASTROPHE_ISO_FRAGMENT_SHADER } from './catastropheIsoShader';
+import {
+  CATASTROPHE_ISO_FRAGMENT_SHADER,
+  CATASTROPHE_ISO_RIEMANN_FRAGMENT_SHADER,
+  CATASTROPHE_ISO_RIEMANN_VERTEX_SHADER,
+} from './catastropheIsoShader';
+import { CatastropheIsoToolbar } from './CatastropheIsoToolbar';
 import {
   MultiverseWorkspaceDrawer,
   type UniverseSkyMeta,
@@ -32,6 +37,11 @@ import {
 } from './CatastrophePanel';
 import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
 import { CatastrophePresetLibraryModal } from './CatastrophePresetLibraryModal';
+import {
+  WarpFitSolverModal,
+  buildGeneratorFromCandidate,
+  type WarpPin,
+} from '../catastropheLab/warpFitSolver';
 import { MatrixEditorModal } from './matrixEditor/MatrixEditorModal';
 import {
   getDefaultAxisLabels,
@@ -114,11 +124,13 @@ import {
   type CatastropheArrowheadConfig,
 } from '../utils/catastropheArrowheads';
 import {
+  compileCpuMultiverse,
   createDefaultMetricState,
   evalExplorerRayTelemetry,
   evalMetricTelemetry,
   evalSdfJacobianTelemetry,
   type CatastropheMetricState,
+  type CpuMultiverse,
   type MathTelemetrySample,
 } from '../utils/catastropheMetric';
 import {
@@ -183,11 +195,25 @@ import {
   DEFAULT_ISO_LAYER_VISIBILITY,
   ISO_GAP_CSS_PX,
   ISO_LAYERS,
+  computeIsoStackMetrics,
   isoLayerVisibilityMask,
   isometricLayerAnchor,
-  isometricScale,
   isometricSourcePixel,
+  type IsoStackOptions,
 } from '../utils/catastropheIso';
+import {
+  buildPreimageLookupGrid,
+  queryPreimageArea,
+  samplePlumbLineProbe,
+  traceForwardBundle,
+  traceRayCurtain,
+  type PlumbLineProbeSample,
+  type PreimageLookupGrid,
+  type RayCurtainAxis,
+  type RayInspectorMode,
+  type RayTraceResult,
+} from '../utils/catastropheRayTracer';
+import { renderCatastropheIsoOverlay } from '../utils/catastropheIsoOverlay';
 import {
   createBlankAxisDomains,
   DEFAULT_CALIBRATION_SPAN,
@@ -632,6 +658,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   }));
   const [catastropheSpreadsheetOpen, setCatastropheSpreadsheetOpen] = useState<boolean>(false);
   const [presetLibraryTab, setPresetLibraryTab] = useState<PresetObjectTypeId | null>(null);
+  const [warpSolverOpen, setWarpSolverOpen] = useState<boolean>(false);
+  const [lastWarpSolverPins, setLastWarpSolverPins] = useState<WarpPin[]>([]);
   const [matrixEditorRequest, setMatrixEditorRequest] = useState<
     { host: 'view-projection' } | { host: 'matrix-equation'; equationId: string } | null
   >(null);
@@ -662,6 +690,58 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     ...DEFAULT_ISO_LAYER_VISIBILITY,
   ]);
   const isoLayerVisibleRef = useRef<boolean[]>(isoLayerVisible);
+  const [isoSpread, setIsoSpread] = useState<number>(1.0);
+  const isoSpreadRef = useRef<number>(1.0);
+  const [isoPairVectors, setIsoPairVectors] = useState<boolean>(false);
+  const isoPairVectorsRef = useRef<boolean>(false);
+  const [isoRiemannFold, setIsoRiemannFold] = useState<boolean>(false);
+  const isoRiemannFoldRef = useRef<boolean>(false);
+  const [isoShowSdfWireframe, setIsoShowSdfWireframe] = useState<boolean>(true);
+  const isoShowSdfWireframeRef = useRef<boolean>(true);
+  const hoveredIsoLayerRef = useRef<number | null>(null);
+  const isoLayerOpacityRef = useRef<number[]>([1, 1, 1, 1, 1, 1, 1]);
+
+  // Isometric 3D Ray Trajectory Inspector & Plumb-Line Probe state
+  const [isoRayMode, setIsoRayMode] = useState<RayInspectorMode>('forward');
+  const isoRayModeRef = useRef<RayInspectorMode>('forward');
+  const [isoForwardBundle3x3, setIsoForwardBundle3x3] = useState<boolean>(false);
+  const isoForwardBundle3x3Ref = useRef<boolean>(false);
+  const [isoForwardGridSnap, setIsoForwardGridSnap] = useState<boolean>(false);
+  const isoForwardGridSnapRef = useRef<boolean>(false);
+  const [isoInverseRadius, setIsoInverseRadius] = useState<number>(0.15);
+  const isoInverseRadiusRef = useRef<number>(0.15);
+  const [isoInversePulseDir, setIsoInversePulseDir] = useState<'down' | 'up'>('down');
+  const isoInversePulseDirRef = useRef<'down' | 'up'>('down');
+  const [isoCurtainAxis, setIsoCurtainAxis] = useState<RayCurtainAxis>('x');
+  const isoCurtainAxisRef = useRef<RayCurtainAxis>('x');
+  const [isoCurtainSlice, setIsoCurtainSlice] = useState<number>(0);
+  const isoCurtainSliceRef = useRef<number>(0);
+  const [isoCurtainRayCount, setIsoCurtainRayCount] = useState<number>(32);
+  const isoCurtainRayCountRef = useRef<number>(32);
+  const [isoCurtainWidth, setIsoCurtainWidth] = useState<number>(1);
+  const isoCurtainWidthRef = useRef<number>(1);
+  const [isoRayPinned, setIsoRayPinned] = useState<boolean>(false);
+  const isoRayPinnedRef = useRef<boolean>(false);
+  const [isoRaySummary, setIsoRaySummary] = useState<{ rayCount: number; branchCount: number }>({
+    rayCount: 0,
+    branchCount: 0,
+  });
+  const isoRaySummaryRef = useRef<{ rayCount: number; branchCount: number }>({
+    rayCount: 0,
+    branchCount: 0,
+  });
+  const isoRaySelectionRef = useRef<
+    | { kind: 'forward'; startXY: [number, number] }
+    | { kind: 'inverse'; targetXY: [number, number]; layerIndex: number }
+    | null
+  >(null);
+  const isoActiveRaysRef = useRef<RayTraceResult[]>([]);
+  const isoPlumbProbeRef = useRef<PlumbLineProbeSample | null>(null);
+  const isoPlumbPinnedXYRef = useRef<[number, number] | null>(null);
+  const isoRayDirtyRef = useRef<boolean>(true);
+  const isoPreimageCacheRef = useRef<{ key: string; grid: PreimageLookupGrid } | null>(null);
+  const isoPulseStartSecRef = useRef<number>(0);
+  const isoCpuMvCacheRef = useRef<{ graph: MultiverseGraph; mv: CpuMultiverse } | null>(null);
   const [metricState, setMetricState] = useState<CatastropheMetricState>(() =>
     createDefaultMetricState()
   );
@@ -985,6 +1065,28 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     room !== roomRef.current;
 
   const isoLayerVisibilityChanged = themeChanged || isoLayerVisible !== isoLayerVisibleRef.current;
+  const isoStackChanged =
+    isoSpread !== isoSpreadRef.current ||
+    isoPairVectors !== isoPairVectorsRef.current ||
+    isoRiemannFold !== isoRiemannFoldRef.current;
+  const isoRayConfigChanged =
+    catastropheGraphChanged ||
+    catastropheIso !== catastropheIsoRef.current ||
+    orthoScale !== orthoScaleRef.current ||
+    controlCenter !== controlCenterRef.current ||
+    isoRayMode !== isoRayModeRef.current ||
+    isoForwardBundle3x3 !== isoForwardBundle3x3Ref.current ||
+    isoInverseRadius !== isoInverseRadiusRef.current ||
+    isoCurtainAxis !== isoCurtainAxisRef.current ||
+    isoCurtainSlice !== isoCurtainSliceRef.current ||
+    isoCurtainRayCount !== isoCurtainRayCountRef.current ||
+    isoCurtainWidth !== isoCurtainWidthRef.current;
+  const isoOverlayChanged =
+    isoStackChanged ||
+    isoLayerVisibilityChanged ||
+    isoShowSdfWireframe !== isoShowSdfWireframeRef.current ||
+    isoInversePulseDir !== isoInversePulseDirRef.current ||
+    isoRayPinned !== isoRayPinnedRef.current;
 
   const overlay3dChanged =
     themeChanged ||
@@ -1013,7 +1115,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     mathHudOpen !== mathHudOpenRef.current ||
     mathCursorSticky !== mathCursorStickyRef.current ||
     paintedCellCount !== lastPaintedCellCountRef.current ||
-    excludedPaintedCellCount !== lastExcludedPaintedCellCountRef.current;
+    excludedPaintedCellCount !== lastExcludedPaintedCellCountRef.current ||
+    isoOverlayChanged ||
+    isoRayConfigChanged;
 
   const mathTelemetryStateChanged =
     mathHudOpen !== mathHudOpenRef.current ||
@@ -1029,6 +1133,20 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   appModeRef.current = appMode;
   catastropheIsoRef.current = catastropheIso;
   isoLayerVisibleRef.current = isoLayerVisible;
+  isoSpreadRef.current = isoSpread;
+  isoPairVectorsRef.current = isoPairVectors;
+  isoRiemannFoldRef.current = isoRiemannFold;
+  isoShowSdfWireframeRef.current = isoShowSdfWireframe;
+  isoRayModeRef.current = isoRayMode;
+  isoForwardBundle3x3Ref.current = isoForwardBundle3x3;
+  isoForwardGridSnapRef.current = isoForwardGridSnap;
+  isoInverseRadiusRef.current = isoInverseRadius;
+  isoInversePulseDirRef.current = isoInversePulseDir;
+  isoCurtainAxisRef.current = isoCurtainAxis;
+  isoCurtainSliceRef.current = isoCurtainSlice;
+  isoCurtainRayCountRef.current = isoCurtainRayCount;
+  isoCurtainWidthRef.current = isoCurtainWidth;
+  isoRayPinnedRef.current = isoRayPinned;
   metricStateRef.current = metricState;
   mathHudOpenRef.current = mathHudOpen;
   mathCursorStickyRef.current = mathCursorSticky;
@@ -1091,9 +1209,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     dirtyRef.current = true;
     telemetryDirtyRef.current = true;
   }
-  if (isoLayerVisibilityChanged) {
+  if (isoLayerVisibilityChanged || isoStackChanged) {
     isoCompositeDirtyRef.current = true;
     telemetryDirtyRef.current = true;
+  }
+  if (isoRayConfigChanged) {
+    isoRayDirtyRef.current = true;
   }
   if (mathTelemetryStateChanged) {
     telemetryDirtyRef.current = true;
@@ -1373,6 +1494,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uGap: { value: ISO_GAP_CSS_PX },
       uScale: { value: 0.5 },
       uLayerMask: { value: isoLayerVisibilityMask(DEFAULT_ISO_LAYER_VISIBILITY) },
+      uSkipBaseLayers: { value: 0 },
+      uLayerZOff: { value: [0, 0, 0, 0, 0, 0, 0] },
+      uLayerOpacity: { value: [1, 1, 1, 1, 1, 1, 1] },
       uLayer0: { value: isoTarget.textures[1] },
       uLayer1: { value: isoTarget.textures[2] },
       uLayer2: { value: isoTarget.textures[3] },
@@ -1404,7 +1528,131 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const isoScene = new THREE.Scene();
     const isoQuad = new THREE.Mesh(fullscreenTriGeo, isoMaterial);
     isoQuad.frustumCulled = false;
+    isoQuad.renderOrder = 0;
     isoScene.add(isoQuad);
+
+    const isoUpperUniforms = {
+      ...isoUniforms,
+      uSkipBaseLayers: { value: 2 },
+    };
+    const isoUpperMaterial = new THREE.ShaderMaterial({
+      uniforms: isoUpperUniforms,
+      vertexShader: WORMHOLE_VERTEX_SHADER,
+      fragmentShader: CATASTROPHE_ISO_FRAGMENT_SHADER,
+      glslVersion: THREE.GLSL3,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const isoUpperQuad = new THREE.Mesh(fullscreenTriGeo, isoUpperMaterial);
+    isoUpperQuad.frustumCulled = false;
+    isoUpperQuad.renderOrder = 3;
+    isoUpperQuad.visible = false;
+    isoScene.add(isoUpperQuad);
+
+    const isoRiemannGeo = new THREE.PlaneGeometry(1, 1, 96, 96);
+    const isoRiemannFlatUniforms = {
+      uResolution: isoUniforms.uResolution,
+      uScale: isoUniforms.uScale,
+      uSeamZ: { value: 0 },
+      uHalfGap: { value: 0 },
+      uSheetRole: { value: 0.0 },
+      uOpacity: { value: 1.0 },
+      uRimColor: { value: new THREE.Vector3() },
+      uGlassBase: isoUniforms.uGlassBase,
+      uCreaseColor: { value: new THREE.Vector3() },
+      uLayer0: isoUniforms.uLayer0,
+      uLayer1: isoUniforms.uLayer1,
+    };
+    const isoRiemannFlatMat = new THREE.ShaderMaterial({
+      uniforms: isoRiemannFlatUniforms,
+      vertexShader: CATASTROPHE_ISO_RIEMANN_VERTEX_SHADER,
+      fragmentShader: CATASTROPHE_ISO_RIEMANN_FRAGMENT_SHADER,
+      glslVersion: THREE.GLSL3,
+      transparent: true,
+      depthTest: true,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const isoRiemannFlatMesh = new THREE.Mesh(isoRiemannGeo, isoRiemannFlatMat);
+    isoRiemannFlatMesh.frustumCulled = false;
+    isoRiemannFlatMesh.renderOrder = 1;
+    isoRiemannFlatMesh.visible = false;
+    isoScene.add(isoRiemannFlatMesh);
+
+    const isoRiemannFoldUniforms = {
+      uResolution: isoUniforms.uResolution,
+      uScale: isoUniforms.uScale,
+      uSeamZ: isoRiemannFlatUniforms.uSeamZ,
+      uHalfGap: isoRiemannFlatUniforms.uHalfGap,
+      uSheetRole: { value: 1.0 },
+      uOpacity: { value: 1.0 },
+      uRimColor: { value: new THREE.Vector3() },
+      uGlassBase: isoUniforms.uGlassBase,
+      uCreaseColor: isoRiemannFlatUniforms.uCreaseColor,
+      uLayer0: isoUniforms.uLayer0,
+      uLayer1: isoUniforms.uLayer1,
+    };
+    const isoRiemannFoldMat = new THREE.ShaderMaterial({
+      uniforms: isoRiemannFoldUniforms,
+      vertexShader: CATASTROPHE_ISO_RIEMANN_VERTEX_SHADER,
+      fragmentShader: CATASTROPHE_ISO_RIEMANN_FRAGMENT_SHADER,
+      glslVersion: THREE.GLSL3,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const isoRiemannFoldMesh = new THREE.Mesh(isoRiemannGeo, isoRiemannFoldMat);
+    isoRiemannFoldMesh.frustumCulled = false;
+    isoRiemannFoldMesh.renderOrder = 2;
+    isoRiemannFoldMesh.visible = false;
+    isoScene.add(isoRiemannFoldMesh);
+
+    const getIsoStackOptions = (): IsoStackOptions => ({
+      spread: isoSpreadRef.current,
+      pairVectors: isoPairVectorsRef.current,
+      riemannFold: isoRiemannFoldRef.current,
+    });
+
+    const syncIsoSceneUniforms = (width: number, height: number) => {
+      const gap = ISO_GAP_CSS_PX * renderer.getPixelRatio();
+      const stackOpts = getIsoStackOptions();
+      const metrics = computeIsoStackMetrics(width, height, gap, stackOpts);
+      isoUniforms.uResolution.value.set(width, height);
+      isoUniforms.uGap.value = metrics.gap * metrics.spread;
+      isoUniforms.uScale.value = metrics.scale;
+      isoUniforms.uLayerMask.value = isoLayerVisibilityMask(isoLayerVisibleRef.current);
+      const zArr = isoUniforms.uLayerZOff.value as number[];
+      const opArr = isoUniforms.uLayerOpacity.value as number[];
+      for (let i = 0; i < ISO_LAYERS.length; i++) {
+        zArr[i] = metrics.zOffsets[i];
+        opArr[i] = isoLayerOpacityRef.current[i] ?? 1.0;
+      }
+      const riemannOn = isoRiemannFoldRef.current;
+      isoUniforms.uSkipBaseLayers.value = riemannOn ? 1 : 0;
+      isoUpperQuad.visible = riemannOn;
+      if (riemannOn) {
+        const z0 = metrics.zOffsets[0];
+        const z1 = metrics.zOffsets[1];
+        isoRiemannFlatUniforms.uSeamZ.value = 0.5 * (z0 + z1);
+        isoRiemannFlatUniforms.uHalfGap.value = 0.5 * (z1 - z0) * 1.15;
+        isoRiemannFlatUniforms.uOpacity.value = opArr[0];
+        isoRiemannFoldUniforms.uOpacity.value = opArr[1];
+        const rims = isoUniforms.uRimColors.value as THREE.Vector3[];
+        isoRiemannFlatUniforms.uRimColor.value.copy(rims[0]);
+        isoRiemannFoldUniforms.uRimColor.value.copy(rims[1]);
+        isoRiemannFlatUniforms.uCreaseColor.value.copy(rims[4]);
+        isoRiemannFlatMesh.visible = isoLayerVisibleRef.current[0] !== false;
+        isoRiemannFoldMesh.visible = isoLayerVisibleRef.current[1] !== false;
+      } else {
+        isoRiemannFlatMesh.visible = false;
+        isoRiemannFoldMesh.visible = false;
+      }
+    };
 
     // Optional translucent 3D wireframe placement overlay + 3D rolling particle trails
     const overlayScene = new THREE.Scene();
@@ -1520,19 +1768,165 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let hoveredGraphId: string | null = null;
     let hoveredKeyPoint: KeyPoint | null = null;
 
-    const clientToControlWorld = (clientX: number, clientY: number): [number, number] | null => {
+    let inverseLensDragPointerId = -1;
+
+    const getIsoCpuMultiverse = (): CpuMultiverse => {
+      const g = catastropheGraphRef.current;
+      const cached = isoCpuMvCacheRef.current;
+      if (cached && cached.graph === g) return cached.mv;
+      const mv = compileCpuMultiverse(g);
+      isoCpuMvCacheRef.current = { graph: g, mv };
+      return mv;
+    };
+
+    const getIsoWorldBounds = (): { minX: number; maxX: number; minY: number; maxY: number } => {
+      const w = Math.max(container.clientWidth || 1, 1);
+      const h = Math.max(container.clientHeight || 1, 1);
+      const aspect = w / h;
+      const halfH = Math.max(orthoScaleRef.current, 0.25);
+      const halfW = halfH * aspect;
+      const [cx, cy] = controlCenterRef.current;
+      return {
+        minX: cx - halfW,
+        maxX: cx + halfW,
+        minY: cy - halfH,
+        maxY: cy + halfH,
+      };
+    };
+
+    const updateIsoRaySummaryIfChanged = (rayCount: number, branchCount: number) => {
+      const prev = isoRaySummaryRef.current;
+      if (prev.rayCount !== rayCount || prev.branchCount !== branchCount) {
+        const next = { rayCount, branchCount };
+        isoRaySummaryRef.current = next;
+        setIsoRaySummary(next);
+      }
+    };
+
+    const recomputeIsoRays = () => {
+      if (
+        appModeRef.current !== 'catastrophe' ||
+        !catastropheIsoRef.current ||
+        metricStateRef.current.solverMode !== 'sdf'
+      ) {
+        isoActiveRaysRef.current = [];
+        updateIsoRaySummaryIfChanged(0, 0);
+        return;
+      }
+      const mv = getIsoCpuMultiverse();
+      const mode = isoRayModeRef.current;
+
+      if (isoPlumbPinnedXYRef.current) {
+        const [px, py] = isoPlumbPinnedXYRef.current;
+        isoPlumbProbeRef.current = samplePlumbLineProbe(mv, px, py);
+      }
+
+      if (mode === 'forward') {
+        const sel = isoRaySelectionRef.current;
+        if (sel && sel.kind === 'forward') {
+          const bundleHalfSpan = Math.max(0.035, orthoScaleRef.current * 0.024);
+          const rays = traceForwardBundle(
+            mv,
+            sel.startXY[0],
+            sel.startXY[1],
+            isoForwardBundle3x3Ref.current,
+            bundleHalfSpan
+          );
+          isoActiveRaysRef.current = rays;
+          updateIsoRaySummaryIfChanged(rays.length, 1);
+        } else {
+          isoActiveRaysRef.current = [];
+          updateIsoRaySummaryIfChanged(0, 0);
+        }
+        return;
+      }
+
+      if (mode === 'inverse') {
+        const sel = isoRaySelectionRef.current;
+        if (sel && sel.kind === 'inverse') {
+          const bounds = getIsoWorldBounds();
+          const g = catastropheGraphRef.current;
+          const mouthSig = g.wormholes
+            .map(
+              (m) =>
+                `${m.id}:${m.radius.toFixed(4)}:${m.mouthA.position[0].toFixed(4)},${m.mouthA.position[1].toFixed(4)},${m.mouthA.position[2].toFixed(4)}:${m.gravityRatio.toFixed(4)}:${m.scale[0].toFixed(3)},${m.scale[1].toFixed(3)},${m.scale[2].toFixed(3)}:${m.shape}`
+            )
+            .join('|');
+          const key = `${bounds.minX.toFixed(3)}:${bounds.maxX.toFixed(3)}:${bounds.minY.toFixed(3)}:${bounds.maxY.toFixed(3)}:${mouthSig}`;
+          let grid: PreimageLookupGrid;
+          if (isoPreimageCacheRef.current && isoPreimageCacheRef.current.key === key) {
+            grid = isoPreimageCacheRef.current.grid;
+          } else {
+            grid = buildPreimageLookupGrid(mv, bounds, 128);
+            isoPreimageCacheRef.current = { key, grid };
+          }
+          const res = queryPreimageArea(
+            mv,
+            grid,
+            sel.targetXY,
+            isoInverseRadiusRef.current,
+            {
+              maxRays: 28,
+              creaseQuery: sel.layerIndex === 4,
+            }
+          );
+          isoActiveRaysRef.current = res.rays;
+          updateIsoRaySummaryIfChanged(res.rays.length, res.branchCount);
+        } else {
+          isoActiveRaysRef.current = [];
+          updateIsoRaySummaryIfChanged(0, 0);
+        }
+        return;
+      }
+
+      // Ray Curtain mode
+      const bounds = getIsoWorldBounds();
+      const axis = isoCurtainAxisRef.current;
+      const minCoord = axis === 'x' ? bounds.minX : bounds.minY;
+      const maxCoord = axis === 'x' ? bounds.maxX : bounds.maxY;
+      const perpSpan = axis === 'x' ? bounds.maxY - bounds.minY : bounds.maxX - bounds.minX;
+      const pad = (maxCoord - minCoord) * 0.06;
+      const rowSpacing = Math.max(0.18, Math.min(0.65, perpSpan / 11));
+      const rays = traceRayCurtain(
+        mv,
+        axis,
+        isoCurtainSliceRef.current,
+        minCoord + pad,
+        maxCoord - pad,
+        isoCurtainRayCountRef.current,
+        undefined,
+        isoCurtainWidthRef.current,
+        rowSpacing
+      );
+      isoActiveRaysRef.current = rays;
+      updateIsoRaySummaryIfChanged(rays.length, isoCurtainWidthRef.current);
+    };
+
+    const clientToControlWorldWithLayer = (
+      clientX: number,
+      clientY: number
+    ): { world: [number, number]; layerIndex: number } | null => {
       const rect = container.getBoundingClientRect();
       const w = Math.max(rect.width, 1);
       const h = Math.max(rect.height, 1);
       let lx = clientX - rect.left;
       let ly = clientY - rect.top;
+      let layerIndex = 0;
       if (catastropheIsoRef.current && appModeRef.current === 'catastrophe') {
-        const hit = isometricSourcePixel(lx, ly, w, h, isoLayerVisibleRef.current);
+        const hit = isometricSourcePixel(
+          lx,
+          ly,
+          w,
+          h,
+          isoLayerVisibleRef.current,
+          getIsoStackOptions()
+        );
         if (!hit) return null;
         lx = hit.x;
         ly = hit.yTop;
+        layerIndex = hit.layerIndex;
       }
-      return screenToControlProjected(
+      const world = screenToControlProjected(
         lx,
         ly,
         w,
@@ -1541,6 +1935,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         orthoScaleRef.current,
         evaluatedViewProjRef.current.inv
       );
+      if (!world) return null;
+      return {
+        world,
+        layerIndex,
+      };
+    };
+
+    const clientToControlWorld = (clientX: number, clientY: number): [number, number] | null => {
+      const hit = clientToControlWorldWithLayer(clientX, clientY);
+      return hit ? hit.world : null;
     };
 
     const hitTestGenerator = (clientX: number, clientY: number): WormholeEdge | null => {
@@ -2045,6 +2449,40 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         }
       }
 
+      // Isometric Inverse (Area) mode: click & drag circular selection lens directly on any sheet
+      if (
+        catastropheIsoRef.current &&
+        metricStateRef.current.solverMode === 'sdf' &&
+        isoRayModeRef.current === 'inverse' &&
+        event.button === 0
+      ) {
+        const hit = clientToControlWorldWithLayer(event.clientX, event.clientY);
+        if (hit) {
+          inverseLensDragPointerId = event.pointerId;
+          renderer.domElement.setPointerCapture(event.pointerId);
+          isoRaySelectionRef.current = {
+            kind: 'inverse',
+            targetXY: [hit.world[0], hit.world[1]],
+            layerIndex: hit.layerIndex,
+          };
+          isoPulseStartSecRef.current = performance.now() * 0.001;
+          if (event.shiftKey) {
+            isoRayPinnedRef.current = true;
+            setIsoRayPinned(true);
+            isoPlumbPinnedXYRef.current = [hit.world[0], hit.world[1]];
+          }
+          isoPlumbProbeRef.current = samplePlumbLineProbe(
+            getIsoCpuMultiverse(),
+            hit.world[0],
+            hit.world[1]
+          );
+          isoRayDirtyRef.current = true;
+          particleOverlayDirtyRef.current = true;
+          sampleCatastropheMathTelemetry(hit.world[0], hit.world[1], performance.now(), true);
+          return;
+        }
+      }
+
       panAnchorWorld = clientToControlWorld(event.clientX, event.clientY);
       if (catastropheIsoRef.current && !panAnchorWorld) return;
       isPanningCatastrophe = true;
@@ -2489,10 +2927,47 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         }
       }
 
+      if (inverseLensDragPointerId === event.pointerId) {
+        const hit = clientToControlWorldWithLayer(event.clientX, event.clientY);
+        if (hit) {
+          isoRaySelectionRef.current = {
+            kind: 'inverse',
+            targetXY: [hit.world[0], hit.world[1]],
+            layerIndex: hit.layerIndex,
+          };
+          if (isoRayPinnedRef.current) {
+            isoPlumbPinnedXYRef.current = [hit.world[0], hit.world[1]];
+          }
+          isoPlumbProbeRef.current = samplePlumbLineProbe(
+            getIsoCpuMultiverse(),
+            hit.world[0],
+            hit.world[1]
+          );
+          isoRayDirtyRef.current = true;
+          particleOverlayDirtyRef.current = true;
+          sampleCatastropheMathTelemetry(hit.world[0], hit.world[1], performance.now(), true);
+        }
+        return;
+      }
+
       const now = performance.now();
       const world = clientToControlWorld(event.clientX, event.clientY);
-      if (!world) return;
+      if (!world) {
+        if (
+          catastropheIsoRef.current &&
+          !isoRayPinnedRef.current &&
+          isoPlumbProbeRef.current !== null
+        ) {
+          isoPlumbProbeRef.current = null;
+          particleOverlayDirtyRef.current = true;
+        }
+        return;
+      }
       const [wx, wy] = world;
+      if (catastropheIsoRef.current && isSdfPipeline && !isoRayPinnedRef.current) {
+        isoPlumbProbeRef.current = samplePlumbLineProbe(getIsoCpuMultiverse(), wx, wy);
+        particleOverlayDirtyRef.current = true;
+      }
       if (isSdfPipeline && now - lastCatastropheHudUpdate >= 36) {
         lastCatastropheHudUpdate = now;
         const field = evalCatastropheField2D(catastropheGraphRef.current, 0, wx, wy);
@@ -2511,6 +2986,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     const onCatastrophePointerLeave = () => {
       pointerHoveringCatastrophe = false;
+      if (!isoRayPinnedRef.current && isoPlumbProbeRef.current !== null) {
+        isoPlumbProbeRef.current = null;
+        particleOverlayDirtyRef.current = true;
+      }
       if (hoveredHex && !hexDragState) {
         hoveredHex = false;
         renderer.domElement.style.cursor = '';
@@ -2715,12 +3194,51 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      if (inverseLensDragPointerId === event.pointerId) {
+        inverseLensDragPointerId = -1;
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        return;
+      }
+
       if (!isPanningCatastrophe || event.pointerId !== panPointerId) return;
       const wasClick = !panDidMove;
       isPanningCatastrophe = false;
       panPointerId = -1;
       if (renderer.domElement.hasPointerCapture(event.pointerId)) {
         renderer.domElement.releasePointerCapture(event.pointerId);
+      }
+
+      // Isometric 3D Ray Trajectory Inspector click handling (Forward / Ray Curtain + Shift+Click Pin)
+      if (wasClick && catastropheIsoRef.current && metricStateRef.current.solverMode === 'sdf') {
+        const hit = clientToControlWorldWithLayer(event.clientX, event.clientY);
+        if (hit) {
+          let [wx, wy] = hit.world;
+          if (isoRayModeRef.current === 'forward') {
+            if (isoForwardGridSnapRef.current) {
+              const step = 1 / Math.max(1, controlGridDensityRef.current);
+              wx = Math.round(wx / step) * step;
+              wy = Math.round(wy / step) * step;
+            }
+            isoRaySelectionRef.current = { kind: 'forward', startXY: [wx, wy] };
+            isoRayDirtyRef.current = true;
+          } else if (isoRayModeRef.current === 'curtain') {
+            const slicePos = isoCurtainAxisRef.current === 'x' ? wy : wx;
+            isoCurtainSliceRef.current = slicePos;
+            setIsoCurtainSlice(slicePos);
+            isoRayDirtyRef.current = true;
+          }
+          if (event.shiftKey) {
+            isoRayPinnedRef.current = true;
+            setIsoRayPinned(true);
+            isoPlumbPinnedXYRef.current = [wx, wy];
+          }
+          isoPlumbProbeRef.current = samplePlumbLineProbe(getIsoCpuMultiverse(), wx, wy);
+          sampleCatastropheMathTelemetry(wx, wy, performance.now(), true);
+          particleOverlayDirtyRef.current = true;
+        }
+        return;
       }
 
       // When Pinned: a quick click without panning moves the pinned telemetry hexagon right there
@@ -3042,6 +3560,48 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       if (appModeRef.current !== 'catastrophe') {
         drawTelemetryHexagon(ctx, width, height);
+        ctx.restore();
+        return;
+      }
+
+      if (catastropheIsoRef.current) {
+        if (metricStateRef.current.solverMode === 'sdf') {
+          const activeThemeNow = activeThemeRef.current;
+          const layerColors = ISO_LAYERS.map(
+            (layer, idx) => activeThemeNow.catastrophe.isoRimHex[idx] ?? layer.color
+          );
+          const sel = isoRaySelectionRef.current;
+          const inverseLens =
+            isoRayModeRef.current === 'inverse' && sel && sel.kind === 'inverse'
+              ? {
+                  targetXY: sel.targetXY,
+                  radius: isoInverseRadiusRef.current,
+                  layerIndex: sel.layerIndex,
+                }
+              : null;
+          renderCatastropheIsoOverlay({
+            ctx,
+            width,
+            height,
+            graph: catastropheGraphRef.current,
+            controlCenter: controlCenterRef.current,
+            orthoScale: Math.max(orthoScaleRef.current, 0.25),
+            viewProj: evaluatedViewProjRef.current.mat,
+            visibleLayers: isoLayerVisibleRef.current,
+            layerOpacities: isoLayerOpacityRef.current,
+            stackOptions: getIsoStackOptions(),
+            layerColors,
+            isDark: activeThemeNow.isDark,
+            showSdfWireframe: isoShowSdfWireframeRef.current,
+            rayMode: isoRayModeRef.current,
+            rays: isoActiveRaysRef.current,
+            inverseLens,
+            pulseTimeSec: performance.now() * 0.001 - isoPulseStartSecRef.current,
+            pulseDirection: isoInversePulseDirRef.current,
+            plumbProbe: isoPlumbProbeRef.current,
+            plumbPinned: isoRayPinnedRef.current,
+          });
+        }
         ctx.restore();
         return;
       }
@@ -4509,11 +5069,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         if (isoTarget.width !== width || isoTarget.height !== height) {
           isoTarget.setSize(width, height);
         }
-        const gap = ISO_GAP_CSS_PX * renderer.getPixelRatio();
-        isoUniforms.uResolution.value.set(width, height);
-        isoUniforms.uGap.value = gap;
-        isoUniforms.uScale.value = isometricScale(width, height, gap);
-        isoUniforms.uLayerMask.value = isoLayerVisibilityMask(isoLayerVisibleRef.current);
+        syncIsoSceneUniforms(width, height);
         renderer.setRenderTarget(isoTarget);
         renderer.clear();
         renderer.render(quadScene, quadCamera);
@@ -4852,6 +5408,43 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           particlesMoved = true;
         }
 
+        if (catastropheIsoRef.current) {
+          // Feature 3: Smooth 150ms Hover-to-Solo layer opacity tween
+          const hoveredLayer = hoveredIsoLayerRef.current;
+          const opacities = isoLayerOpacityRef.current;
+          const opacityStep = Math.min(1, deltaSeconds / 0.15);
+          let opacityChanged = false;
+          for (let i = 0; i < ISO_LAYERS.length; i++) {
+            const target = hoveredLayer !== null && hoveredLayer !== i ? 0.15 : 1.0;
+            const cur = opacities[i] ?? 1.0;
+            const diff = target - cur;
+            if (Math.abs(diff) > 0.002) {
+              opacities[i] =
+                Math.abs(diff) <= opacityStep ? target : cur + Math.sign(diff) * opacityStep;
+              opacityChanged = true;
+            } else if (cur !== target) {
+              opacities[i] = target;
+              opacityChanged = true;
+            }
+          }
+          if (opacityChanged) {
+            isoCompositeDirtyRef.current = true;
+            particleOverlayDirtyRef.current = true;
+          }
+          if (isoRayDirtyRef.current) {
+            isoRayDirtyRef.current = false;
+            recomputeIsoRays();
+            particleOverlayDirtyRef.current = true;
+          }
+          if (
+            isoRayModeRef.current === 'inverse' &&
+            isoActiveRaysRef.current.length > 0 &&
+            !isRenderingMovieRef.current
+          ) {
+            particleOverlayDirtyRef.current = true;
+          }
+        }
+
         const needsStartupProbe = perfMonitorRef.current.needsStartupProbeFrame();
         const needsShaderPass = dirtyRef.current || needsStartupProbe;
 
@@ -4868,7 +5461,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             !isRenderingMovieRef.current
           ) {
             isoCompositeDirtyRef.current = false;
-            isoUniforms.uLayerMask.value = isoLayerVisibilityMask(isoLayerVisibleRef.current);
+            syncIsoSceneUniforms(isoTarget.width, isoTarget.height);
             renderer.clear();
             renderer.render(isoScene, quadCamera);
             if (mathHudOpenRef.current && telemetryDirtyRef.current) {
@@ -5165,6 +5758,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       controls.dispose();
       disposeSpecializedMaterials();
       isoMaterial.dispose();
+      isoUpperMaterial.dispose();
+      isoRiemannFlatMat.dispose();
+      isoRiemannFoldMat.dispose();
+      isoRiemannGeo.dispose();
       isoTarget.dispose();
       quad.geometry.dispose();
       disposeOverlayGroup(overlayGroup);
@@ -6874,6 +7471,109 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
           {catastropheIso && (
             <>
+              {/* Feature 3: Explode Spread Slider (0.0x → 2.0x) */}
+              <div className="flex flex-col gap-1 rounded border border-slate-800/90 bg-slate-950/60 px-2.5 py-2">
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <label htmlFor="iso-spread-slider" className="font-medium text-slate-300">
+                    Explode Spread
+                  </label>
+                  <button
+                    type="button"
+                    title="Reset spread to 1.0x"
+                    onClick={() => {
+                      isoSpreadRef.current = 1.0;
+                      setIsoSpread(1.0);
+                    }}
+                    className="font-mono text-[10px] text-cyan-300 tabular-nums hover:text-cyan-200"
+                  >
+                    {isoSpread.toFixed(2)}x
+                  </button>
+                </div>
+                <input
+                  id="iso-spread-slider"
+                  type="range"
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  value={isoSpread}
+                  onChange={(e) => {
+                    const next = parseFloat(e.target.value);
+                    isoSpreadRef.current = next;
+                    setIsoSpread(next);
+                  }}
+                  className="h-1.5 w-full accent-cyan-400"
+                />
+                <div className="flex justify-between font-mono text-[9px] text-slate-500">
+                  <span>0.0x Flat</span>
+                  <span>1.0x</span>
+                  <span>2.0x Wide</span>
+                </div>
+              </div>
+
+              {/* Features 4 & 5: Paired Vector Layers, Riemann Sheet Fold, 3D SDF Wireframe */}
+              <div className="grid grid-cols-1 gap-1">
+                <button
+                  type="button"
+                  aria-pressed={isoPairVectors}
+                  onClick={() => {
+                    const next = !isoPairVectorsRef.current;
+                    isoPairVectorsRef.current = next;
+                    setIsoPairVectors(next);
+                  }}
+                  title="Collapse Flat vectors onto Flat sheet and Turned vectors onto Upside-down sheet (7 → 5 planes)"
+                  className={`flex min-h-[30px] items-center justify-between rounded border px-2.5 py-1 text-[10.5px] transition ${
+                    isoPairVectors
+                      ? 'border-cyan-500/60 bg-cyan-950/60 text-cyan-100'
+                      : 'border-slate-800 bg-slate-900/80 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <span>Pair Vectors to Sheets</span>
+                  <span className="font-mono text-[9.5px] text-slate-400">
+                    {isoPairVectors ? '5 planes' : '7 planes'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={isoRiemannFold}
+                  onClick={() => {
+                    const next = !isoRiemannFoldRef.current;
+                    isoRiemannFoldRef.current = next;
+                    setIsoRiemannFold(next);
+                  }}
+                  title="Smoothly curve Flat & Upside-down sheets by sign(det J)·tanh(|det J|) so they join physically along the Crease"
+                  className={`flex min-h-[30px] items-center justify-between rounded border px-2.5 py-1 text-[10.5px] transition ${
+                    isoRiemannFold
+                      ? 'border-amber-400/70 bg-amber-950/60 text-amber-100'
+                      : 'border-slate-800 bg-slate-900/80 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <span>Riemann Sheet Fold</span>
+                  <span className="font-mono text-[9.5px] text-slate-400">
+                    {isoRiemannFold ? 'Folded' : 'Flat'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={isoShowSdfWireframe}
+                  onClick={() => {
+                    const next = !isoShowSdfWireframeRef.current;
+                    isoShowSdfWireframeRef.current = next;
+                    setIsoShowSdfWireframe(next);
+                  }}
+                  title="Show translucent 3D physical SDF ghost scaled to exact Throat Radius on Layer 4 (Door rim)"
+                  className={`flex min-h-[30px] items-center justify-between rounded border px-2.5 py-1 text-[10.5px] transition ${
+                    isoShowSdfWireframe
+                      ? 'border-rose-400/60 bg-rose-950/50 text-rose-100'
+                      : 'border-slate-800 bg-slate-900/80 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <span>3D SDF Wireframe</span>
+                  <span className="font-mono text-[9.5px] text-slate-400">
+                    {isoShowSdfWireframe ? 'On' : 'Off'}
+                  </span>
+                </button>
+              </div>
+
               <div className="flex items-center justify-between gap-2 text-[10.5px]">
                 <span className="font-mono text-cyan-200 tabular-nums">
                   {isoLayerVisible.filter(Boolean).length} / {ISO_LAYERS.length} planes visible
@@ -6908,7 +7608,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-col gap-1">
+              <div
+                className="flex flex-col gap-1"
+                onPointerLeave={() => {
+                  hoveredIsoLayerRef.current = null;
+                }}
+              >
                 {ISO_LAYERS.map((layer, idx) => {
                   const visible = isoLayerVisible[idx] !== false;
                   const swatch = activeTheme.catastrophe.isoRimHex[idx] ?? layer.color;
@@ -6917,6 +7622,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                       key={layer.id}
                       type="button"
                       aria-pressed={visible}
+                      onPointerEnter={() => {
+                        hoveredIsoLayerRef.current = idx;
+                      }}
+                      onPointerLeave={() => {
+                        if (hoveredIsoLayerRef.current === idx) {
+                          hoveredIsoLayerRef.current = null;
+                        }
+                      }}
                       onClick={() => {
                         setIsoLayerVisible((prev) => {
                           const next = [...prev];
@@ -7022,7 +7735,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         ref={particleCanvasRef}
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 z-[5] h-full w-full ${
-          (!catastropheIso && isCatastropheMode) || (!isCatastropheMode && mathHudOpen && !isRenderingMovie)
+          isCatastropheMode || (!isCatastropheMode && mathHudOpen && !isRenderingMovie)
             ? 'block'
             : 'hidden'
         }`}
@@ -7131,6 +7844,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onPasteSceneJson={handlePasteCatastropheJson}
           onOpenJsonEditor={() => setJsonEditorTarget('catastrophe')}
           onOpenVectorExport={() => setVectorExportTarget('catastrophe')}
+          onOpenWarpSolver={() => setWarpSolverOpen(true)}
           onToggleUi={toggleUi}
         />
       )}
@@ -7229,6 +7943,25 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onClose={() => setPresetLibraryTab(null)}
           onAddGraphPreset={handleAddGraphPreset}
           onAddMatrixEquationPreset={(presetId) => handleAddEquationAt(presetId)}
+        />
+      )}
+
+      {/* Catastrophe Lab Warp-to-SDF Inverse Solver Modal */}
+      {isCatastropheMode && (
+        <WarpFitSolverModal
+          open={warpSolverOpen}
+          onClose={() => setWarpSolverOpen(false)}
+          lastSessionPins={lastWarpSolverPins}
+          onSaveSessionPins={setLastWarpSolverPins}
+          onCommitCandidate={(candidate) => {
+            const newGen = buildGeneratorFromCandidate(catastropheGraph, candidate);
+            const nextGraph: MultiverseGraph = {
+              ...catastropheGraph,
+              wormholes: [...catastropheGraph.wormholes, newGen],
+            };
+            handleChangeCatastropheGraph(nextGraph);
+            setSelectedGeneratorId(newGen.id);
+          }}
         />
       )}
 
@@ -7712,6 +8445,112 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           legendColors={activeTheme.catastrophe.legend}
         />
       )}
+      {isCatastropheMode && catastropheIso && metricState.solverMode === 'sdf' && (
+        <CatastropheIsoToolbar
+          mode={isoRayMode}
+          onChangeMode={(nextMode) => {
+            isoRayModeRef.current = nextMode;
+            setIsoRayMode(nextMode);
+            if (nextMode === 'inverse') {
+              isoPulseStartSecRef.current = performance.now() * 0.001;
+            }
+            isoRayDirtyRef.current = true;
+            particleOverlayDirtyRef.current = true;
+          }}
+          forwardBundle3x3={isoForwardBundle3x3}
+          onToggleForwardBundle3x3={() => {
+            const next = !isoForwardBundle3x3Ref.current;
+            isoForwardBundle3x3Ref.current = next;
+            setIsoForwardBundle3x3(next);
+            isoRayDirtyRef.current = true;
+          }}
+          forwardGridSnap={isoForwardGridSnap}
+          onToggleForwardGridSnap={() => {
+            const next = !isoForwardGridSnapRef.current;
+            isoForwardGridSnapRef.current = next;
+            setIsoForwardGridSnap(next);
+          }}
+          inverseRadius={isoInverseRadius}
+          onChangeInverseRadius={(r) => {
+            isoInverseRadiusRef.current = r;
+            setIsoInverseRadius(r);
+            isoRayDirtyRef.current = true;
+          }}
+          inversePulseDir={isoInversePulseDir}
+          onToggleInversePulseDir={() => {
+            const next = isoInversePulseDirRef.current === 'down' ? 'up' : 'down';
+            isoInversePulseDirRef.current = next;
+            setIsoInversePulseDir(next);
+            isoPulseStartSecRef.current = performance.now() * 0.001;
+            particleOverlayDirtyRef.current = true;
+          }}
+          curtainAxis={isoCurtainAxis}
+          onChangeCurtainAxis={(axis) => {
+            isoCurtainAxisRef.current = axis;
+            setIsoCurtainAxis(axis);
+            isoRayDirtyRef.current = true;
+          }}
+          curtainSlice={isoCurtainSlice}
+          curtainSpan={Math.max(0.5, orthoScale * 0.9)}
+          onChangeCurtainSlice={(pos) => {
+            isoCurtainSliceRef.current = pos;
+            setIsoCurtainSlice(pos);
+            isoRayDirtyRef.current = true;
+          }}
+          curtainRayCount={isoCurtainRayCount}
+          onChangeCurtainRayCount={(count) => {
+            isoCurtainRayCountRef.current = count;
+            setIsoCurtainRayCount(count);
+            isoRayDirtyRef.current = true;
+          }}
+          curtainWidth={isoCurtainWidth}
+          onChangeCurtainWidth={(width) => {
+            isoCurtainWidthRef.current = width;
+            setIsoCurtainWidth(width);
+            isoRayDirtyRef.current = true;
+          }}
+          pinned={isoRayPinned}
+          onTogglePinned={() => {
+            const next = !isoRayPinnedRef.current;
+            isoRayPinnedRef.current = next;
+            setIsoRayPinned(next);
+            if (next) {
+              if (isoPlumbProbeRef.current) {
+                isoPlumbPinnedXYRef.current = [
+                  isoPlumbProbeRef.current.worldXY[0],
+                  isoPlumbProbeRef.current.worldXY[1],
+                ];
+              } else if (isoRaySelectionRef.current?.kind === 'forward') {
+                isoPlumbPinnedXYRef.current = [...isoRaySelectionRef.current.startXY];
+              } else if (isoRaySelectionRef.current?.kind === 'inverse') {
+                isoPlumbPinnedXYRef.current = [...isoRaySelectionRef.current.targetXY];
+              }
+            } else {
+              isoPlumbPinnedXYRef.current = null;
+            }
+            particleOverlayDirtyRef.current = true;
+          }}
+          rayCount={isoRaySummary.rayCount}
+          branchCount={isoRaySummary.branchCount}
+          isDark={activeTheme.isDark}
+          onClear={() => {
+            isoRaySelectionRef.current = null;
+            isoActiveRaysRef.current = [];
+            isoPlumbPinnedXYRef.current = null;
+            isoPlumbProbeRef.current = null;
+            isoRayPinnedRef.current = false;
+            setIsoRayPinned(false);
+            isoRaySummaryRef.current = { rayCount: 0, branchCount: 0 };
+            setIsoRaySummary({ rayCount: 0, branchCount: 0 });
+            if (isoRayModeRef.current === 'curtain') {
+              isoRayModeRef.current = 'forward';
+              setIsoRayMode('forward');
+            }
+            particleOverlayDirtyRef.current = true;
+          }}
+        />
+      )}
+
       {isCatastropheMode && catastropheIso && (
         <div
           aria-label="Isometric plane labels"
@@ -7719,25 +8558,45 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         >
           {ISO_LAYERS.map((layer, layerIndex) => {
             const { width: vw, height: vh } = catastropheViewportSize;
-            const { cornerX, cornerY } = isometricLayerAnchor(layerIndex, vw, vh);
+            const isoStackOpts: IsoStackOptions = {
+              spread: isoSpread,
+              pairVectors: isoPairVectors,
+              riemannFold: isoRiemannFold,
+            };
+            const { cornerX, cornerY } = isometricLayerAnchor(
+              layerIndex,
+              vw,
+              vh,
+              isoStackOpts
+            );
             const roomOnRight = vw - cornerX;
             const tuckRight = roomOnRight < 224;
             const leaderLen = tuckRight ? 10 : 18;
-            const labelLeft = tuckRight ? Math.max(16, vw - 228) : cornerX + leaderLen + 4;
-            const clampedY = Math.max(18, Math.min(vh - 18, cornerY));
+            // When paired vectors share Z with layers 0 & 1, or spread is very low, keep callouts cleanly separated
+            const isPairedVector = isoPairVectors && (layerIndex === 5 || layerIndex === 6);
+            const labelLeft = tuckRight
+              ? Math.max(16, vw - 228 - (isPairedVector ? 12 : 0))
+              : cornerX + leaderLen + 4 + (isPairedVector ? 12 : 0);
+            const lowSpreadBlend = Math.max(0, 1 - isoSpread / 0.55);
+            const fanCenterY = vh * 0.5;
+            const fanY = fanCenterY - (layerIndex - 3) * 34;
+            const pairedY = cornerY + (isPairedVector ? 18 : 0);
+            const rawLabelY = pairedY * (1 - lowSpreadBlend) + fanY * lowSpreadBlend;
+            const clampedY = Math.max(20, Math.min(vh - 20, rawLabelY));
+            const anchorY = Math.max(18, Math.min(vh - 18, cornerY));
             const isVisible = isoLayerVisible[layerIndex] !== false;
             const layerColor = activeTheme.catastrophe.isoRimHex[layerIndex] ?? layer.color;
             return (
               <React.Fragment key={layer.id}>
-                {/* Corner registration dot + horizontal leader line touching the actual sheet */}
+                {/* Corner registration dot + leader line touching the actual sheet */}
                 <svg
                   className="absolute inset-0 h-full w-full overflow-visible"
                   aria-hidden="true"
                 >
                   <line
                     x1={cornerX}
-                    y1={clampedY}
-                    x2={tuckRight ? labelLeft - 2 : cornerX + leaderLen}
+                    y1={anchorY}
+                    x2={tuckRight ? labelLeft - 2 : labelLeft - 4}
                     y2={clampedY}
                     stroke={layerColor}
                     strokeOpacity={isVisible ? 0.78 : 0.28}
@@ -7746,7 +8605,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   />
                   <circle
                     cx={cornerX}
-                    cy={clampedY}
+                    cy={anchorY}
                     r={2.5}
                     fill={isVisible ? layerColor : 'none'}
                     stroke={layerColor}
@@ -7755,13 +8614,21 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   />
                 </svg>
 
-                {/* Interactive inline toggle anchored directly beside this plane */}
+                {/* Interactive inline toggle anchored directly beside this plane (with Hover-to-Solo) */}
                 <button
                   type="button"
                   aria-pressed={isVisible}
                   aria-label={`${isVisible ? 'Hide' : 'Show'} ${layer.label} layer`}
-                  title={`${isVisible ? 'Click to hide' : 'Click to show'} "${layer.label}" · Double-click to solo`}
+                  title={`${isVisible ? 'Click to hide' : 'Click to show'} "${layer.label}" · Hover to solo · Double-click to isolate`}
                   onPointerDown={(e) => e.stopPropagation()}
+                  onPointerEnter={() => {
+                    hoveredIsoLayerRef.current = layerIndex;
+                  }}
+                  onPointerLeave={() => {
+                    if (hoveredIsoLayerRef.current === layerIndex) {
+                      hoveredIsoLayerRef.current = null;
+                    }
+                  }}
                   onClick={() => {
                     setIsoLayerVisible((prev) => {
                       const next = [...prev];
@@ -7793,8 +8660,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   className={`pointer-events-auto absolute flex max-w-[222px] cursor-pointer items-center gap-1.5 rounded border px-1.5 py-0.5 text-left leading-tight transition ${
                     isVisible
                       ? tuckRight
-                        ? 'border-slate-700/85 bg-[var(--theme-panel)]/92 backdrop-blur-[2px] hover:border-slate-500'
-                        : 'border-slate-800/80 bg-[var(--theme-panel)]/82 hover:border-slate-600 hover:bg-[var(--theme-panel)]/94'
+                        ? 'border-slate-700/85 bg-[var(--theme-panel)]/94 hover:border-slate-500'
+                        : 'border-slate-800/80 bg-[var(--theme-panel)]/85 hover:border-slate-600 hover:bg-[var(--theme-panel)]/95'
                       : 'border-slate-800/50 bg-[var(--theme-panel)]/55 opacity-55 hover:border-slate-700 hover:opacity-85'
                   }`}
                 >
