@@ -5,10 +5,11 @@ import {
 } from '../../utils/catastropheRayTracer.ts';
 import type { MouthFieldType } from '../../utils/wormholeMultiverse.ts';
 import {
-  WORMHOLE_SHAPES,
+  parseWormholeShape,
   wormholeSdf,
   type WormholeShapeId,
 } from '../../utils/wormholeSdf.ts';
+import { isPolyhedronShape } from '../../utils/polyhedra/polyhedronLibrary.ts';
 import { WARP_DOMAIN_MAX, WARP_DOMAIN_MIN } from './pinUtils.ts';
 import type {
   FittedGridMesh,
@@ -80,9 +81,11 @@ export function normalizeAngleRad(angle: number): number {
 }
 
 export function parseShapeId(sdfId: string): WormholeShapeId {
+  const parsed = parseWormholeShape(sdfId);
+  if (parsed !== null) return parsed;
   const num = Number(sdfId);
-  if (Number.isInteger(num) && num >= 0 && num < WORMHOLE_SHAPES.length) {
-    return num as WormholeShapeId;
+  if (Number.isInteger(num) && ((num >= 0 && num < 34) || isPolyhedronShape(num))) {
+    return num;
   }
   return 0;
 }

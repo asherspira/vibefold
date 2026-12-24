@@ -11,6 +11,8 @@ import {
   type SingleGeneratorWorkspace,
 } from './evaluator.ts';
 import { DISPLACEMENT_EPSILON, summarizeWarpPins } from './pinUtils.ts';
+import { WORMHOLE_SHAPES } from '../../utils/wormholeSdf.ts';
+import { getPolyhedronMeta, isPolyhedronShape } from '../../utils/polyhedra/polyhedronLibrary.ts';
 import type {
   SolvedCandidate,
   SolverConstraints,
@@ -24,6 +26,10 @@ export interface SolverProgressEvent {
   stage: SolverProgressStage;
   percent: number;
   detail: string;
+  shapesDone?: number;
+  shapesTotal?: number;
+  bestScore?: number;
+  bestLabel?: string;
 }
 
 export interface SolveWarpResult {
@@ -968,10 +974,24 @@ export function solveWarpToSdf(
 
     if (idx % 3 === 0 || idx === pairs.length - 1) {
       const pct = 6 + Math.round(((idx + 1) / pairs.length) * 32);
+      const bestSoFar = coarseResults.reduce(
+        (best, item) => (item.loss < best.loss ? item : best),
+        coarseResults[0] ?? { sdfId: '', fieldType: 'attractor' as const, params: bestParams, loss: Infinity }
+      );
+      const shapeCount = constraints.candidateSdfIds.length;
+      const shapesDone = Math.min(shapeCount, Math.floor(idx / Math.max(1, constraints.allowedFieldTypes.length)) + 1);
+      const bestShapeId = bestSoFar.sdfId ? parseShapeId(bestSoFar.sdfId) : 0;
+      const bestName = isPolyhedronShape(bestShapeId)
+        ? getPolyhedronMeta(bestShapeId)?.name ?? bestSoFar.sdfId
+        : WORMHOLE_SHAPES.find((s) => s.id === bestShapeId)?.label ?? bestSoFar.sdfId;
       opts?.onProgress?.({
         stage: 'coarse',
         percent: pct,
-        detail: `Coarse sweep ${idx + 1}/${pairs.length} SDF candidates…`,
+        detail: `Shapes ${shapesDone}/${shapeCount} · sweep ${idx + 1}/${pairs.length}`,
+        shapesDone,
+        shapesTotal: shapeCount,
+        bestScore: Number.isFinite(bestSoFar.loss) ? Math.max(0, 100 - bestSoFar.loss * 20) : undefined,
+        bestLabel: bestSoFar.sdfId ? `${bestName} · ${bestSoFar.fieldType}` : undefined,
       });
     }
   }

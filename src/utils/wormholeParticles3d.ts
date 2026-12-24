@@ -1,5 +1,6 @@
 import {
   glueDirectionThroughThroat,
+  glueMouthLocal,
   throatTransitionQuaternion,
   wormholeNormalInto,
   wormholeSdf,
@@ -683,7 +684,11 @@ function transportParticleThroughMouth3D(
     inDir[2],
     hitLnx,
     hitLny,
-    hitLnz
+    hitLnz,
+    hitMouth.shape,
+    hitLpx,
+    hitLpy,
+    hitLpz
   );
 
   const exitLocalN: [number, number, number] = [hitLnx, hitLny, -hitLnz];
@@ -698,9 +703,21 @@ function transportParticleThroughMouth3D(
   );
   const pushAlongDir = Math.max(hitMouth.effectiveR * (0.14 - 0.06 * cosOut), p.radius * 0.55);
 
-  let elx = hitLpx + exitLocalDir[0] * pushAlongDir;
-  let ely = hitLpy + exitLocalDir[1] * pushAlongDir;
-  let elz = -hitLpz + exitLocalDir[2] * pushAlongDir;
+  const gluedHit = glueMouthLocal(
+    hitMouth.shape,
+    hitLpx,
+    hitLpy,
+    hitLpz,
+    inDir[0],
+    inDir[1],
+    inDir[2],
+    hitLnx,
+    hitLny,
+    hitLnz
+  );
+  let elx = gluedHit.exitX + exitLocalDir[0] * pushAlongDir;
+  let ely = gluedHit.exitY + exitLocalDir[1] * pushAlongDir;
+  let elz = gluedHit.exitZ + exitLocalDir[2] * pushAlongDir;
 
   const left = wormholeSdf(
     hitMouth.shape,

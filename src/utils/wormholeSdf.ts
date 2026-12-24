@@ -43,6 +43,20 @@ import {
   sdTube,
   yUpToZUp,
 } from 'sdf-core';
+import {
+  gluePolyhedronDirection,
+  gluePolyhedronPoint,
+} from './polyhedra/polyhedronGlue.ts';
+import {
+  getLoadedPolyhedron,
+  getPolyhedronMeta,
+  isPolyhedronShape,
+  parsePolyhedronShapeName,
+  polyhedronShapeName,
+  POLYHEDRON_COUNT,
+  POLYHEDRON_SHAPE_BASE,
+} from './polyhedra/polyhedronLibrary.ts';
+import { sdPolyhedronMesh } from './polyhedra/polyhedronSdf.ts';
 
 export type WormholeShapeCategory =
   | 'Core'
@@ -309,11 +323,12 @@ export const WORMHOLE_SHAPES = [
   },
 ] as const;
 
-export type WormholeShapeId = (typeof WORMHOLE_SHAPES)[number]['id'];
+export type WormholeShapeId = number;
 
-export type WormholeShapeName = Lowercase<(typeof WORMHOLE_SHAPES)[number]['label']>;
+export type WormholeShapeName = string;
 
 export const MAX_WORMHOLE_SHAPE_ID = WORMHOLE_SHAPES[WORMHOLE_SHAPES.length - 1].id;
+export const MAX_POLYHEDRON_SHAPE_ID = POLYHEDRON_SHAPE_BASE + POLYHEDRON_COUNT - 1;
 
 const SHAPE_NAME_BY_ID: Record<WormholeShapeId, WormholeShapeName> = {
   0: 'sphere',
@@ -452,34 +467,42 @@ const SHAPE_ID_BY_NAME: Record<string, WormholeShapeId> = {
 };
 
 export function wormholeShapeIdToName(id: WormholeShapeId): WormholeShapeName {
-  return SHAPE_NAME_BY_ID[id] ?? 'sphere';
+  const poly = polyhedronShapeName(id);
+  if (poly) return poly;
+  return SHAPE_NAME_BY_ID[id as keyof typeof SHAPE_NAME_BY_ID] ?? 'sphere';
+}
+
+function isKnownShapeId(n: number): boolean {
+  return (
+    Number.isInteger(n) &&
+    ((n >= 0 && n <= MAX_WORMHOLE_SHAPE_ID) || isPolyhedronShape(n))
+  );
 }
 
 /**
- * Parses a wormhole shape from either a human-readable name (e.g. "torus", "Gear")
- * or a numeric ID (0..33). Returns null if the value is not a recognized shape.
+ * Parses a wormhole shape from either a human-readable name (e.g. "torus", "Gear"),
+ * a polyhedron name (`poly:<slug>`), or a numeric ID. Returns null if unrecognized.
+ * Polyhedron slugs keep their original casing.
  */
 export function parseWormholeShape(value: unknown): WormholeShapeId | null {
   if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
+    const trimmed = value.trim();
+    const poly = parsePolyhedronShapeName(trimmed);
+    if (poly !== null) return poly;
+    const normalized = trimmed.toLowerCase();
     if (normalized in SHAPE_ID_BY_NAME) {
       return SHAPE_ID_BY_NAME[normalized];
     }
     if (/^\d+$/.test(normalized)) {
       const n = Number(normalized);
-      if (Number.isInteger(n) && n >= 0 && n <= MAX_WORMHOLE_SHAPE_ID) {
-        return n as WormholeShapeId;
+      if (isKnownShapeId(n)) {
+        return n;
       }
     }
     return null;
   }
-  if (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= MAX_WORMHOLE_SHAPE_ID
-  ) {
-    return value as WormholeShapeId;
+  if (typeof value === 'number' && isKnownShapeId(value)) {
+    return value;
   }
   return null;
 }
@@ -694,6 +717,15 @@ export function wormholeSdf(
   const qz = z / sz;
   const q: readonly [number, number, number] = [qx, qy, qz];
   const sMin = Math.min(sx, sy, sz);
+  if (isPolyhedronShape(shape)) {
+    const mesh = getLoadedPolyhedron(shape);
+    if (!mesh) {
+      return sMin * (Math.hypot(qx, qy, qz) - r);
+    }
+    const toMesh = mesh.circumradius / r;
+    const dist = sdPolyhedronMesh(mesh, qx * toMesh, qy * toMesh, qz * toMesh);
+    return sMin * dist * (r / mesh.circumradius);
+  }
   switch (shape) {
     case 2:
       return sMin * sdCylinder(q, 0.85 * r, 1.45 * r);
@@ -860,8 +892,30 @@ export function glueDirectionThroughThroat(
   dz: number,
   nx: number,
   ny: number,
-  nz: number
+  nz: number,
+  shape?: number,
+  px?: number,
+  py?: number,
+  pz?: number
 ): [number, number, number] {
+  if (shape !== undefined && isPolyhedronShape(shape)) {
+    const meta = getPolyhedronMeta(shape);
+    const mesh = getLoadedPolyhedron(shape);
+    const mode = mesh?.glueMode ?? meta?.glueMode ?? 'approximate';
+    return gluePolyhedronDirection(
+      mesh,
+      mode,
+      px ?? 0,
+      py ?? 0,
+      pz ?? 0,
+      dx,
+      dy,
+      dz,
+      nx,
+      ny,
+      nz
+    );
+  }
   const dn = dx * nx + dy * ny + dz * nz;
   const rx = dx - 2 * dn * nx;
   const ry = dy - 2 * dn * ny;
@@ -922,6 +976,14 @@ export function throatCrossing(
   let ex = sx;
   let ey = sy;
   let ez = -sz;
+  if (isPolyhedronShape(shape)) {
+    const meta = getPolyhedronMeta(shape);
+    const mesh = getLoadedPolyhedron(shape);
+    const mapped = gluePolyhedronPoint(mesh, mesh?.glueMode ?? meta?.glueMode ?? 'approximate', sx, sy, sz);
+    ex = mapped[0];
+    ey = mapped[1];
+    ez = mapped[2];
+  }
   for (let i = 0; i < 5; i++) {
     const ef = wormholeSdf(shape, ex, ey, ez, r, scale);
     if (ef > effR * 0.12) break;
@@ -932,4 +994,47 @@ export function throatCrossing(
     ez += en[2] * push;
   }
   return { exitX: ex, exitY: ey, exitZ: ez, nx: sn[0], ny: sn[1], nz: sn[2] };
+}
+
+/**
+ * Maps a mouth-local hit point and incoming direction across the throat.
+ * Core shapes and mirror-xy / approximate polyhedra use R_z. Radial-star
+ * polyhedra remap the point through r(d) and, by default, the Jacobian.
+ */
+export function glueMouthLocal(
+  shape: number,
+  hitX: number,
+  hitY: number,
+  hitZ: number,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  nx: number,
+  ny: number,
+  nz: number
+): { exitX: number; exitY: number; exitZ: number; dirX: number; dirY: number; dirZ: number } {
+  if (isPolyhedronShape(shape)) {
+    const meta = getPolyhedronMeta(shape);
+    const mesh = getLoadedPolyhedron(shape);
+    const mode = mesh?.glueMode ?? meta?.glueMode ?? 'approximate';
+    const mapped = gluePolyhedronPoint(mesh, mode, hitX, hitY, hitZ);
+    const dir = gluePolyhedronDirection(mesh, mode, hitX, hitY, hitZ, dirX, dirY, dirZ, nx, ny, nz);
+    return {
+      exitX: mapped[0],
+      exitY: mapped[1],
+      exitZ: mapped[2],
+      dirX: dir[0],
+      dirY: dir[1],
+      dirZ: dir[2],
+    };
+  }
+  const dir = glueDirectionThroughThroat(dirX, dirY, dirZ, nx, ny, nz);
+  return {
+    exitX: hitX,
+    exitY: hitY,
+    exitZ: -hitZ,
+    dirX: dir[0],
+    dirY: dir[1],
+    dirZ: dir[2],
+  };
 }

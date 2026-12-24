@@ -588,6 +588,7 @@ test('serializeMultiverseGraph and parseMultiverseGraphJson persist multi-univer
 
 test('fieldType packs losslessly alongside shapeId into uMouthData texel 2 .w and round-trips JSON', () => {
   const shapes = Array.from({ length: 34 }, (_, i) => i as Parameters<typeof packShapeAndFieldType>[0]);
+  shapes.push(64, 100, 1164);
   const fieldTypes: readonly MouthFieldType[] = [0, 1, 2];
 
   for (const shape of shapes) {
@@ -607,7 +608,7 @@ test('fieldType packs losslessly alongside shapeId into uMouthData texel 2 .w an
   assert.equal(packedBuf.universeCount, 4);
   assert.equal(packedBuf.mouthCount, 6);
 
-  // Verify each mouth row in R0 (first 3 rows) carries the exact packed shape + fieldType * 64
+  // Verify each mouth row in R0 (first 3 rows) carries the exact packed shape + fieldType * 4096
   const expected = [
     { shape: 0, fieldType: 1 }, // Primary Cusp Fold
     { shape: 3, fieldType: 2 }, // Ridge Repeller

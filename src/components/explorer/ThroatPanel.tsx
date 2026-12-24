@@ -3,10 +3,11 @@ import { ChevronDown } from 'lucide-react';
 import type { WormholeEdge } from '../../utils/wormholeMultiverse';
 import {
   DEFAULT_SHAPE_SCALE,
-  WORMHOLE_SHAPE_CATEGORIES,
   WORMHOLE_SHAPES,
   type WormholeShapeId,
 } from '../../utils/wormholeSdf';
+import { PolyhedronShapePicker } from '../polyhedra/PolyhedronShapePicker';
+import { getPolyhedronMeta, isPolyhedronShape } from '../../utils/polyhedra/polyhedronLibrary.ts';
 import { TouchNumberField } from '../ui/TouchNumberField';
 import { LinkedScaleField } from '../ui/LinkedScaleField';
 import { Vec3Field } from '../ui/Vec3Field';
@@ -44,6 +45,7 @@ export const ThroatPanel: React.FC<ThroatPanelProps> = ({
   }
 
   const shapeMeta = WORMHOLE_SHAPES[wormhole.shape] ?? WORMHOLE_SHAPES[0];
+  const polyMeta = isPolyhedronShape(wormhole.shape) ? getPolyhedronMeta(wormhole.shape) : null;
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -52,7 +54,8 @@ export const ThroatPanel: React.FC<ThroatPanelProps> = ({
         <span className="text-[10.5px] font-semibold text-slate-200">Throat shape</span>
         <span className="font-mono text-[9.5px] text-slate-400 tabular-nums">
           {headerNote ? `${headerNote} · ` : ''}
-          {shapeMeta.category} · {wormhole.shape + 1}/{WORMHOLE_SHAPES.length}
+          {polyMeta ? polyMeta.category : shapeMeta.category} ·{' '}
+          {polyMeta ? polyMeta.name : `${wormhole.shape + 1}/${WORMHOLE_SHAPES.length}`}
         </span>
       </div>
 
@@ -72,27 +75,16 @@ export const ThroatPanel: React.FC<ThroatPanelProps> = ({
         >
           ‹
         </button>
-        <select
-          aria-label="Throat shape"
+        <PolyhedronShapePicker
           value={wormhole.shape}
-          onChange={(e) =>
+          onChange={(shape) =>
             onUpdateWormhole(wormhole.id, (wh) => ({
               ...wh,
-              shape: Number(e.target.value) as WormholeShapeId,
+              shape,
             }))
           }
-          className="h-9 min-w-0 flex-1 rounded border border-fuchsia-400/55 bg-slate-900 px-2 text-xs font-semibold text-fuchsia-100 outline-none transition hover:border-fuchsia-400 focus:border-fuchsia-400"
-        >
-          {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
-            <optgroup key={category} label={category} className="bg-slate-950 text-slate-300">
-              {WORMHOLE_SHAPES.filter((opt) => opt.category === category).map((opt) => (
-                <option key={opt.id} value={opt.id} className="bg-slate-900 text-slate-100">
-                  {opt.label}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
+          selectClassName="h-9 min-w-0 flex-1 rounded border border-fuchsia-400/55 bg-slate-900 px-2 text-xs font-semibold text-fuchsia-100 outline-none transition hover:border-fuchsia-400 focus:border-fuchsia-400"
+        />
         <button
           type="button"
           aria-label="Next throat shape"
@@ -109,7 +101,9 @@ export const ThroatPanel: React.FC<ThroatPanelProps> = ({
       </div>
 
       <div className="flex flex-col gap-0.5">
-        <p className="text-[10.5px] leading-snug text-slate-300">{shapeMeta.title}</p>
+        <p className="text-[10.5px] leading-snug text-slate-300">
+          {polyMeta ? `${polyMeta.name} · ${polyMeta.quality.glue_note}` : shapeMeta.title}
+        </p>
         <p className="text-[10px] leading-snug text-slate-500">
           Light bends along the surface normal. Crossing the throat preserves vertical orientation across universes without flipping the horizon.
         </p>

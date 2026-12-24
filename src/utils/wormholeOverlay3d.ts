@@ -6,6 +6,7 @@ import type {
   WormholeMouthPlacement,
 } from './wormholeMultiverse.ts';
 import { TETRA_LOBE_AXES, type WormholeShapeId } from './wormholeSdf.ts';
+import { getLoadedPolyhedron, isPolyhedronShape } from './polyhedra/polyhedronLibrary.ts';
 import type { WormholeThemeColors } from './paletteTheme.ts';
 
 function mergeLineGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
@@ -84,6 +85,30 @@ function signedPow(v: number, p: number): number {
  * at unit radius (scaled afterwards by [radius * sx, radius * sy, radius * sz]).
  */
 function createUnitShapeWireframeGeometry(shape: WormholeShapeId): THREE.BufferGeometry {
+  if (isPolyhedronShape(shape)) {
+    const mesh = getLoadedPolyhedron(shape);
+    if (mesh && mesh.triangleCount > 0) {
+      const positions = new Float32Array(mesh.triangleCount * 6 * 3);
+      let w = 0;
+      const scale = mesh.unitScale;
+      for (let t = 0; t < mesh.triangleCount; t++) {
+        const ids = [mesh.indices[t * 3], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2], mesh.indices[t * 3]];
+        for (let e = 0; e < 3; e++) {
+          const a = ids[e] * 3;
+          const b = ids[e + 1] * 3;
+          positions[w++] = mesh.positions[a] * scale;
+          positions[w++] = mesh.positions[a + 1] * scale;
+          positions[w++] = mesh.positions[a + 2] * scale;
+          positions[w++] = mesh.positions[b] * scale;
+          positions[w++] = mesh.positions[b + 1] * scale;
+          positions[w++] = mesh.positions[b + 2] * scale;
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      return geo;
+    }
+  }
   switch (shape) {
     case 1:
       return makeEdges(new THREE.BoxGeometry(2.4, 1.44, 1.8), 15);

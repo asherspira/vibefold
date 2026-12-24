@@ -5,6 +5,7 @@ import {
   type WormholeEdge,
 } from '../../utils/wormholeMultiverse.ts';
 import { WORMHOLE_SHAPES } from '../../utils/wormholeSdf.ts';
+import { getPolyhedronMeta, isPolyhedronShape } from '../../utils/polyhedra/polyhedronLibrary.ts';
 import {
   clampCandidateParams,
   parseShapeId,
@@ -34,6 +35,7 @@ export function buildGeneratorFromCandidate(
   const base = createCatastropheGenerator(graph, mouthField);
   const shapeId = parseShapeId(candidate.sdfId);
   const shapeMeta = WORMHOLE_SHAPES.find((s) => s.id === shapeId);
+  const polyMeta = isPolyhedronShape(shapeId) ? getPolyhedronMeta(shapeId) : null;
   const fieldLabel =
     candidate.fieldType === 'cusp'
       ? 'Cusp'
@@ -62,7 +64,7 @@ export function buildGeneratorFromCandidate(
 
   return {
     ...base,
-    name: `Fitted ${shapeMeta?.label ?? 'SDF'} (${fieldLabel})`,
+    name: `Fitted ${polyMeta?.name ?? shapeMeta?.label ?? 'SDF'} (${fieldLabel})`,
     shape: shapeId,
     fieldType: mouthField,
     radius: roundParam(params.throatRadius, 4),

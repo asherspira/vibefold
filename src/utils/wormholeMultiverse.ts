@@ -31,7 +31,7 @@ export const IDENTITY_QUATERNION: Quat4 = [0, 0, 0, 1];
  * uMouthData (width = 4, height = max(1, mouthCount), RGBA32F):
  *   texel(0, m) = (centerX, centerY, centerZ, radius)
  *   texel(1, m) = (quatX, quatY, quatZ, quatW)
- *   texel(2, m) = (scaleX, scaleY, scaleZ, shapeId + fieldType * 64)
+ *   texel(2, m) = (scaleX, scaleY, scaleZ, shapeId + fieldType * 4096)
  *   texel(3, m) = (gravityRatio, universeIndex, destUniverseIndex, destMouthIndex)
  */
 export const UNIVERSE_TEXELS_PER_ROW = 5;
@@ -124,7 +124,7 @@ export const MOUTH_FIELD_TYPES: readonly MouthFieldTypeMeta[] = [
   },
 ];
 
-export const MOUTH_FIELD_PACK_STRIDE = 64;
+export const MOUTH_FIELD_PACK_STRIDE = 4096;
 
 export function mouthFieldTypeToName(id: MouthFieldType): MouthFieldTypeName {
   if (id === 1) return 'cusp';
@@ -505,7 +505,11 @@ export function crossMouthWorld(
     localFwd[2],
     crossed.nx,
     crossed.ny,
-    crossed.nz
+    crossed.nz,
+    wh.shape,
+    localOffset[0],
+    localOffset[1],
+    localOffset[2]
   );
 
   const exitWorldOffset = quatRotateVec3(dstQuat, [crossed.exitX, crossed.exitY, crossed.exitZ]);
@@ -770,7 +774,7 @@ export function packMultiverseToFloatBuffers(
     mouthData[base + 6] = entry.quaternion[2];
     mouthData[base + 7] = entry.quaternion[3];
 
-    // Texel 2: (scale.xyz, shapeId + fieldType * 64)
+    // Texel 2: (scale.xyz, shapeId + fieldType * 4096)
     mouthData[base + 8] = entry.scale[0];
     mouthData[base + 9] = entry.scale[1];
     mouthData[base + 10] = entry.scale[2];
@@ -1200,7 +1204,7 @@ export function getShapeBoundingMultiplier(shape: WormholeShapeId): number {
       return Math.hypot(1.06, 0.28);
     case 0:
     default:
-      return 1.0;
+      return shape >= 64 ? 1.15 : 1.0;
   }
 }
 

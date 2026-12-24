@@ -2,6 +2,7 @@ import {
   DEFAULT_SHAPE_SCALE,
   TETRA_LOBE_AXES,
   throatTransitionQuaternion,
+  glueMouthLocal,
   wormholeNormal,
   wormholeSdf,
   type ShapeScale,
@@ -492,10 +493,22 @@ function computeThroatPortals(
   // outward normal (nA.x, nA.y, -nA.z). Place exitPos at exitMargin
   // (~hitEps + 0.06r) to match where head-on rays emerge in the destination
   // universe, preventing any magnification or orientation snap across crossing.
+  const glued = glueMouthLocal(
+    shape,
+    surfacePoint[0],
+    surfacePoint[1],
+    surfacePoint[2],
+    -nA[0],
+    -nA[1],
+    -nA[2],
+    nA[0],
+    nA[1],
+    nA[2]
+  );
   const rawExit: Vec3 = [
-    surfacePoint[0] + nA[0] * exitMargin,
-    surfacePoint[1] + nA[1] * exitMargin,
-    -surfacePoint[2] - nA[2] * exitMargin,
+    glued.exitX + nA[0] * exitMargin,
+    glued.exitY + nA[1] * exitMargin,
+    glued.exitZ - nA[2] * exitMargin,
   ];
   const exitPos = pushOutsideThroat(rawExit, shape, r, exitMargin, scale);
   return { entryPos, exitPos, entryNormal: nA };

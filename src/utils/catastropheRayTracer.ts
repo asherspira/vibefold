@@ -9,7 +9,7 @@
  * interactively on the main thread.
  */
 
-import { wormholeNormalInto, wormholeSdf } from './wormholeSdf.ts';
+import { glueMouthLocal, wormholeNormalInto, wormholeSdf } from './wormholeSdf.ts';
 import type { CpuMouth, CpuMultiverse } from './catastropheMetric.ts';
 
 export const ISO_ORTHO_START_Z = 4.0;
@@ -422,21 +422,32 @@ function marchOrthoRayInto(
         waypointsOut.push({ pos: [px, py, pz], sheetId: currentUniverse });
       }
 
-      const dotRN = hitLrx * hitLnx + hitLry * hitLny + hitLrz * hitLnz;
-      const refX = hitLrx - 2.0 * dotRN * hitLnx;
-      const refY = hitLry - 2.0 * dotRN * hitLny;
-      const refZ = -(hitLrz - 2.0 * dotRN * hitLnz);
+      const glued = glueMouthLocal(
+        hitMouth.shape,
+        hitLpx,
+        hitLpy,
+        hitLpz,
+        hitLrx,
+        hitLry,
+        hitLrz,
+        hitLnx,
+        hitLny,
+        hitLnz
+      );
+      const refX = glued.dirX;
+      const refY = glued.dirY;
+      const refZ = glued.dirZ;
       const cosOut = Math.max(
         0.0,
-        Math.min(1.0, refX * hitLnx + refY * hitLny - refZ * hitLnz)
+        Math.min(1.0, refX * hitLnx + refY * hitLny + refZ * -hitLnz)
       );
       const tSmooth = Math.max(0.0, Math.min(1.0, (cosOut - 0.15) / 0.5));
       const sSmooth = tSmooth * tSmooth * (3.0 - 2.0 * tSmooth);
       const exitStep = 0.28 + (0.06 - 0.28) * sSmooth;
 
-      let elx = hitLpx + refX * hitMouth.effectiveR * exitStep;
-      let ely = hitLpy + refY * hitMouth.effectiveR * exitStep;
-      let elz = -hitLpz + refZ * hitMouth.effectiveR * exitStep;
+      let elx = glued.exitX + refX * hitMouth.effectiveR * exitStep;
+      let ely = glued.exitY + refY * hitMouth.effectiveR * exitStep;
+      let elz = glued.exitZ + refZ * hitMouth.effectiveR * exitStep;
 
       const left = wormholeSdf(hitMouth.shape, elx, ely, elz, hitMouth.radius, hitMouth.scale);
       if (left < hitEpsBest) {
