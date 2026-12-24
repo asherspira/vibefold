@@ -1,8 +1,12 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { UniverseNode, UniverseSkyMode } from '../../utils/wormholeMultiverse';
 import type { ResolvedPaletteTheme } from '../../utils/paletteTheme';
-import { GridLineOverridesEditor } from '../GridLineOverridesEditor';
+import {
+  GridLineOverridesEditor,
+  type GridLinePreviewSelection,
+  type UniverseGridLinePreview,
+} from '../GridLineOverridesEditor';
 import { TouchNumberField } from '../ui/TouchNumberField';
 
 export interface UniverseSkyMeta {
@@ -46,6 +50,7 @@ export interface SkyPanelProps {
   onUpdateUniverse: (universeId: string, patch: Partial<UniverseNode>) => void;
   onUpload: (universeId: string, file: File) => void;
   onClear: (universeId: string) => void;
+  onPreviewGridLine?: (preview: UniverseGridLinePreview | null) => void;
   activeTheme: ResolvedPaletteTheme;
 }
 
@@ -55,10 +60,34 @@ export const SkyPanel: React.FC<SkyPanelProps> = ({
   onUpdateUniverse,
   onUpload,
   onClear,
+  onPreviewGridLine,
   activeTheme,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const universeId = universe?.id ?? null;
+  const handlePreviewLine = useCallback(
+    (selection: GridLinePreviewSelection | null) => {
+      if (!onPreviewGridLine) return;
+      if (!selection || !universeId) {
+        onPreviewGridLine(null);
+      } else {
+        onPreviewGridLine({ ...selection, universeId });
+      }
+    },
+    [onPreviewGridLine, universeId]
+  );
+
+  // Clear any temporary preview if the active universe changes, sky mode switches, or section collapses
+  useEffect(() => {
+    if (!advancedOpen || universe?.skyMode !== 'grid') {
+      onPreviewGridLine?.(null);
+    }
+    return () => {
+      onPreviewGridLine?.(null);
+    };
+  }, [advancedOpen, universe?.id, universe?.skyMode, onPreviewGridLine]);
 
   if (!universe) {
     return (
@@ -387,6 +416,7 @@ export const SkyPanel: React.FC<SkyPanelProps> = ({
                 onChangeLatOverrides={(next) =>
                   onUpdateUniverse(universe.id, { gridLatOverrides: next })
                 }
+                onPreviewLine={handlePreviewLine}
               />
             </div>
           )}

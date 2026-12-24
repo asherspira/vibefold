@@ -41,6 +41,8 @@ export interface InitialGuess {
   distortionStrength: number;
   rotation: number;
   anisotropyRatio: number;
+  /** Weighted RMS perpendicular residual of the radial-line intersection (null if unavailable). */
+  radialLineResidual: number | null;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -51,21 +53,29 @@ function isZRotationInvariant(sdfId: string, fieldType: WarpFieldType): boolean 
   return sdfId === '0' && fieldType !== 'cusp';
 }
 
+interface RadialCenterEstimate {
+  center: [number, number];
+  lineResidual: number;
+}
+
 /**
  * Closed-form 2x2 least-squares intersection of pin deflection lines
  * L_i: start_i + t * (target_i - start_i).
- * For any radial attractor or repeller (even under extreme Einstein-ring lensing),
- * every non-throat deflection line passes directly through the SDF center (x0, y0).
+ * Exact only for axisymmetric/isotropic radial lenses (e.g. an unstretched sphere),
+ * where every non-throat deflection line passes through (x0, y0). Anisotropic, tilted,
+ * or faceted shapes (e.g. a rotated cuboid) have non-central face-normal gradients,
+ * so callers must inspect `lineResidual` before trusting this center.
  */
 function estimateRadialIntersectionCenter(
   pins: readonly WarpPin[]
-): [number, number] | null {
+): RadialCenterEstimate | null {
   let a11 = 0;
   let a12 = 0;
   let a22 = 0;
   let b1 = 0;
   let b2 = 0;
   let count = 0;
+  let totalW = 0;
 
   for (let i = 0; i < pins.length; i++) {
     const p = pins[i];
@@ -85,10 +95,11 @@ function estimateRadialIntersectionCenter(
     a22 += w * ny * ny;
     b1 += w * nx * rhs;
     b2 += w * ny * rhs;
+    totalW += w;
     count++;
   }
 
-  if (count < 2) return null;
+  if (count < 2 || totalW <= 1e-6) return null;
   const trace = a11 + a22;
   const det = a11 * a22 - a12 * a12;
   if (trace <= 1e-6 || det <= 0.04 * trace * trace) return null;
@@ -98,10 +109,31 @@ function estimateRadialIntersectionCenter(
   if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
   if (Math.abs(cx) > 4.2 || Math.abs(cy) > 4.2) return null;
 
-  return [
-    clamp(cx, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
-    clamp(cy, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
-  ];
+  // Measure weighted RMS perpendicular distance of (cx, cy) from each deflection line
+  let sumSqPerp = 0;
+  for (let i = 0; i < pins.length; i++) {
+    const p = pins[i];
+    if (p.expectThroat) continue;
+    const dx = p.targetXY[0] - p.startXY[0];
+    const dy = p.targetXY[1] - p.startXY[1];
+    const len = Math.hypot(dx, dy);
+    if (len <= DISPLACEMENT_EPSILON) continue;
+
+    const nx = -dy / len;
+    const ny = dx / len;
+    const w = Math.max(0.01, p.weight ?? 1) * Math.min(len, 2.5);
+    const perp = nx * (cx - p.startXY[0]) + ny * (cy - p.startXY[1]);
+    sumSqPerp += w * perp * perp;
+  }
+  const lineResidual = Math.sqrt(sumSqPerp / totalW);
+
+  return {
+    center: [
+      clamp(cx, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
+      clamp(cy, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
+    ],
+    lineResidual,
+  };
 }
 
 /**
@@ -165,7 +197,29 @@ export function estimateInitialGuess(pins: readonly WarpPin[]): InitialGuess {
     }
   }
 
-  const radialCenter = estimateRadialIntersectionCenter(pins);
+  const radialEstimate = estimateRadialIntersectionCenter(pins);
+  const radialLineResidual = radialEstimate ? radialEstimate.lineResidual : null;
+  const RADIAL_TRUST_THRESHOLD = 0.28;
+  const radialCenter =
+    radialEstimate && radialEstimate.lineResidual <= RADIAL_TRUST_THRESHOLD
+      ? radialEstimate.center
+      : null;
+
+  const midCenter: [number, number] | null =
+    sumMidW > 1e-6
+      ? [
+          clamp(midX / sumMidW, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
+          clamp(midY / sumMidW, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
+        ]
+      : null;
+
+  const throatCentroid: [number, number] | null =
+    throatCount > 0
+      ? [
+          clamp(throatX / throatCount, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
+          clamp(throatY / throatCount, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
+        ]
+      : null;
 
   let attractorCenter: [number, number] = [0, 0];
   let repellerCenter: [number, number] = [0, 0];
@@ -174,20 +228,12 @@ export function estimateInitialGuess(pins: readonly WarpPin[]): InitialGuess {
   if (radialCenter) {
     attractorCenter = radialCenter;
     repellerCenter = radialCenter;
-    cuspCenter =
-      sumMidW > 1e-6
-        ? [
-            clamp(midX / sumMidW, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
-            clamp(midY / sumMidW, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
-          ]
-        : radialCenter;
-  } else if (throatCount > 0) {
-    const tx = clamp(throatX / throatCount, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax);
-    const ty = clamp(throatY / throatCount, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax);
-    attractorCenter = [tx, ty];
-    repellerCenter = [tx, ty];
-    cuspCenter = [tx, ty];
-  } else if (sumMidW > 1e-6) {
+    cuspCenter = midCenter ?? radialCenter;
+  } else if (throatCentroid) {
+    attractorCenter = throatCentroid;
+    repellerCenter = throatCentroid;
+    cuspCenter = midCenter ?? throatCentroid;
+  } else if (sumMidW > 1e-6 && midCenter) {
     attractorCenter = [
       clamp(targetX / sumTargetW, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
       clamp(targetY / sumTargetW, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
@@ -196,16 +242,23 @@ export function estimateInitialGuess(pins: readonly WarpPin[]): InitialGuess {
       clamp(startX / sumStartW, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
       clamp(startY / sumStartW, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
     ];
-    cuspCenter = [
-      clamp(midX / sumMidW, SOLVER_BOUNDS.xMin, SOLVER_BOUNDS.xMax),
-      clamp(midY / sumMidW, SOLVER_BOUNDS.yMin, SOLVER_BOUNDS.yMax),
-    ];
+    cuspCenter = midCenter;
   }
 
-  // Estimate throat radius safely around throat pins or inside non-throat pins
+  // Estimate throat radius so it contains all expectThroat pins while respecting outer non-throat pins
   let throatRadius = 0.72;
+  let minNonThroatDist = Infinity;
+  for (const p of pins) {
+    if (p.expectThroat) continue;
+    const d = Math.hypot(
+      p.startXY[0] - attractorCenter[0],
+      p.startXY[1] - attractorCenter[1]
+    );
+    if (d < minNonThroatDist) minNonThroatDist = d;
+  }
+
   if (throatCount > 0) {
-    let maxThroatDist = 0.3;
+    let maxThroatDist = 0;
     for (const p of pins) {
       if (!p.expectThroat) continue;
       const d = Math.hypot(
@@ -214,19 +267,25 @@ export function estimateInitialGuess(pins: readonly WarpPin[]): InitialGuess {
       );
       if (d > maxThroatDist) maxThroatDist = d;
     }
-    throatRadius = clamp(maxThroatDist * 0.62, 0.38, 1.25);
-  } else {
-    let minNonThroatDist = Infinity;
-    for (const p of pins) {
-      const d = Math.hypot(
-        p.startXY[0] - cuspCenter[0],
-        p.startXY[1] - cuspCenter[1]
+
+    if (maxThroatDist > 1e-4) {
+      const minContaining = maxThroatDist * 1.05;
+      const rawRadius =
+        Number.isFinite(minNonThroatDist) && minNonThroatDist > minContaining
+          ? Math.min(maxThroatDist * 1.18, 0.5 * (maxThroatDist + minNonThroatDist))
+          : maxThroatDist * 1.08;
+      throatRadius = clamp(
+        Math.max(minContaining, rawRadius),
+        SOLVER_BOUNDS.radiusMin,
+        SOLVER_BOUNDS.radiusMax
       );
-      if (d < minNonThroatDist) minNonThroatDist = d;
+    } else if (Number.isFinite(minNonThroatDist)) {
+      throatRadius = clamp(minNonThroatDist * 0.5, 0.35, 1.15);
+    } else {
+      throatRadius = 0.55;
     }
-    if (Number.isFinite(minNonThroatDist)) {
-      throatRadius = clamp(minNonThroatDist * 0.58, 0.32, 1.15);
-    }
+  } else if (Number.isFinite(minNonThroatDist)) {
+    throatRadius = clamp(minNonThroatDist * 0.58, 0.32, 1.15);
   }
 
   // Estimate distortion strength from non-throat pin deflections only
@@ -267,6 +326,7 @@ export function estimateInitialGuess(pins: readonly WarpPin[]): InitialGuess {
     distortionStrength,
     rotation,
     anisotropyRatio,
+    radialLineResidual,
   };
 }
 
@@ -292,10 +352,10 @@ interface SimplexVertex {
  * Optimization modes for hierarchical Nelder-Mead:
  * - 'core4': [x, y, strength, radius] (isotropic Sphere)
  * - 'core5': [x, y, rotZ, strength, radius] (isotropic oriented SDF)
- * - 'aniso7': [x, y, rotZ, strength, radius, scaleX, scaleY] (stretched 2D ellipsoid / Sphere)
+ * - 'aniso8': [x, y, rotZ, strength, radius, scaleX, scaleY, scaleZ] (3-axis stretched ellipsoid without tilt degeneracy)
  * - 'full10': [x, y, rotZ, rotX, rotY, strength, radius, scaleX, scaleY, scaleZ] (full 3D tilt & stretch)
  */
-type OptimizationMode = 'core4' | 'core5' | 'aniso7' | 'full10';
+type OptimizationMode = 'core4' | 'core5' | 'aniso8' | 'full10';
 
 function packParamsForMode(
   params: CandidateParams,
@@ -316,7 +376,7 @@ function packParamsForMode(
         params.throatRadius,
       ];
       break;
-    case 'aniso7':
+    case 'aniso8':
       vec = [
         params.x,
         params.y,
@@ -325,6 +385,7 @@ function packParamsForMode(
         params.throatRadius,
         params.scaleX,
         params.scaleY,
+        params.scaleZ,
       ];
       break;
     case 'full10':
@@ -360,11 +421,12 @@ function clampVecForMode(
   } else if (mode === 'core5') {
     vec[3] = clamp(vec[3], SOLVER_BOUNDS.strengthMin, SOLVER_BOUNDS.strengthMax);
     vec[4] = clamp(vec[4], SOLVER_BOUNDS.radiusMin, SOLVER_BOUNDS.radiusMax);
-  } else if (mode === 'aniso7') {
+  } else if (mode === 'aniso8') {
     vec[3] = clamp(vec[3], SOLVER_BOUNDS.strengthMin, SOLVER_BOUNDS.strengthMax);
     vec[4] = clamp(vec[4], SOLVER_BOUNDS.radiusMin, SOLVER_BOUNDS.radiusMax);
     vec[5] = clamp(vec[5], SOLVER_BOUNDS.scaleMin, SOLVER_BOUNDS.scaleMax);
     vec[6] = clamp(vec[6], SOLVER_BOUNDS.scaleMin, SOLVER_BOUNDS.scaleMax);
+    vec[7] = clamp(vec[7], SOLVER_BOUNDS.scaleMin, SOLVER_BOUNDS.scaleMax);
   } else {
     vec[3] = clamp(vec[3], SOLVER_BOUNDS.tiltMin, SOLVER_BOUNDS.tiltMax);
     vec[4] = clamp(vec[4], SOLVER_BOUNDS.tiltMin, SOLVER_BOUNDS.tiltMax);
@@ -408,7 +470,7 @@ function unpackParamsForMode(
         distortionStrength: vec[3],
         throatRadius: vec[4],
       };
-    case 'aniso7':
+    case 'aniso8':
       return {
         ...base,
         x: vec[0],
@@ -419,6 +481,7 @@ function unpackParamsForMode(
         throatRadius: vec[4],
         scaleX: vec[5],
         scaleY: vec[6],
+        scaleZ: vec[7],
       };
     case 'full10':
       return {
@@ -460,8 +523,8 @@ function getDeltasForMode(
     case 'core5':
       deltas = [dPos, dPos, dRot, dStr, dRad];
       break;
-    case 'aniso7':
-      deltas = [dPos, dPos, dRot, dStr, dRad, dScale, dScale];
+    case 'aniso8':
+      deltas = [dPos, dPos, dRot, dStr, dRad, dScale, dScale, dScale];
       break;
     case 'full10':
       deltas = [dPos, dPos, dRot, dTilt, dTilt, dStr, dRad, dScale, dScale, dScale * 0.85];
@@ -780,7 +843,7 @@ export function solveWarpToSdf(
     // Secondary center check if cusp/midpoint center differs meaningfully from primary center
     const altCenter = guess.cuspCenter;
     if (
-      Math.hypot(altCenter[0] - primaryCenter[0], altCenter[1] - primaryCenter[1]) > 0.35
+      Math.hypot(altCenter[0] - primaryCenter[0], altCenter[1] - primaryCenter[1]) > 0.2
     ) {
       const altCandidate = clampCandidateParams({
         ...bestParams,
@@ -837,7 +900,7 @@ export function solveWarpToSdf(
       }
     }
 
-    // Optional coarse anisotropic stretch + 3D tilt probes
+    // Optional coarse anisotropic stretch (including Z-axis elongation/compression) + 3D tilt probes
     if (allowAniso) {
       const extraProbes: CandidateParams[] = [
         clampCandidateParams({
@@ -851,6 +914,25 @@ export function solveWarpToSdf(
           rotation: normalizeAngleRad(guess.rotation + Math.PI * 0.5),
           scaleX: clamp(stretchFactor * 1.25, 1.15, 2.0),
           scaleY: clamp(1 / (stretchFactor * 1.1), 0.5, 0.88),
+        }),
+        clampCandidateParams({
+          ...bestParams,
+          scaleZ: 1.65,
+        }),
+        clampCandidateParams({
+          ...bestParams,
+          scaleZ: 1.65,
+          throatRadius: Math.min(bestParams.throatRadius * 0.55, 0.72),
+          distortionStrength: Math.max(bestParams.distortionStrength, 1.1),
+        }),
+        clampCandidateParams({
+          ...bestParams,
+          scaleZ: 0.62,
+        }),
+        clampCandidateParams({
+          ...bestParams,
+          scaleZ: 0.62,
+          throatRadius: Math.max(bestParams.throatRadius * 1.25, 0.85),
         }),
       ];
       if (sdfId !== '0') {
@@ -936,7 +1018,7 @@ export function solveWarpToSdf(
           80
         );
       })
-      .sort((a, b) => a.rmsError - b.rmsError);
+      .sort((a, b) => a.objectiveLoss - b.objectiveLoss || a.rmsError - b.rmsError);
     opts.onInterimCandidates(stage1Preview);
   }
 
@@ -1029,7 +1111,7 @@ export function solveWarpToSdf(
           80
         );
       })
-      .sort((a, b) => a.rmsError - b.rmsError);
+      .sort((a, b) => a.objectiveLoss - b.objectiveLoss || a.rmsError - b.rmsError);
     opts.onInterimCandidates(stage2aPreview);
   }
 
@@ -1058,7 +1140,10 @@ export function solveWarpToSdf(
         detail: `Optimizing 3D tilt & anisotropic scale (${i + 1}/${anisoCount})…`,
       });
 
-      const extMode: OptimizationMode = item.sdfId === '0' ? 'aniso7' : 'full10';
+      // For Sphere, optimize 3-axis anisotropic scale (aniso8, including scaleZ) first so
+      // rotX/rotY nullspace degeneracy at scaleX=scaleY=scaleZ=1 does not stall Nelder-Mead;
+      // then follow with full10 tilt polish if residual loss remains.
+      const extMode: OptimizationMode = item.sdfId === '0' ? 'aniso8' : 'full10';
       // Tiny Occam penalty prevents gratuitous tilt/stretch drift on isotropic warps
       const regWeight = 1.5e-4;
 
@@ -1070,7 +1155,7 @@ export function solveWarpToSdf(
         item.params,
         extMode,
         0.78,
-        125,
+        item.sdfId === '0' ? 140 : 160,
         80,
         evalCounter,
         regWeight,
@@ -1085,7 +1170,7 @@ export function solveWarpToSdf(
         extPass.params,
         extMode,
         0.28,
-        55,
+        item.sdfId === '0' ? 55 : 65,
         80,
         evalCounter,
         regWeight,
@@ -1093,23 +1178,134 @@ export function solveWarpToSdf(
       );
 
       const bestExt = extPolish.loss <= extPass.loss ? extPolish : extPass;
-      // Compare unregularized loss against core fit so tilt/stretch only wins when it genuinely improves accuracy
-      const rawExtLoss = evaluateCandidateFast(
+      let bestExtParams = bestExt.params;
+      let rawExtLoss = evaluateCandidateFast(
         ws,
         pins,
         parseShapeId(item.sdfId),
         item.fieldType,
-        bestExt.params,
+        bestExtParams,
         80,
         0
       ).loss;
       evalCounter.count++;
 
+      // If still stuck in a local minimum (e.g. throatRadius compensating for scaleZ = 1),
+      // test paired (scaleZ, throatRadius) restarts to jump across the (r, scaleZ) ridge.
+      if (rawExtLoss > 0.015) {
+        const zSeeds: CandidateParams[] = [
+          clampCandidateParams({
+            ...item.params,
+            scaleZ: 1.75,
+            throatRadius: Math.min(item.params.throatRadius * 0.52, 0.72),
+            distortionStrength: Math.max(item.params.distortionStrength, 1.05),
+          }),
+          clampCandidateParams({
+            ...item.params,
+            scaleZ: 0.58,
+            throatRadius: Math.max(item.params.throatRadius * 1.28, 0.85),
+          }),
+        ];
+        let bestSeed = zSeeds[0];
+        let bestSeedLoss = Infinity;
+        for (const seed of zSeeds) {
+          evalCounter.count++;
+          const r = evaluateCandidateFast(
+            ws,
+            pins,
+            parseShapeId(item.sdfId),
+            item.fieldType,
+            seed,
+            80,
+            0
+          ).loss;
+          if (r < bestSeedLoss) {
+            bestSeedLoss = r;
+            bestSeed = seed;
+          }
+        }
+        const zPass = runNelderMeadPass(
+          ws,
+          pins,
+          item.sdfId,
+          item.fieldType,
+          bestSeed,
+          extMode,
+          0.65,
+          120,
+          80,
+          evalCounter,
+          regWeight,
+          optimizeZ
+        );
+        const zPolish = runNelderMeadPass(
+          ws,
+          pins,
+          item.sdfId,
+          item.fieldType,
+          zPass.params,
+          extMode,
+          0.24,
+          55,
+          80,
+          evalCounter,
+          regWeight,
+          optimizeZ
+        );
+        const bestZ = zPolish.loss <= zPass.loss ? zPolish : zPass;
+        const rawZLoss = evaluateCandidateFast(
+          ws,
+          pins,
+          parseShapeId(item.sdfId),
+          item.fieldType,
+          bestZ.params,
+          80,
+          0
+        ).loss;
+        evalCounter.count++;
+        if (rawZLoss < rawExtLoss) {
+          rawExtLoss = rawZLoss;
+          bestExtParams = bestZ.params;
+        }
+      }
+
+      // Optional 3D tilt polish for asymmetric Sphere ellipsoids if residual error remains
+      if (item.sdfId === '0' && rawExtLoss > 2e-3) {
+        const tiltPass = runNelderMeadPass(
+          ws,
+          pins,
+          item.sdfId,
+          item.fieldType,
+          bestExtParams,
+          'full10',
+          0.45,
+          80,
+          80,
+          evalCounter,
+          regWeight,
+          optimizeZ
+        );
+        const rawTiltLoss = evaluateCandidateFast(
+          ws,
+          pins,
+          parseShapeId(item.sdfId),
+          item.fieldType,
+          tiltPass.params,
+          80,
+          0
+        ).loss;
+        evalCounter.count++;
+        if (rawTiltLoss < rawExtLoss) {
+          rawExtLoss = rawTiltLoss;
+          bestExtParams = tiltPass.params;
+        }
+      }
+
       if (rawExtLoss + 2e-4 < item.loss) {
         refined[i] = {
           sdfId: item.sdfId,
           fieldType: item.fieldType,
-          params: bestExt.params,
+          params: bestExtParams,
           loss: rawExtLoss,
         };
       }
@@ -1139,7 +1335,7 @@ export function solveWarpToSdf(
       );
     });
 
-  topScored.sort((a, b) => a.rmsError - b.rmsError);
+  topScored.sort((a, b) => a.objectiveLoss - b.objectiveLoss || a.rmsError - b.rmsError);
   const top3 = topScored.slice(0, 3);
 
   opts?.onProgress?.({

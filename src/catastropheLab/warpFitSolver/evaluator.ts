@@ -54,7 +54,10 @@ export interface CandidateParams {
 
 export interface FastEvalResult {
   loss: number;
+  /** Pure Euclidean RMS landing error in world units across matched non-throat pins. */
   rmsError: number;
+  /** Count of pins whose throat-crossing state disagreed with expectThroat. */
+  throatMismatches: number;
 }
 
 export function warpFieldTypeToMouthFieldType(fieldType: WarpFieldType): MouthFieldType {
@@ -303,22 +306,35 @@ export function computeBaselineDisplacementRms(pins: readonly WarpPin[]): number
 }
 
 /**
- * Converts RMS error + baseline displacement into an intuitive 0–100% match score.
+ * Display heuristic converting pure Euclidean landing RMS, baseline displacement,
+ * and throat-classification mismatches into a normalized 0–100% fit score.
  */
-export function computeMatchScore(rmsError: number, baselineRms: number): number {
+export function computeMatchScore(
+  rmsError: number,
+  baselineRms: number,
+  throatMismatches = 0,
+  totalPins = 1
+): number {
   if (!Number.isFinite(rmsError) || rmsError < 0) return 0;
-  if (rmsError <= 1e-4) return 100;
+  const safeTotal = Math.max(1, totalPins);
+  const clampedMismatches = Math.max(0, Math.min(safeTotal, throatMismatches));
+  if (rmsError <= 1e-4 && clampedMismatches === 0) return 100;
   const denom = Math.max(baselineRms, 0.35);
   const rel = rmsError / denom;
   const absTerm = rmsError / 1.8;
-  const score = 100 * Math.exp(-1.15 * rel) * Math.exp(-0.25 * absTerm);
+  const landingScore = Math.exp(-1.15 * rel) * Math.exp(-0.25 * absTerm);
+  const throatAccuracy =
+    clampedMismatches === 0
+      ? 1
+      : (1 - clampedMismatches / safeTotal) * Math.exp(-0.55 * clampedMismatches);
+  const score = 100 * landingScore * throatAccuracy;
   return Math.max(0, Math.min(100, Math.round(score * 10) / 10));
 }
 
 /**
  * Fast inner-loop evaluator used by Stage 1 coarse sweep and Stage 2 Nelder-Mead.
- * Optimizes robust Huber loss (+ optional gentle regularization against unnecessary
- * tilt/stretch drift on isotropic warps) while returning exact Euclidean RMS error.
+ * Optimizes robust Huber loss (+ throat-mismatch penalty + optional gentle regularization)
+ * while reporting pure Euclidean landing RMS error and throat mismatch count separately.
  */
 export function evaluateCandidateFast(
   ws: SingleGeneratorWorkspace,
@@ -330,14 +346,16 @@ export function evaluateCandidateFast(
   regularizationWeight = 0
 ): FastEvalResult {
   if (pins.length === 0) {
-    return { loss: 0, rmsError: 0 };
+    return { loss: 0, rmsError: 0, throatMismatches: 0 };
   }
 
   updateWorkspaceCandidate(ws, shape, fieldType, params);
 
   let sumW = 0;
-  let sumSqErr = 0;
+  let sumLandingW = 0;
+  let sumLandingSqErr = 0;
   let sumHuber = 0;
+  let throatMismatches = 0;
   const HUBER_DELTA = 0.75;
   const traceOpts = { startUniverse: 0, maxSteps, maxCrossings: 2 };
   const effectiveR = ws.mouthA.mouth.effectiveR;
@@ -355,37 +373,41 @@ export function evaluateCandidateFast(
       ws.rayOut
     );
 
-    let errDist = 0;
+    let optErr = 0;
 
     if (pin.expectThroat) {
       if (out.crossedThroat) {
-        errDist = 0;
+        optErr = 0;
       } else {
+        throatMismatches++;
         const distStart = Math.hypot(pin.startXY[0] - params.x, pin.startXY[1] - params.y);
         const radialGap = Math.max(0, distStart - effectiveR);
         const distEnd = Math.hypot(out.finalX - params.x, out.finalY - params.y);
-        errDist = THROAT_MISMATCH_PENALTY + radialGap + 0.35 * distEnd;
+        optErr = THROAT_MISMATCH_PENALTY + radialGap + 0.35 * distEnd;
       }
     } else if (out.crossedThroat) {
+      throatMismatches++;
       const distStart = Math.hypot(pin.startXY[0] - params.x, pin.startXY[1] - params.y);
       const penetration = Math.max(0, effectiveR - distStart);
       const endpointDist = Math.hypot(
         out.finalX - pin.targetXY[0],
         out.finalY - pin.targetXY[1]
       );
-      errDist = THROAT_MISMATCH_PENALTY + penetration + endpointDist;
+      optErr = THROAT_MISMATCH_PENALTY + penetration + endpointDist;
     } else {
-      errDist = Math.hypot(
+      const landingDist = Math.hypot(
         out.finalX - pin.targetXY[0],
         out.finalY - pin.targetXY[1]
       );
+      optErr = landingDist;
+      sumLandingW += w;
+      sumLandingSqErr += w * landingDist * landingDist;
     }
 
-    sumSqErr += w * errDist * errDist;
     const h =
-      errDist <= HUBER_DELTA
-        ? errDist * errDist
-        : HUBER_DELTA * (2 * errDist - HUBER_DELTA);
+      optErr <= HUBER_DELTA
+        ? optErr * optErr
+        : HUBER_DELTA * (2 * optErr - HUBER_DELTA);
     sumHuber += w * h;
   }
 
@@ -404,15 +426,20 @@ export function evaluateCandidateFast(
     loss += regularizationWeight * reg;
   }
 
+  const rmsError =
+    sumLandingW > 1e-6 ? Math.sqrt(sumLandingSqErr / sumLandingW) : 0;
+
   return {
     loss,
-    rmsError: Math.sqrt(sumSqErr * invW),
+    rmsError,
+    throatMismatches,
   };
 }
 
 /**
  * Full-precision candidate evaluation returning a complete SolvedCandidate
- * including per-pin actual landing coordinates, throat crossing flags, and error distances.
+ * with pure Euclidean landing RMS error, explicit throat mismatch count,
+ * penalized objectiveLoss for ranking, and per-pin Verlet landing outcomes.
  */
 export function buildSolvedCandidate(
   ws: SingleGeneratorWorkspace,
@@ -430,8 +457,12 @@ export function buildSolvedCandidate(
   const traceOpts = { startUniverse: 0, maxSteps, maxCrossings: 2 };
   const pinOutcomes: SolvedCandidate['pinOutcomes'] = [];
   const effectiveR = ws.mouthA.mouth.effectiveR;
+  const HUBER_DELTA = 0.75;
   let sumW = 0;
-  let sumSqErr = 0;
+  let sumLandingW = 0;
+  let sumLandingSqErr = 0;
+  let sumHuber = 0;
+  let throatMismatches = 0;
 
   for (let i = 0; i < pins.length; i++) {
     const pin = pins[i];
@@ -448,49 +479,68 @@ export function buildSolvedCandidate(
 
     const actualX = Math.round(out.finalX * 10000) / 10000;
     const actualY = Math.round(out.finalY * 10000) / 10000;
-    let errDist = 0;
+    let reportedErr = 0;
+    let optErr = 0;
 
     if (pin.expectThroat) {
       if (out.crossedThroat) {
-        errDist = 0;
+        reportedErr = 0;
+        optErr = 0;
       } else {
+        throatMismatches++;
         const distStart = Math.hypot(pin.startXY[0] - params.x, pin.startXY[1] - params.y);
         const radialGap = Math.max(0, distStart - effectiveR);
         const distEnd = Math.hypot(out.finalX - params.x, out.finalY - params.y);
-        errDist = THROAT_MISMATCH_PENALTY + radialGap + 0.35 * distEnd;
+        reportedErr = radialGap;
+        optErr = THROAT_MISMATCH_PENALTY + radialGap + 0.35 * distEnd;
       }
     } else if (out.crossedThroat) {
+      throatMismatches++;
       const distStart = Math.hypot(pin.startXY[0] - params.x, pin.startXY[1] - params.y);
       const penetration = Math.max(0, effectiveR - distStart);
       const endpointDist = Math.hypot(
         out.finalX - pin.targetXY[0],
         out.finalY - pin.targetXY[1]
       );
-      errDist = THROAT_MISMATCH_PENALTY + penetration + endpointDist;
+      reportedErr = endpointDist;
+      optErr = THROAT_MISMATCH_PENALTY + penetration + endpointDist;
     } else {
-      errDist = Math.hypot(
+      const landingDist = Math.hypot(
         out.finalX - pin.targetXY[0],
         out.finalY - pin.targetXY[1]
       );
+      reportedErr = landingDist;
+      optErr = landingDist;
+      sumLandingW += w;
+      sumLandingSqErr += w * landingDist * landingDist;
     }
 
-    sumSqErr += w * errDist * errDist;
+    const h =
+      optErr <= HUBER_DELTA
+        ? optErr * optErr
+        : HUBER_DELTA * (2 * optErr - HUBER_DELTA);
+    sumHuber += w * h;
+
     pinOutcomes.push({
       pinId: pin.id,
       actualXY: [actualX, actualY],
       crossedThroat: out.crossedThroat,
-      errorDist: Math.round(errDist * 10000) / 10000,
+      errorDist: Math.round(reportedErr * 10000) / 10000,
     });
   }
 
-  const rmsError = Math.sqrt(sumSqErr / Math.max(sumW, 1e-6));
-  const matchScore = computeMatchScore(rmsError, baselineRms);
+  const rmsError =
+    sumLandingW > 1e-6 ? Math.sqrt(sumLandingSqErr / sumLandingW) : 0;
+  const objectiveLoss = sumHuber / Math.max(sumW, 1e-6);
+  const matchScore = computeMatchScore(rmsError, baselineRms, throatMismatches, pins.length);
 
   return {
     sdfId,
     fieldType,
     params,
     rmsError: Math.round(rmsError * 10000) / 10000,
+    throatMismatches,
+    objectiveLoss: Math.round(objectiveLoss * 100000) / 100000,
     matchScore,
     pinOutcomes,
   };
@@ -520,13 +570,13 @@ export function reevaluateCandidate(
 
 /**
  * Extracts the exact 2D zero-isosurface contour of a candidate SDF sliced by the
- * z = params.z plane using marching squares in the candidate's rotated/scaled frame.
+ * z = 0 control plane using marching squares in the candidate's rotated/scaled frame.
  */
 function extractSdfCrossSectionContours(
   ws: SingleGeneratorWorkspace,
   shape: WormholeShapeId,
   params: CandidateParams,
-  gridN = 34
+  gridN = 48
 ): SdfContourSegment[] {
   const maxScale = Math.max(params.scaleX, params.scaleY, params.scaleZ);
   const halfExtent = Math.min(4.0, Math.max(0.8, params.throatRadius * maxScale * 1.65 + 0.35));
@@ -545,7 +595,7 @@ function extractSdfCrossSectionContours(
   const evalSdf2D = (wx: number, wy: number): number => {
     const dx = wx - params.x;
     const dy = wy - params.y;
-    const dz = 0; // Slice through generator's equatorial z = params.z plane
+    const dz = -params.z; // Slice on the z = 0 control plane: world z (0) - generator center z
     const tx = qy * dz - qz * dy + qw * dx;
     const ty = qz * dx - qx * dz + qw * dy;
     const tz = qx * dy - qy * dx + qw * dz;
@@ -661,7 +711,7 @@ export function computeFittedGridMesh(
     }
   }
 
-  const contourSegments = extractSdfCrossSectionContours(ws, shape, params, 34);
+  const contourSegments = extractSdfCrossSectionContours(ws, shape, params, 48);
   return {
     resolution: res,
     vertices,

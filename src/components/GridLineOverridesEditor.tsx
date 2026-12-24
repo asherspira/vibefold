@@ -1,6 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, MapPin, Plus, X } from 'lucide-react';
 import type { GridLineColorOverrides } from '../utils/wormholeMultiverse';
+
+export interface GridLinePreviewSelection {
+  axis: 'lon' | 'lat';
+  index: number;
+  color: string;
+}
+
+export interface UniverseGridLinePreview extends GridLinePreviewSelection {
+  universeId: string;
+}
 
 interface GridLineOverridesEditorProps {
   cols: number;
@@ -9,6 +19,8 @@ interface GridLineOverridesEditorProps {
   latOverrides?: GridLineColorOverrides;
   onChangeLonOverrides: (next: GridLineColorOverrides | undefined) => void;
   onChangeLatOverrides: (next: GridLineColorOverrides | undefined) => void;
+  /** Temporary non-committed preview highlight while scrolling/focusing the reference line dropdown. */
+  onPreviewLine?: (preview: GridLinePreviewSelection | null) => void;
   defaultOpen?: boolean;
 }
 
@@ -59,6 +71,7 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
   latOverrides,
   onChangeLonOverrides,
   onChangeLatOverrides,
+  onPreviewLine,
   defaultOpen = false,
 }) => {
   const safeCols = Math.max(2, Math.round(cols));
@@ -90,6 +103,17 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
   const [draftAxis, setDraftAxis] = useState<'lon' | 'lat'>('lon');
   const [draftIndex, setDraftIndex] = useState<number>(() => Math.floor(safeCols / 2));
   const [draftColor, setDraftColor] = useState<string>(WAYPOINT_COLORS[0]);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [dropdownFocused, setDropdownFocused] = useState(false);
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+
+  const dropdownContainerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const listboxRef = useRef<HTMLDivElement | null>(null);
+  const optionRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const wheelAccumRef = useRef(0);
+  const onPreviewLineRef = useRef(onPreviewLine);
+  onPreviewLineRef.current = onPreviewLine;
 
   // Keep draftIndex valid when switching axis or resizing grid density
   useEffect(() => {
@@ -103,6 +127,87 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
       }
     }
   }, [draftAxis, draftIndex, safeCols, safeRows]);
+
+  const stepLineIndex = useCallback(
+    (current: number, delta: number): number => {
+      if (draftAxis === 'lon') {
+        return (((current + delta) % safeCols) + safeCols) % safeCols;
+      }
+      return Math.max(1, Math.min(safeRows - 1, current + delta));
+    },
+    [draftAxis, safeCols, safeRows]
+  );
+
+  // Synchronize live temporary preview while the dropdown box is focused or open.
+  // Reverts automatically when the dropdown loses focus, closes, or unmounts.
+  const isPreviewActive = expanded && (dropdownFocused || dropdownOpen);
+  const previewIndex = dropdownOpen && hoveredIndex !== null ? hoveredIndex : draftIndex;
+
+  useEffect(() => {
+    if (isPreviewActive) {
+      onPreviewLineRef.current?.({
+        axis: draftAxis,
+        index: previewIndex,
+        color: draftColor,
+      });
+    } else {
+      onPreviewLineRef.current?.(null);
+    }
+  }, [isPreviewActive, draftAxis, previewIndex, draftColor]);
+
+  // Ensure any active temporary preview is always cleared on unmount
+  useEffect(() => {
+    return () => {
+      onPreviewLineRef.current?.(null);
+    };
+  }, []);
+
+  // Scroll the active/previewed option smoothly into view when the dropdown list is open
+  useEffect(() => {
+    if (!dropdownOpen) return;
+    const el = optionRefs.current.get(previewIndex);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [dropdownOpen, previewIndex]);
+
+  // Attach non-passive wheel listener so scrolling over the reference line dropdown
+  // steps through lines and previews them live without scrolling the outer popover or zooming 3D view.
+  useEffect(() => {
+    const container = dropdownContainerRef.current;
+    if (!container || !expanded) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      if (Math.abs(event.deltaY) < 0.01) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      // Normalize mouse wheel notches vs smooth trackpad gestures
+      const threshold = event.deltaMode === 1 ? 1 : 28;
+      wheelAccumRef.current += event.deltaY;
+      if (Math.abs(wheelAccumRef.current) < threshold) return;
+
+      const step = wheelAccumRef.current > 0 ? 1 : -1;
+      wheelAccumRef.current = 0;
+
+      // Focus the dropdown so the temporary preview stays tied to dropdown focus
+      if (!container.contains(document.activeElement)) {
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+      setDropdownFocused(true);
+
+      setDraftIndex((prev) => {
+        const base = hoveredIndex !== null && dropdownOpen ? hoveredIndex : prev;
+        const next = stepLineIndex(base, step);
+        setHoveredIndex(next);
+        return next;
+      });
+    };
+
+    container.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleWheel);
+      wheelAccumRef.current = 0;
+    };
+  }, [expanded, dropdownOpen, hoveredIndex, stepLineIndex]);
 
   const setLineColor = (axis: 'lon' | 'lat', index: number, color: string) => {
     if (axis === 'lon') {
@@ -137,6 +242,8 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
 
   const handleAddDraft = () => {
     setLineColor(draftAxis, draftIndex, draftColor);
+    setDropdownOpen(false);
+    setHoveredIndex(null);
     // Cycle next suggested color so multi-waypoint authoring is immediately distinct
     const nextColorIdx = (activeEntries.length + 1) % WAYPOINT_COLORS.length;
     setDraftColor(WAYPOINT_COLORS[nextColorIdx]);
@@ -181,11 +288,75 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
     });
   }, [draftAxis, safeCols, safeRows]);
 
+  const activeDraftLabel =
+    draftAxis === 'lon'
+      ? formatLongitudeLineLabel(previewIndex, safeCols)
+      : formatLatitudeLineLabel(previewIndex, safeRows);
+
+  const handleDropdownKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = stepLineIndex(previewIndex, 1);
+      setDraftIndex(next);
+      setHoveredIndex(next);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = stepLineIndex(previewIndex, -1);
+      setDraftIndex(next);
+      setHoveredIndex(next);
+    } else if (e.key === 'PageDown') {
+      e.preventDefault();
+      const next = stepLineIndex(previewIndex, 5);
+      setDraftIndex(next);
+      setHoveredIndex(next);
+    } else if (e.key === 'PageUp') {
+      e.preventDefault();
+      const next = stepLineIndex(previewIndex, -5);
+      setDraftIndex(next);
+      setHoveredIndex(next);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      const first = draftAxis === 'lon' ? 0 : 1;
+      setDraftIndex(first);
+      setHoveredIndex(first);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      const last = draftAxis === 'lon' ? safeCols - 1 : Math.max(1, safeRows - 1);
+      setDraftIndex(last);
+      setHoveredIndex(last);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (dropdownOpen) {
+        if (hoveredIndex !== null) setDraftIndex(hoveredIndex);
+        setDropdownOpen(false);
+        setHoveredIndex(null);
+      } else {
+        setHoveredIndex(draftIndex);
+        setDropdownOpen(true);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setDropdownOpen(false);
+      setHoveredIndex(null);
+      setDropdownFocused(false);
+      triggerRef.current?.blur();
+    }
+  };
+
   return (
     <div className="flex flex-col gap-1.5 border-t border-slate-800/80 pt-1.5">
       <button
         type="button"
-        onClick={() => setExpanded((prev) => !prev)}
+        onClick={() => {
+          setExpanded((prev) => {
+            if (prev) {
+              setDropdownOpen(false);
+              setDropdownFocused(false);
+              setHoveredIndex(null);
+            }
+            return !prev;
+          });
+        }}
         className="flex w-full items-center justify-between text-left group"
       >
         <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-slate-300 group-hover:text-fuchsia-200 transition">
@@ -245,6 +416,8 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
                 onClick={() => {
                   setDraftAxis('lon');
                   setDraftIndex(frontIdx);
+                  setHoveredIndex(null);
+                  setDropdownOpen(false);
                 }}
                 className={`rounded border py-0.5 text-[9px] font-semibold transition ${
                   draftAxis === 'lon'
@@ -259,6 +432,8 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
                 onClick={() => {
                   setDraftAxis('lat');
                   setDraftIndex(equatorIdx);
+                  setHoveredIndex(null);
+                  setDropdownOpen(false);
                 }}
                 className={`rounded border py-0.5 text-[9px] font-semibold transition ${
                   draftAxis === 'lat'
@@ -270,42 +445,154 @@ export const GridLineOverridesEditor: React.FC<GridLineOverridesEditorProps> = (
               </button>
             </div>
 
-            <div className="flex items-center gap-1">
-              <select
-                value={draftIndex}
-                aria-label={`Select ${draftAxis === 'lon' ? 'longitude' : 'latitude'} line`}
-                onChange={(e) => setDraftIndex(Number(e.target.value))}
-                className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 font-mono text-[10px] text-slate-100 outline-none focus:border-fuchsia-400"
-              >
-                {lineOptions.map((opt) => (
-                  <option key={opt.index} value={opt.index}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+            {/* Scrollable Reference Line Combobox + Color Swatch + Set button */}
+            <div
+              ref={dropdownContainerRef}
+              onBlur={(e) => {
+                if (!dropdownContainerRef.current?.contains(e.relatedTarget as Node | null)) {
+                  setDropdownFocused(false);
+                  setDropdownOpen(false);
+                  setHoveredIndex(null);
+                }
+              }}
+              className="flex flex-col gap-1"
+            >
+              <div className="flex items-center gap-1">
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  role="combobox"
+                  aria-expanded={dropdownOpen}
+                  aria-haspopup="listbox"
+                  aria-label={`Select ${draftAxis === 'lon' ? 'longitude' : 'latitude'} line`}
+                  title="Scroll wheel, use ↑/↓ keys, or open list to preview lines live; click Set to confirm for session"
+                  onFocus={() => setDropdownFocused(true)}
+                  onClick={() => {
+                    setDropdownOpen((prev) => {
+                      const next = !prev;
+                      if (next) setHoveredIndex(draftIndex);
+                      else setHoveredIndex(null);
+                      return next;
+                    });
+                  }}
+                  onKeyDown={handleDropdownKeyDown}
+                  className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded border px-1.5 py-1 text-left font-mono text-[10px] outline-none transition ${
+                    isPreviewActive
+                      ? 'border-fuchsia-400 bg-slate-900 text-fuchsia-100 ring-1 ring-fuchsia-500/30'
+                      : 'border-slate-700 bg-slate-900 text-slate-100 hover:border-slate-500'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {isPreviewActive && (
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full border border-white/60"
+                        style={{ backgroundColor: draftColor }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="truncate tabular-nums">{activeDraftLabel}</span>
+                  </span>
+                  <ChevronDown
+                    className={`h-3 w-3 shrink-0 text-slate-400 transition-transform ${
+                      dropdownOpen ? 'rotate-180 text-fuchsia-300' : ''
+                    }`}
+                  />
+                </button>
 
-              <label
-                className="relative flex h-6 w-7 shrink-0 cursor-pointer items-center justify-center rounded border border-slate-600 overflow-hidden"
-                title={`Override color: ${draftColor}`}
-              >
-                <span className="h-full w-full" style={{ backgroundColor: draftColor }} />
-                <input
-                  type="color"
-                  value={draftColor}
-                  aria-label="New line override color"
-                  onChange={(e) => setDraftColor(e.target.value)}
-                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                />
-              </label>
+                <label
+                  className="relative flex h-6 w-7 shrink-0 cursor-pointer items-center justify-center rounded border border-slate-600 overflow-hidden"
+                  title={`Override color: ${draftColor}`}
+                >
+                  <span className="h-full w-full" style={{ backgroundColor: draftColor }} />
+                  <input
+                    type="color"
+                    value={draftColor}
+                    aria-label="New line override color"
+                    onChange={(e) => setDraftColor(e.target.value)}
+                    className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                  />
+                </label>
 
-              <button
-                type="button"
-                onClick={handleAddDraft}
-                className="flex shrink-0 items-center gap-0.5 rounded border border-fuchsia-500/60 bg-fuchsia-950/70 px-2 py-1 text-[10px] font-semibold text-fuchsia-100 transition hover:bg-fuchsia-900"
-              >
-                <Plus className="h-3 w-3" />
-                <span>Set</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={handleAddDraft}
+                  className="flex shrink-0 items-center gap-0.5 rounded border border-fuchsia-500/60 bg-fuchsia-950/70 px-2 py-1 text-[10px] font-semibold text-fuchsia-100 transition hover:bg-fuchsia-900"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Set</span>
+                </button>
+              </div>
+
+              {isPreviewActive && (
+                <div className="flex items-center justify-between px-0.5 text-[9px] text-fuchsia-300/90">
+                  <span>Scroll or ↑/↓ to preview line</span>
+                  <span className="font-mono text-slate-400">Press Set to keep</span>
+                </div>
+              )}
+
+              {dropdownOpen && (
+                <div
+                  ref={listboxRef}
+                  role="listbox"
+                  aria-label={`${draftAxis === 'lon' ? 'Longitude' : 'Latitude'} reference lines`}
+                  onMouseLeave={() => setHoveredIndex(draftIndex)}
+                  className="flex max-h-40 flex-col gap-0.5 overflow-y-auto overscroll-contain rounded border border-fuchsia-500/45 bg-slate-950/95 p-1 shadow-xl"
+                >
+                  {lineOptions.map((opt) => {
+                    const isPreviewed = opt.index === previewIndex;
+                    const isSelected = opt.index === draftIndex;
+                    const savedColor =
+                      draftAxis === 'lon'
+                        ? lonOverrides?.[opt.index]
+                        : latOverrides?.[opt.index];
+                    return (
+                      <button
+                        key={opt.index}
+                        ref={(el) => {
+                          if (el) optionRefs.current.set(opt.index, el);
+                          else optionRefs.current.delete(opt.index);
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        tabIndex={-1}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onMouseEnter={() => setHoveredIndex(opt.index)}
+                        onClick={() => {
+                          setDraftIndex(opt.index);
+                          setHoveredIndex(null);
+                          setDropdownOpen(false);
+                          triggerRef.current?.focus({ preventScroll: true });
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left font-mono text-[10px] tabular-nums transition ${
+                          isPreviewed
+                            ? 'bg-fuchsia-950/90 text-fuchsia-100 ring-1 ring-fuchsia-400/60'
+                            : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full border border-white/40"
+                            style={{
+                              backgroundColor: isPreviewed
+                                ? draftColor
+                                : savedColor ?? 'transparent',
+                              opacity: isPreviewed || savedColor ? 1 : 0.2,
+                            }}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{opt.label}</span>
+                        </span>
+                        {savedColor && (
+                          <span className="shrink-0 text-[8.5px] uppercase text-slate-400">
+                            set
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 

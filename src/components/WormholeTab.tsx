@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
@@ -24,6 +24,7 @@ import {
   CATASTROPHE_ISO_RIEMANN_VERTEX_SHADER,
 } from './catastropheIsoShader';
 import { CatastropheIsoToolbar } from './CatastropheIsoToolbar';
+import type { UniverseGridLinePreview } from './GridLineOverridesEditor';
 import {
   MultiverseWorkspaceDrawer,
   type UniverseSkyMeta,
@@ -39,7 +40,7 @@ import { CatastropheSpreadsheetModal } from './CatastropheSpreadsheetModal';
 import { CatastrophePresetLibraryModal } from './CatastrophePresetLibraryModal';
 import {
   WarpFitSolverModal,
-  buildGeneratorFromCandidate,
+  applyCandidateToGraph,
   type WarpPin,
 } from '../catastropheLab/warpFitSolver';
 import { MatrixEditorModal } from './matrixEditor/MatrixEditorModal';
@@ -164,6 +165,7 @@ import {
 import { MATH_GLYPH_CATALOG, type MathGlyphEntry } from '../utils/mathGlyphCatalog';
 import {
   createEquationRenderCache,
+  drawPleccativeOverlay,
   hitTestEquationOrigin,
   hitTestGraphDraggablePoint,
   hitTestGraphExpressionOrigin,
@@ -179,6 +181,10 @@ import {
   type GraphExpression,
 } from '../utils/mathGraphCore/graphCore';
 import {
+  DEFAULT_PLECCATIVE_VIEW,
+  type PleccativeViewConfig,
+} from '../utils/mathGraphCore/pleccativeDual';
+import {
   cloneLeadingOps,
   getLeadingOpBoundVars,
 } from '../utils/mathGraphCore/leadingOperators';
@@ -193,12 +199,22 @@ import { findGraphExpressionPreset } from '../utils/mathGraphCore/presets';
 import type { PresetObjectTypeId } from '../utils/catastrophePresetLibrary';
 import {
   DEFAULT_ISO_LAYER_VISIBILITY,
+  ISO_DEFAULT_PITCH_DEG,
+  ISO_DEFAULT_YAW_DEG,
+  ISO_DEFAULT_ZOOM,
   ISO_GAP_CSS_PX,
   ISO_LAYERS,
+  ISO_MAX_PITCH_DEG,
+  ISO_MAX_ZOOM,
+  ISO_MIN_PITCH_DEG,
+  ISO_MIN_ZOOM,
+  clampIsoPitchDeg,
+  clampIsoZoom,
   computeIsoStackMetrics,
   isoLayerVisibilityMask,
   isometricLayerAnchor,
   isometricSourcePixel,
+  normalizeIsoYawDeg,
   type IsoStackOptions,
 } from '../utils/catastropheIso';
 import {
@@ -692,6 +708,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const isoLayerVisibleRef = useRef<boolean[]>(isoLayerVisible);
   const [isoSpread, setIsoSpread] = useState<number>(1.0);
   const isoSpreadRef = useRef<number>(1.0);
+  const [isoYawDeg, setIsoYawDeg] = useState<number>(ISO_DEFAULT_YAW_DEG);
+  const isoYawDegRef = useRef<number>(ISO_DEFAULT_YAW_DEG);
+  const [isoPitchDeg, setIsoPitchDeg] = useState<number>(ISO_DEFAULT_PITCH_DEG);
+  const isoPitchDegRef = useRef<number>(ISO_DEFAULT_PITCH_DEG);
+  const [isoZoom, setIsoZoom] = useState<number>(ISO_DEFAULT_ZOOM);
+  const isoZoomRef = useRef<number>(ISO_DEFAULT_ZOOM);
   const [isoPairVectors, setIsoPairVectors] = useState<boolean>(false);
   const isoPairVectorsRef = useRef<boolean>(false);
   const [isoRiemannFold, setIsoRiemannFold] = useState<boolean>(false);
@@ -722,6 +744,27 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const isoCurtainWidthRef = useRef<number>(1);
   const [isoRayPinned, setIsoRayPinned] = useState<boolean>(false);
   const isoRayPinnedRef = useRef<boolean>(false);
+
+  // Temporary non-committed preview for scrolling through sky lat/lon reference lines
+  const gridLinePreviewRef = useRef<UniverseGridLinePreview | null>(null);
+  const gridLinePreviewVersionRef = useRef<number>(0);
+  const handlePreviewGridLine = useCallback((preview: UniverseGridLinePreview | null) => {
+    const prev = gridLinePreviewRef.current;
+    if (
+      prev === preview ||
+      (prev &&
+        preview &&
+        prev.universeId === preview.universeId &&
+        prev.axis === preview.axis &&
+        prev.index === preview.index &&
+        prev.color === preview.color)
+    ) {
+      return;
+    }
+    gridLinePreviewRef.current = preview;
+    gridLinePreviewVersionRef.current += 1;
+    dirtyRef.current = true;
+  }, []);
   const [isoRaySummary, setIsoRaySummary] = useState<{ rayCount: number; branchCount: number }>({
     rayCount: 0,
     branchCount: 0,
@@ -766,6 +809,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [mathParameters, setMathParameters] = useState<MathParameterDef[]>([]);
   const [matrixEquations, setMatrixEquations] = useState<PlacedMatrixEquation[]>([]);
   const [graphExpressions, setGraphExpressions] = useState<GraphExpression[]>([]);
+  const [pleccativeView, setPleccativeView] = useState<PleccativeViewConfig>(
+    DEFAULT_PLECCATIVE_VIEW
+  );
   const nextGraphExprIdRef = useRef<number>(0);
   const lastParamSliderChangeAtRef = useRef<number>(0);
   const paramSliderSettleTimerRef = useRef<number | null>(null);
@@ -796,8 +842,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   }, [matrixEquations]);
 
   const compiledGraphExpressionsMap = useMemo<Map<string, CompiledGraphExpr>>(
-    () => compileGraphList(graphExpressions),
-    [graphExpressions]
+    () =>
+      compileGraphList(graphExpressions, {
+        pleccativeView: pleccativeView.enabled,
+      }),
+    [graphExpressions, pleccativeView.enabled]
   );
 
   const mathParamValues = useMemo(
@@ -886,6 +935,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const matrixEquationsRef = useRef<PlacedMatrixEquation[]>(matrixEquations);
   const compiledEquationsRef = useRef<Map<string, CompiledMatrix3x3>>(compiledEquationsMap);
   const graphExpressionsRef = useRef<GraphExpression[]>(graphExpressions);
+  const pleccativeViewRef = useRef<PleccativeViewConfig>(pleccativeView);
   const compiledGraphExpressionsRef = useRef<Map<string, CompiledGraphExpr>>(
     compiledGraphExpressionsMap
   );
@@ -1038,9 +1088,16 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     selectedEquationId !== selectedEquationIdRef.current ||
     mathParamValues !== mathParamValuesRef.current;
 
+  const pleccativeViewChanged =
+    pleccativeView !== pleccativeViewRef.current ||
+    (pleccativeView.enabled &&
+      pleccativeView.showLattice &&
+      controlGridDensity !== controlGridDensityRef.current);
+
   const graphExpressionsChanged =
     graphExpressions !== graphExpressionsRef.current ||
-    selectedGraphExpressionId !== selectedGraphExpressionIdRef.current;
+    selectedGraphExpressionId !== selectedGraphExpressionIdRef.current ||
+    pleccativeViewChanged;
 
   const shaderStateChanged =
     themeChanged ||
@@ -1067,6 +1124,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const isoLayerVisibilityChanged = themeChanged || isoLayerVisible !== isoLayerVisibleRef.current;
   const isoStackChanged =
     isoSpread !== isoSpreadRef.current ||
+    isoYawDeg !== isoYawDegRef.current ||
+    isoPitchDeg !== isoPitchDegRef.current ||
+    isoZoom !== isoZoomRef.current ||
     isoPairVectors !== isoPairVectorsRef.current ||
     isoRiemannFold !== isoRiemannFoldRef.current;
   const isoRayConfigChanged =
@@ -1134,6 +1194,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   catastropheIsoRef.current = catastropheIso;
   isoLayerVisibleRef.current = isoLayerVisible;
   isoSpreadRef.current = isoSpread;
+  isoYawDegRef.current = isoYawDeg;
+  isoPitchDegRef.current = isoPitchDeg;
+  isoZoomRef.current = isoZoom;
   isoPairVectorsRef.current = isoPairVectors;
   isoRiemannFoldRef.current = isoRiemannFold;
   isoShowSdfWireframeRef.current = isoShowSdfWireframe;
@@ -1169,6 +1232,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   matrixEquationsRef.current = matrixEquations;
   compiledEquationsRef.current = compiledEquationsMap;
   graphExpressionsRef.current = graphExpressions;
+  pleccativeViewRef.current = pleccativeView;
   compiledGraphExpressionsRef.current = compiledGraphExpressionsMap;
   selectedEquationIdRef.current = selectedEquationId;
   selectedGraphExpressionIdRef.current = selectedGraphExpressionId;
@@ -1286,6 +1350,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let lastPackedMode: 'explorer' | 'catastrophe' | null = null;
     let lastPackedGraph: MultiverseGraph | null = null;
     let lastPackedSkyVersion = -1;
+    let lastPackedPreviewVersion = -1;
     let isoTargetPopulated = false;
     const specializedMaterials = new Map<string, THREE.ShaderMaterial>();
     const MAX_CACHED_SHADERS = 24;
@@ -1333,11 +1398,31 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return catastropheGraphRef.current;
       }
       const current = graphRef.current;
+      const preview = gridLinePreviewRef.current;
       return {
-        universes: current.universes.map((u) => ({
-          ...u,
-          textureLayer: skyArrayManager.getLayerIndex(u.id),
-        })),
+        universes: current.universes.map((u) => {
+          const base = {
+            ...u,
+            textureLayer: skyArrayManager.getLayerIndex(u.id),
+          };
+          if (!preview || preview.universeId !== u.id) return base;
+          if (preview.axis === 'lon') {
+            return {
+              ...base,
+              gridLonOverrides: {
+                ...(u.gridLonOverrides ?? {}),
+                [preview.index]: preview.color,
+              },
+            };
+          }
+          return {
+            ...base,
+            gridLatOverrides: {
+              ...(u.gridLatOverrides ?? {}),
+              [preview.index]: preview.color,
+            },
+          };
+        }),
         wormholes: current.wormholes,
       };
     };
@@ -1347,6 +1432,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     lastPackedGraph =
       appModeRef.current === 'catastrophe' ? catastropheGraphRef.current : graphRef.current;
     lastPackedSkyVersion = appModeRef.current === 'catastrophe' ? 0 : skyVersion;
+    lastPackedPreviewVersion =
+      appModeRef.current === 'catastrophe' ? 0 : gridLinePreviewVersionRef.current;
     let universeDataTex = createFloatTableTexture(
       packedGraph.universeData,
       packedGraph.universeWidth,
@@ -1493,6 +1580,20 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uResolution: { value: new THREE.Vector2(1, 1) },
       uGap: { value: ISO_GAP_CSS_PX },
       uScale: { value: 0.5 },
+      uPlaneScale: { value: 0.5 * Math.sqrt(1.5) },
+      uZScale: { value: 1.0 },
+      uYawCosSin: {
+        value: new THREE.Vector2(
+          Math.cos((ISO_DEFAULT_YAW_DEG * Math.PI) / 180),
+          Math.sin((ISO_DEFAULT_YAW_DEG * Math.PI) / 180)
+        ),
+      },
+      uPitchSinCos: {
+        value: new THREE.Vector2(
+          Math.sin((ISO_DEFAULT_PITCH_DEG * Math.PI) / 180),
+          Math.cos((ISO_DEFAULT_PITCH_DEG * Math.PI) / 180)
+        ),
+      },
       uLayerMask: { value: isoLayerVisibilityMask(DEFAULT_ISO_LAYER_VISIBILITY) },
       uSkipBaseLayers: { value: 0 },
       uLayerZOff: { value: [0, 0, 0, 0, 0, 0, 0] },
@@ -1555,6 +1656,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const isoRiemannFlatUniforms = {
       uResolution: isoUniforms.uResolution,
       uScale: isoUniforms.uScale,
+      uPlaneScale: isoUniforms.uPlaneScale,
+      uZScale: isoUniforms.uZScale,
+      uYawCosSin: isoUniforms.uYawCosSin,
+      uPitchSinCos: isoUniforms.uPitchSinCos,
       uSeamZ: { value: 0 },
       uHalfGap: { value: 0 },
       uSheetRole: { value: 0.0 },
@@ -1585,6 +1690,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const isoRiemannFoldUniforms = {
       uResolution: isoUniforms.uResolution,
       uScale: isoUniforms.uScale,
+      uPlaneScale: isoUniforms.uPlaneScale,
+      uZScale: isoUniforms.uZScale,
+      uYawCosSin: isoUniforms.uYawCosSin,
+      uPitchSinCos: isoUniforms.uPitchSinCos,
       uSeamZ: isoRiemannFlatUniforms.uSeamZ,
       uHalfGap: isoRiemannFlatUniforms.uHalfGap,
       uSheetRole: { value: 1.0 },
@@ -1616,6 +1725,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       spread: isoSpreadRef.current,
       pairVectors: isoPairVectorsRef.current,
       riemannFold: isoRiemannFoldRef.current,
+      yawDeg: isoYawDegRef.current,
+      pitchDeg: isoPitchDegRef.current,
+      zoom: isoZoomRef.current,
     });
 
     const syncIsoSceneUniforms = (width: number, height: number) => {
@@ -1624,7 +1736,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       const metrics = computeIsoStackMetrics(width, height, gap, stackOpts);
       isoUniforms.uResolution.value.set(width, height);
       isoUniforms.uGap.value = metrics.gap * metrics.spread;
-      isoUniforms.uScale.value = metrics.scale;
+      isoUniforms.uScale.value = metrics.camera.edgeScale;
+      isoUniforms.uPlaneScale.value = metrics.camera.planeScale;
+      isoUniforms.uZScale.value = metrics.camera.zScale;
+      isoUniforms.uYawCosSin.value.set(metrics.camera.yawCos, metrics.camera.yawSin);
+      isoUniforms.uPitchSinCos.value.set(metrics.camera.pitchSin, metrics.camera.pitchCos);
       isoUniforms.uLayerMask.value = isoLayerVisibilityMask(isoLayerVisibleRef.current);
       const zArr = isoUniforms.uLayerZOff.value as number[];
       const opArr = isoUniforms.uLayerOpacity.value as number[];
@@ -1706,6 +1822,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let panLastX = 0;
     let panLastY = 0;
     let panAnchorWorld: [number, number] | null = null;
+    let isoOrbitState: {
+      pointerId: number;
+      button: number;
+      altKey: boolean;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+      didMove: boolean;
+      lastReactSync: number;
+    } | null = null;
 
     let hexDragState: {
       pointerId: number;
@@ -2183,7 +2310,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const onCatastrophePointerDown = (event: PointerEvent) => {
-      if (isRenderingMovieRef.current || event.button !== 0) return;
+      const isIsoCameraPointer =
+        appModeRef.current === 'catastrophe' &&
+        catastropheIsoRef.current &&
+        (event.button === 1 || event.button === 2);
+      if (isRenderingMovieRef.current || (event.button !== 0 && !isIsoCameraPointer)) return;
 
       // Priority 1: When Pinned, direct drag on the telemetry hexagon (works in Catastrophe Lab & 3D Explorer)
       if (mathCursorStickyRef.current && hitTestTelemetryHex(event.clientX, event.clientY)) {
@@ -2281,6 +2412,42 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
 
       const isSdfPipeline = metricStateRef.current.solverMode === 'sdf';
+
+      // Isometric camera controls: Middle-drag or Alt+Left-drag orbits anywhere; Right-drag pans the sheet
+      if (catastropheIsoRef.current) {
+        if (event.button === 1 || (event.button === 0 && event.altKey)) {
+          event.preventDefault();
+          isoOrbitState = {
+            pointerId: event.pointerId,
+            button: event.button,
+            altKey: event.altKey,
+            startX: event.clientX,
+            startY: event.clientY,
+            lastX: event.clientX,
+            lastY: event.clientY,
+            didMove: false,
+            lastReactSync: performance.now(),
+          };
+          renderer.domElement.style.cursor = 'grabbing';
+          renderer.domElement.setPointerCapture(event.pointerId);
+          return;
+        }
+        if (event.button === 2) {
+          event.preventDefault();
+          panAnchorWorld = clientToControlWorld(event.clientX, event.clientY);
+          if (!panAnchorWorld) return;
+          isPanningCatastrophe = true;
+          panPointerId = event.pointerId;
+          panStartX = event.clientX;
+          panStartY = event.clientY;
+          panDidMove = false;
+          panLastX = event.clientX;
+          panLastY = event.clientY;
+          renderer.domElement.style.cursor = 'grabbing';
+          renderer.domElement.setPointerCapture(event.pointerId);
+          return;
+        }
+      }
 
       // Place Equation tool: click anywhere on the canvas to drop a new 3×3 matrix equation origin
       if (catastropheInteractionModeRef.current === 'place-equation') {
@@ -2454,7 +2621,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         catastropheIsoRef.current &&
         metricStateRef.current.solverMode === 'sdf' &&
         isoRayModeRef.current === 'inverse' &&
-        event.button === 0
+        event.button === 0 &&
+        !event.shiftKey
       ) {
         const hit = clientToControlWorldWithLayer(event.clientX, event.clientY);
         if (hit) {
@@ -2466,11 +2634,6 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             layerIndex: hit.layerIndex,
           };
           isoPulseStartSecRef.current = performance.now() * 0.001;
-          if (event.shiftKey) {
-            isoRayPinnedRef.current = true;
-            setIsoRayPinned(true);
-            isoPlumbPinnedXYRef.current = [hit.world[0], hit.world[1]];
-          }
           isoPlumbProbeRef.current = samplePlumbLineProbe(
             getIsoCpuMultiverse(),
             hit.world[0],
@@ -2481,6 +2644,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           sampleCatastropheMathTelemetry(hit.world[0], hit.world[1], performance.now(), true);
           return;
         }
+      }
+
+      // In Isometric view: Left-drag orbits the 3D stack (a short click still traces rays on release),
+      // while Shift+Left-drag (or Right-drag above) pans the underlying sheet coordinates.
+      if (catastropheIsoRef.current && event.button === 0 && !event.shiftKey) {
+        isoOrbitState = {
+          pointerId: event.pointerId,
+          button: event.button,
+          altKey: event.altKey,
+          startX: event.clientX,
+          startY: event.clientY,
+          lastX: event.clientX,
+          lastY: event.clientY,
+          didMove: false,
+          lastReactSync: performance.now(),
+        };
+        renderer.domElement.setPointerCapture(event.pointerId);
+        return;
       }
 
       panAnchorWorld = clientToControlWorld(event.clientX, event.clientY);
@@ -2811,6 +2992,36 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             driftX: vx,
             driftY: vy,
           });
+        }
+        return;
+      }
+
+      if (isoOrbitState && event.pointerId === isoOrbitState.pointerId) {
+        const dxPx = event.clientX - isoOrbitState.lastX;
+        const dyPx = event.clientY - isoOrbitState.lastY;
+        isoOrbitState.lastX = event.clientX;
+        isoOrbitState.lastY = event.clientY;
+        if (
+          !isoOrbitState.didMove &&
+          Math.hypot(event.clientX - isoOrbitState.startX, event.clientY - isoOrbitState.startY) >=
+            4
+        ) {
+          isoOrbitState.didMove = true;
+          renderer.domElement.style.cursor = 'grabbing';
+        }
+        if (isoOrbitState.didMove) {
+          const nextYaw = normalizeIsoYawDeg(isoYawDegRef.current + dxPx * 0.42);
+          const nextPitch = clampIsoPitchDeg(isoPitchDegRef.current + dyPx * 0.35);
+          isoYawDegRef.current = nextYaw;
+          isoPitchDegRef.current = nextPitch;
+          isoCompositeDirtyRef.current = true;
+          particleOverlayDirtyRef.current = true;
+          const now = performance.now();
+          if (now - isoOrbitState.lastReactSync >= 30) {
+            isoOrbitState.lastReactSync = now;
+            setIsoYawDeg(nextYaw);
+            setIsoPitchDeg(nextPitch);
+          }
         }
         return;
       }
@@ -3202,15 +3413,64 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      if (isoOrbitState && event.pointerId === isoOrbitState.pointerId) {
+        const finished = isoOrbitState;
+        isoOrbitState = null;
+        renderer.domElement.style.cursor = '';
+        if (renderer.domElement.hasPointerCapture(event.pointerId)) {
+          renderer.domElement.releasePointerCapture(event.pointerId);
+        }
+        if (finished.didMove) {
+          setIsoYawDeg(isoYawDegRef.current);
+          setIsoPitchDeg(isoPitchDegRef.current);
+          return;
+        }
+        if (
+          finished.button === 0 &&
+          !finished.altKey &&
+          catastropheIsoRef.current &&
+          metricStateRef.current.solverMode === 'sdf'
+        ) {
+          const hit = clientToControlWorldWithLayer(event.clientX, event.clientY);
+          if (hit) {
+            let [wx, wy] = hit.world;
+            if (isoRayModeRef.current === 'forward') {
+              if (isoForwardGridSnapRef.current) {
+                const step = 1 / Math.max(1, controlGridDensityRef.current);
+                wx = Math.round(wx / step) * step;
+                wy = Math.round(wy / step) * step;
+              }
+              isoRaySelectionRef.current = { kind: 'forward', startXY: [wx, wy] };
+              isoRayDirtyRef.current = true;
+            } else if (isoRayModeRef.current === 'curtain') {
+              const slicePos = isoCurtainAxisRef.current === 'x' ? wy : wx;
+              isoCurtainSliceRef.current = slicePos;
+              setIsoCurtainSlice(slicePos);
+              isoRayDirtyRef.current = true;
+            }
+            if (event.shiftKey) {
+              isoRayPinnedRef.current = true;
+              setIsoRayPinned(true);
+              isoPlumbPinnedXYRef.current = [wx, wy];
+            }
+            isoPlumbProbeRef.current = samplePlumbLineProbe(getIsoCpuMultiverse(), wx, wy);
+            sampleCatastropheMathTelemetry(wx, wy, performance.now(), true);
+            particleOverlayDirtyRef.current = true;
+          }
+        }
+        return;
+      }
+
       if (!isPanningCatastrophe || event.pointerId !== panPointerId) return;
       const wasClick = !panDidMove;
       isPanningCatastrophe = false;
       panPointerId = -1;
+      renderer.domElement.style.cursor = '';
       if (renderer.domElement.hasPointerCapture(event.pointerId)) {
         renderer.domElement.releasePointerCapture(event.pointerId);
       }
 
-      // Isometric 3D Ray Trajectory Inspector click handling (Forward / Ray Curtain + Shift+Click Pin)
+      // Isometric 3D Ray Trajectory Inspector click handling (Forward / Inverse / Ray Curtain + Shift+Click Pin)
       if (wasClick && catastropheIsoRef.current && metricStateRef.current.solverMode === 'sdf') {
         const hit = clientToControlWorldWithLayer(event.clientX, event.clientY);
         if (hit) {
@@ -3222,6 +3482,14 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               wy = Math.round(wy / step) * step;
             }
             isoRaySelectionRef.current = { kind: 'forward', startXY: [wx, wy] };
+            isoRayDirtyRef.current = true;
+          } else if (isoRayModeRef.current === 'inverse') {
+            isoRaySelectionRef.current = {
+              kind: 'inverse',
+              targetXY: [wx, wy],
+              layerIndex: hit.layerIndex,
+            };
+            isoPulseStartSecRef.current = performance.now() * 0.001;
             isoRayDirtyRef.current = true;
           } else if (isoRayModeRef.current === 'curtain') {
             const slicePos = isoCurtainAxisRef.current === 'x' ? wy : wx;
@@ -3257,6 +3525,32 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       }
     };
 
+    const onCatastropheContextMenu = (event: MouseEvent) => {
+      if (appModeRef.current === 'catastrophe' && catastropheIsoRef.current) {
+        event.preventDefault();
+      }
+    };
+
+    const onCatastropheDoubleClick = (event: MouseEvent) => {
+      if (
+        appModeRef.current !== 'catastrophe' ||
+        !catastropheIsoRef.current ||
+        isRenderingMovieRef.current
+      ) {
+        return;
+      }
+      // Double-click empty background outside the glass sheets to reset isometric rotation & zoom
+      if (clientToControlWorld(event.clientX, event.clientY) !== null) return;
+      isoYawDegRef.current = ISO_DEFAULT_YAW_DEG;
+      isoPitchDegRef.current = ISO_DEFAULT_PITCH_DEG;
+      isoZoomRef.current = ISO_DEFAULT_ZOOM;
+      setIsoYawDeg(ISO_DEFAULT_YAW_DEG);
+      setIsoPitchDeg(ISO_DEFAULT_PITCH_DEG);
+      setIsoZoom(ISO_DEFAULT_ZOOM);
+      isoCompositeDirtyRef.current = true;
+      particleOverlayDirtyRef.current = true;
+    };
+
     const onCatastropheWheel = (event: WheelEvent) => {
       if (appModeRef.current !== 'catastrophe' || isRenderingMovieRef.current) return;
       event.preventDefault();
@@ -3289,6 +3583,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         return;
       }
 
+      // In Isometric view: Scroll (or trackpad pinch) zooms the 3D stack directly without re-rendering MRTs;
+      // Shift+Scroll adjusts the underlying mathematical domain orthoScale.
+      if (catastropheIsoRef.current && !event.shiftKey) {
+        const zoomStep = event.ctrlKey ? 0.004 : 0.0012;
+        const nextZoom = clampIsoZoom(isoZoomRef.current * Math.exp(-event.deltaY * zoomStep));
+        isoZoomRef.current = nextZoom;
+        setIsoZoom(nextZoom);
+        isoCompositeDirtyRef.current = true;
+        particleOverlayDirtyRef.current = true;
+        return;
+      }
+
       const nextScale = clamp(orthoScaleRef.current * Math.exp(event.deltaY * 0.0012), 1.0, 12.0);
       orthoScaleRef.current = nextScale;
       setOrthoScale(nextScale);
@@ -3301,6 +3607,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     renderer.domElement.addEventListener('pointerleave', onCatastrophePointerLeave);
     renderer.domElement.addEventListener('pointerup', onCatastrophePointerUp);
     renderer.domElement.addEventListener('pointercancel', onCatastrophePointerUp);
+    renderer.domElement.addEventListener('contextmenu', onCatastropheContextMenu);
+    renderer.domElement.addEventListener('dblclick', onCatastropheDoubleClick);
     renderer.domElement.addEventListener('wheel', onCatastropheWheel, { passive: false });
 
     const wormholeCenter = new THREE.Vector3();
@@ -3630,6 +3938,22 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             isDark: activeThemeNow.isDark,
             interactiveDrag: Boolean(equationDragState || isPanningCatastrophe),
             cache: equationRenderCacheRef.current,
+          });
+        }
+        if (pleccativeViewRef.current.enabled) {
+          drawPleccativeOverlay({
+            ctx,
+            width,
+            height,
+            controlCenter: [cx, cy],
+            orthoScale: scale,
+            viewProj: activeViewProj,
+            viewProjInv: activeViewProjInv,
+            gridDensity: controlGridDensityRef.current,
+            pleccativeView: pleccativeViewRef.current,
+            expressions: graphExpressionsRef.current,
+            compiledMap: compiledGraphExpressionsRef.current,
+            isDark: activeThemeNow.isDark,
           });
         }
         if (graphExpressionsRef.current.length > 0) {
@@ -4159,6 +4483,24 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           isDark: activeThemeNow.isDark,
           interactiveDrag: Boolean(equationDragState || isPanningCatastrophe),
           cache: equationRenderCacheRef.current,
+        });
+      }
+
+      // 2.28. Optional Pleccative Cube-Root Dual Overlay (6-ray star, Eisenstein lattice, dual ticks)
+      if (pleccativeViewRef.current.enabled) {
+        drawPleccativeOverlay({
+          ctx,
+          width,
+          height,
+          controlCenter: [cx, cy],
+          orthoScale: scale,
+          viewProj: activeViewProj,
+          viewProjInv: activeViewProjInv,
+          gridDensity: controlGridDensityRef.current,
+          pleccativeView: pleccativeViewRef.current,
+          expressions: graphExpressionsRef.current,
+          compiledMap: compiledGraphExpressionsRef.current,
+          isDark: activeThemeNow.isDark,
         });
       }
 
@@ -4861,11 +5203,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
       const activeSourceGraph = isCatastrophe ? catastropheGraphRef.current : graphRef.current;
       const activeSkyVersion = isCatastrophe ? 0 : skyVersion;
+      const activePreviewVersion = isCatastrophe ? 0 : gridLinePreviewVersionRef.current;
 
       if (
         activeSourceGraph !== lastPackedGraph ||
         appModeRef.current !== lastPackedMode ||
-        activeSkyVersion !== lastPackedSkyVersion
+        activeSkyVersion !== lastPackedSkyVersion ||
+        activePreviewVersion !== lastPackedPreviewVersion
       ) {
         const nextPacked = packMultiverseToFloatBuffers(buildRenderGraph(), {
           universeData: packedGraph.universeData,
@@ -4914,6 +5258,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         lastPackedGraph = activeSourceGraph;
         lastPackedMode = appModeRef.current;
         lastPackedSkyVersion = activeSkyVersion;
+        lastPackedPreviewVersion = activePreviewVersion;
       }
 
       const clampedStart = isCatastrophe
@@ -5748,6 +6093,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       renderer.domElement.removeEventListener('pointerleave', onCatastrophePointerLeave);
       renderer.domElement.removeEventListener('pointerup', onCatastrophePointerUp);
       renderer.domElement.removeEventListener('pointercancel', onCatastrophePointerUp);
+      renderer.domElement.removeEventListener('contextmenu', onCatastropheContextMenu);
+      renderer.domElement.removeEventListener('dblclick', onCatastropheDoubleClick);
       renderer.domElement.removeEventListener('wheel', onCatastropheWheel);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
@@ -6712,6 +7059,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       setSelectedGraphExpressionId(lastAddedId);
     }
 
+    const enablePleccative =
+      preset.pleccativeView === true || preset.category === 'pleccative';
+    if (enablePleccative && !pleccativeViewRef.current.enabled) {
+      const nextPv: PleccativeViewConfig = {
+        ...pleccativeViewRef.current,
+        enabled: true,
+      };
+      pleccativeViewRef.current = nextPv;
+      setPleccativeView(nextPv);
+    }
+
     const effectiveParams = paramOverrides ?? preset.defaultParams;
     if (effectiveParams && Object.keys(effectiveParams).length > 0) {
       const presetRows = preset.expressions.map((source, idx) => ({
@@ -6722,7 +7080,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         tMax: preset.tMaxByRow?.[idx],
         leadingOps: cloneLeadingOps(preset.leadingOpsByRow?.[idx]),
       }));
-      const presetCompiled = compileGraphList(presetRows);
+      const presetCompiled = compileGraphList(presetRows, {
+        pleccativeView: enablePleccative || pleccativeViewRef.current.enabled,
+      });
       setMathParameters((prev) => {
         const discovered = new Set<string>(compiledViewProjRef.current.symbols);
         for (const c of compiledEquationsRef.current.values()) {
@@ -7316,6 +7676,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onUpdateUniverse={updateUniverseField}
           onUploadUniverseSky={(id, file) => uploadUniverseSkyRef.current(id, file)}
           onClearUniverseSky={(id) => clearUniverseSkyRef.current(id)}
+          onPreviewGridLine={handlePreviewGridLine}
           activeTheme={activeTheme}
         />
       ),
@@ -7471,6 +7832,199 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
           {catastropheIso && (
             <>
+              {/* Isometric Camera Controls: Zoom, Yaw Orbit, Pitch Tilt & Presets */}
+              <div className="flex flex-col gap-2 rounded border border-slate-800/90 bg-slate-950/60 px-2.5 py-2">
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span className="font-medium text-slate-200">Isometric Camera</span>
+                  <button
+                    type="button"
+                    title="Reset isometric rotation and zoom to classic default"
+                    onClick={() => {
+                      isoYawDegRef.current = ISO_DEFAULT_YAW_DEG;
+                      isoPitchDegRef.current = ISO_DEFAULT_PITCH_DEG;
+                      isoZoomRef.current = ISO_DEFAULT_ZOOM;
+                      setIsoYawDeg(ISO_DEFAULT_YAW_DEG);
+                      setIsoPitchDeg(ISO_DEFAULT_PITCH_DEG);
+                      setIsoZoom(ISO_DEFAULT_ZOOM);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="font-mono text-[10px] text-cyan-300 transition hover:text-cyan-200"
+                  >
+                    Reset
+                  </button>
+                </div>
+
+                {/* Zoom */}
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <label htmlFor="iso-zoom-slider" className="text-slate-400">
+                      Zoom
+                    </label>
+                    <button
+                      type="button"
+                      title="Reset zoom to 1.00x"
+                      onClick={() => {
+                        isoZoomRef.current = ISO_DEFAULT_ZOOM;
+                        setIsoZoom(ISO_DEFAULT_ZOOM);
+                        isoCompositeDirtyRef.current = true;
+                        particleOverlayDirtyRef.current = true;
+                      }}
+                      className="font-mono text-cyan-300 tabular-nums hover:text-cyan-200"
+                    >
+                      {isoZoom.toFixed(2)}x
+                    </button>
+                  </div>
+                  <input
+                    id="iso-zoom-slider"
+                    type="range"
+                    min={ISO_MIN_ZOOM}
+                    max={ISO_MAX_ZOOM}
+                    step={0.05}
+                    value={isoZoom}
+                    onChange={(e) => {
+                      const next = clampIsoZoom(parseFloat(e.target.value));
+                      isoZoomRef.current = next;
+                      setIsoZoom(next);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="h-1.5 w-full accent-cyan-400"
+                  />
+                </div>
+
+                {/* Yaw Rotation */}
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <label htmlFor="iso-yaw-slider" className="text-slate-400">
+                      Rotate (Yaw)
+                    </label>
+                    <button
+                      type="button"
+                      title="Reset yaw to 45°"
+                      onClick={() => {
+                        isoYawDegRef.current = ISO_DEFAULT_YAW_DEG;
+                        setIsoYawDeg(ISO_DEFAULT_YAW_DEG);
+                        isoCompositeDirtyRef.current = true;
+                        particleOverlayDirtyRef.current = true;
+                      }}
+                      className="font-mono text-cyan-300 tabular-nums hover:text-cyan-200"
+                    >
+                      {Math.round(isoYawDeg)}°
+                    </button>
+                  </div>
+                  <input
+                    id="iso-yaw-slider"
+                    type="range"
+                    min={-180}
+                    max={180}
+                    step={1}
+                    value={isoYawDeg}
+                    onChange={(e) => {
+                      const next = normalizeIsoYawDeg(parseFloat(e.target.value));
+                      isoYawDegRef.current = next;
+                      setIsoYawDeg(next);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="h-1.5 w-full accent-cyan-400"
+                  />
+                </div>
+
+                {/* Pitch Tilt */}
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <label htmlFor="iso-pitch-slider" className="text-slate-400">
+                      Tilt (Pitch)
+                    </label>
+                    <button
+                      type="button"
+                      title="Reset pitch to 35° isometric elevation"
+                      onClick={() => {
+                        isoPitchDegRef.current = ISO_DEFAULT_PITCH_DEG;
+                        setIsoPitchDeg(ISO_DEFAULT_PITCH_DEG);
+                        isoCompositeDirtyRef.current = true;
+                        particleOverlayDirtyRef.current = true;
+                      }}
+                      className="font-mono text-cyan-300 tabular-nums hover:text-cyan-200"
+                    >
+                      {Math.round(isoPitchDeg)}°
+                    </button>
+                  </div>
+                  <input
+                    id="iso-pitch-slider"
+                    type="range"
+                    min={ISO_MIN_PITCH_DEG}
+                    max={ISO_MAX_PITCH_DEG}
+                    step={1}
+                    value={isoPitchDeg}
+                    onChange={(e) => {
+                      const next = clampIsoPitchDeg(parseFloat(e.target.value));
+                      isoPitchDegRef.current = next;
+                      setIsoPitchDeg(next);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="h-1.5 w-full accent-cyan-400"
+                  />
+                </div>
+
+                {/* Quick Camera Presets */}
+                <div className="grid grid-cols-4 gap-1 pt-0.5 font-mono text-[9.5px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      isoYawDegRef.current = ISO_DEFAULT_YAW_DEG;
+                      isoPitchDegRef.current = ISO_DEFAULT_PITCH_DEG;
+                      setIsoYawDeg(ISO_DEFAULT_YAW_DEG);
+                      setIsoPitchDeg(ISO_DEFAULT_PITCH_DEG);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 py-1 text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                  >
+                    Iso
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      isoPitchDegRef.current = 14;
+                      setIsoPitchDeg(14);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 py-1 text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                  >
+                    Side
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      isoPitchDegRef.current = 78;
+                      setIsoPitchDeg(78);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 py-1 text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                  >
+                    Top
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = normalizeIsoYawDeg(isoYawDegRef.current + 90);
+                      isoYawDegRef.current = next;
+                      setIsoYawDeg(next);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
+                    }}
+                    className="rounded border border-slate-700 bg-slate-900 py-1 text-slate-300 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                  >
+                    +90°
+                  </button>
+                </div>
+              </div>
+
               {/* Feature 3: Explode Spread Slider (0.0x → 2.0x) */}
               <div className="flex flex-col gap-1 rounded border border-slate-800/90 bg-slate-950/60 px-2.5 py-2">
                 <div className="flex items-center justify-between text-[10.5px]">
@@ -7483,6 +8037,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     onClick={() => {
                       isoSpreadRef.current = 1.0;
                       setIsoSpread(1.0);
+                      isoCompositeDirtyRef.current = true;
+                      particleOverlayDirtyRef.current = true;
                     }}
                     className="font-mono text-[10px] text-cyan-300 tabular-nums hover:text-cyan-200"
                   >
@@ -7500,6 +8056,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     const next = parseFloat(e.target.value);
                     isoSpreadRef.current = next;
                     setIsoSpread(next);
+                    isoCompositeDirtyRef.current = true;
+                    particleOverlayDirtyRef.current = true;
                   }}
                   className="h-1.5 w-full accent-cyan-400"
                 />
@@ -7812,6 +8370,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               setMatrixEditorRequest({ host: 'view-projection' }),
             onOpenEquationMatrixEditor: (equationId) =>
               setMatrixEditorRequest({ host: 'matrix-equation', equationId }),
+            pleccativeView,
+            onChangePleccativeView: (next) => {
+              pleccativeViewRef.current = next;
+              setPleccativeView(next);
+              particleOverlayDirtyRef.current = true;
+            },
           }}
           brushRadius={brushRadius}
           onChangeBrushRadius={setBrushRadius}
@@ -7951,16 +8515,17 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         <WarpFitSolverModal
           open={warpSolverOpen}
           onClose={() => setWarpSolverOpen(false)}
+          existingGeneratorCount={catastropheGraph.wormholes.length}
           lastSessionPins={lastWarpSolverPins}
           onSaveSessionPins={setLastWarpSolverPins}
-          onCommitCandidate={(candidate) => {
-            const newGen = buildGeneratorFromCandidate(catastropheGraph, candidate);
-            const nextGraph: MultiverseGraph = {
-              ...catastropheGraph,
-              wormholes: [...catastropheGraph.wormholes, newGen],
-            };
+          onCommitCandidate={(candidate, mode) => {
+            const { graph: nextGraph, generator } = applyCandidateToGraph(
+              catastropheGraph,
+              candidate,
+              mode
+            );
             handleChangeCatastropheGraph(nextGraph);
-            setSelectedGeneratorId(newGen.id);
+            setSelectedGeneratorId(generator.id);
           }}
         />
       )}
@@ -8015,6 +8580,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         keyframes={keyframes}
         onImportGraph={handleImportGraph}
         onOpenJsonEditor={() => setJsonEditorTarget('explorer')}
+        onPreviewGridLine={handlePreviewGridLine}
         activeTheme={activeTheme}
       />
 
@@ -8548,6 +9114,33 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
             }
             particleOverlayDirtyRef.current = true;
           }}
+          yawDeg={isoYawDeg}
+          pitchDeg={isoPitchDeg}
+          zoom={isoZoom}
+          onStepZoom={(factor) => {
+            const next = clampIsoZoom(isoZoomRef.current * factor);
+            isoZoomRef.current = next;
+            setIsoZoom(next);
+            isoCompositeDirtyRef.current = true;
+            particleOverlayDirtyRef.current = true;
+          }}
+          onStepYaw={(deltaDeg) => {
+            const next = normalizeIsoYawDeg(isoYawDegRef.current + deltaDeg);
+            isoYawDegRef.current = next;
+            setIsoYawDeg(next);
+            isoCompositeDirtyRef.current = true;
+            particleOverlayDirtyRef.current = true;
+          }}
+          onResetCamera={() => {
+            isoYawDegRef.current = ISO_DEFAULT_YAW_DEG;
+            isoPitchDegRef.current = ISO_DEFAULT_PITCH_DEG;
+            isoZoomRef.current = ISO_DEFAULT_ZOOM;
+            setIsoYawDeg(ISO_DEFAULT_YAW_DEG);
+            setIsoPitchDeg(ISO_DEFAULT_PITCH_DEG);
+            setIsoZoom(ISO_DEFAULT_ZOOM);
+            isoCompositeDirtyRef.current = true;
+            particleOverlayDirtyRef.current = true;
+          }}
         />
       )}
 
@@ -8562,6 +9155,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               spread: isoSpread,
               pairVectors: isoPairVectors,
               riemannFold: isoRiemannFold,
+              yawDeg: isoYawDeg,
+              pitchDeg: isoPitchDeg,
+              zoom: isoZoom,
             };
             const { cornerX, cornerY } = isometricLayerAnchor(
               layerIndex,
@@ -8569,14 +9165,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
               vh,
               isoStackOpts
             );
-            const roomOnRight = vw - cornerX;
+            const clampedCornerX = Math.max(14, Math.min(vw - 14, cornerX));
+            const roomOnRight = vw - clampedCornerX;
             const tuckRight = roomOnRight < 224;
             const leaderLen = tuckRight ? 10 : 18;
             // When paired vectors share Z with layers 0 & 1, or spread is very low, keep callouts cleanly separated
             const isPairedVector = isoPairVectors && (layerIndex === 5 || layerIndex === 6);
             const labelLeft = tuckRight
               ? Math.max(16, vw - 228 - (isPairedVector ? 12 : 0))
-              : cornerX + leaderLen + 4 + (isPairedVector ? 12 : 0);
+              : clampedCornerX + leaderLen + 4 + (isPairedVector ? 12 : 0);
             const lowSpreadBlend = Math.max(0, 1 - isoSpread / 0.55);
             const fanCenterY = vh * 0.5;
             const fanY = fanCenterY - (layerIndex - 3) * 34;
@@ -8594,7 +9191,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                   aria-hidden="true"
                 >
                   <line
-                    x1={cornerX}
+                    x1={clampedCornerX}
                     y1={anchorY}
                     x2={tuckRight ? labelLeft - 2 : labelLeft - 4}
                     y2={clampedY}
@@ -8604,7 +9201,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
                     strokeDasharray={isVisible ? undefined : '3 3'}
                   />
                   <circle
-                    cx={cornerX}
+                    cx={clampedCornerX}
                     cy={anchorY}
                     r={2.5}
                     fill={isVisible ? layerColor : 'none'}

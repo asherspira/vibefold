@@ -773,7 +773,8 @@ test('predefined graph expression presets compile cleanly with valid default par
           tMax: preset.tMaxByRow?.[idx],
           leadingOps: ops ? [...ops] : undefined,
         };
-      })
+      }),
+      { pleccativeView: preset.pleccativeView === true }
     );
 
     const allSymbols = new Set<string>();
@@ -1496,6 +1497,8 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
       './geometry.ts',
       './leadingOperators',
       './leadingOperators.ts',
+      './pleccativeDual',
+      './pleccativeDual.ts',
     ]),
     'functions.ts': new Set(['mathjs']),
     'definitions.ts': new Set(['mathjs']),
@@ -1515,7 +1518,8 @@ test('mathGraphCore modules remain pure with no React, DOM, Canvas, or catastrop
     ]),
     'mactutorPresets.ts': new Set(['./presets', './presets.ts']),
     'rewrite.ts': new Set([]),
-    'algebra.ts': new Set([]),
+    'pleccativeDual.ts': new Set([]),
+    'algebra.ts': new Set(['./pleccativeDual', './pleccativeDual.ts']),
     'leadingOperators.ts': new Set([]),
     'branchGradient.ts': new Set([]),
     'unionBranches.ts': new Set([

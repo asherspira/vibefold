@@ -4,7 +4,7 @@ export { WarpPointMapCanvas } from './WarpPointMapCanvas';
 export type { WarpPointMapCanvasProps } from './WarpPointMapCanvas';
 export { useWarpFitSolver } from './useWarpFitSolver';
 export type { UseWarpFitSolverReturn } from './useWarpFitSolver';
-export { buildGeneratorFromCandidate } from './commitGenerator';
+export { applyCandidateToGraph, buildGeneratorFromCandidate } from './commitGenerator';
 export * from './pinUtils';
 export * from './evaluator';
 export * from './solverEngine';

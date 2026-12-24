@@ -9,11 +9,21 @@
  * Intentionally zero React, DOM, Canvas, or application-specific imports.
  */
 
+import {
+  PD_ONE,
+  PD_ZERO,
+  cdScale,
+  pdAdd,
+  pdMul,
+  type PleccativeDual,
+} from './pleccativeDual.ts';
+
 export type AlgebraId =
   | 'real'
   | 'complex'
   | 'tropical-min-plus'
   | 'dual'
+  | 'pleccative-dual'
   | 'split-complex'
   | 'clifford-2d'
   | 'clifford-3d';
@@ -47,6 +57,23 @@ export const REAL_ALGEBRA_OPS: AlgebraOps<number> = {
   implemented: true,
 };
 
+export const PLECCATIVE_DUAL_ALGEBRA_OPS: AlgebraOps<PleccativeDual> = {
+  id: 'pleccative-dual',
+  label: 'Pleccative cube-root dual',
+  zero: PD_ZERO,
+  one: PD_ONE,
+  add: pdAdd,
+  mul: pdMul,
+  scale: (v, s) => ({
+    a: v.a * s,
+    b: v.b * s,
+    c: cdScale(v.c, s),
+  }),
+  toReal: (v) => v.c.zr,
+  combineSets: 'union',
+  implemented: true,
+};
+
 function makePlaceholderAlgebra(id: AlgebraId, label: string): AlgebraOps<unknown> {
   return {
     id,
@@ -68,6 +95,7 @@ export const GRAPH_ALGEBRA_REGISTRY: Readonly<Record<AlgebraId, AlgebraOps<unkno
   complex: makePlaceholderAlgebra('complex', 'Complex (ℂ)'),
   'tropical-min-plus': makePlaceholderAlgebra('tropical-min-plus', 'Tropical (min, +)'),
   dual: makePlaceholderAlgebra('dual', 'Dual Numbers (ℝ[ε])'),
+  'pleccative-dual': PLECCATIVE_DUAL_ALGEBRA_OPS as AlgebraOps<unknown>,
   'split-complex': makePlaceholderAlgebra('split-complex', 'Split-Complex (ℝ[j])'),
   'clifford-2d': makePlaceholderAlgebra('clifford-2d', 'Clifford 2D (Cl₂)'),
   'clifford-3d': makePlaceholderAlgebra('clifford-3d', 'Clifford 3D (Cl₃)'),

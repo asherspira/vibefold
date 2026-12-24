@@ -63,6 +63,13 @@ import {
 } from '../utils/mathGraphCore/leadingChain';
 import { checkLeadingOpShadowing } from '../utils/mathGraphCore/unionBranches';
 import {
+  DEFAULT_PLECCATIVE_VIEW,
+  formatComplexPart,
+  formatPleccativeBasis6,
+  project6,
+  type PleccativeViewConfig,
+} from '../utils/mathGraphCore/pleccativeDual';
+import {
   LeadingOperatorDropdown,
   type LeadingOperatorSelection,
 } from './leadingOperator/LeadingOperatorDropdown';
@@ -194,6 +201,8 @@ export interface CatastropheEquationsSectionProps {
   onDeleteGraphExpression: (id: string) => void;
   onOpenViewProjectionMatrixEditor?: () => void;
   onOpenEquationMatrixEditor?: (equationId: string) => void;
+  pleccativeView?: PleccativeViewConfig;
+  onChangePleccativeView?: (next: PleccativeViewConfig) => void;
 }
 
 function formatAssumedGraphType(
@@ -201,6 +210,7 @@ function formatAssumedGraphType(
   source: string
 ): string {
   if (source.trim() === '') return 'empty';
+  if (compiled?.pleccativeDual) return 'pleccative point';
   switch (compiled?.kind) {
     case 'parametric':
       return 'parametric';
@@ -261,6 +271,8 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
   onDeleteGraphExpression,
   onOpenViewProjectionMatrixEditor,
   onOpenEquationMatrixEditor,
+  pleccativeView = DEFAULT_PLECCATIVE_VIEW,
+  onChangePleccativeView,
 }) => {
   const [openProjection, setOpenProjection] = useState<boolean>(true);
   const [openEquations, setOpenEquations] = useState<boolean>(true);
@@ -1131,6 +1143,26 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
             <span className="font-mono text-[9.5px] text-slate-500 tabular-nums">
               {visibleGraphCount}/{graphExpressions.length}
             </span>
+            {onChangePleccativeView && (
+              <button
+                type="button"
+                aria-pressed={pleccativeView.enabled}
+                onClick={() =>
+                  onChangePleccativeView({
+                    ...pleccativeView,
+                    enabled: !pleccativeView.enabled,
+                  })
+                }
+                className={`whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[9px] font-medium transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400 ${
+                  pleccativeView.enabled
+                    ? 'border-amber-400/75 bg-amber-950/50 text-amber-200'
+                    : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                }`}
+                title="Toggle Pleccative cube-root dual view (u³ + 1 = ε): 6-ray star, Eisenstein lattice, and dual ticks"
+              >
+                u³+1=ε
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onOpenPresetLibrary('graph-expressions')}
@@ -1158,6 +1190,59 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
 
         {openGraphs && (
           <div className="flex flex-col gap-1.5">
+            {onChangePleccativeView && pleccativeView.enabled && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/35 bg-slate-950/75 px-2 py-1 font-mono text-[9.5px] text-slate-300">
+                <div className="flex items-center gap-2.5">
+                  <label className="flex cursor-pointer items-center gap-1 select-none">
+                    <input
+                      type="checkbox"
+                      checked={pleccativeView.showStar}
+                      onChange={(e) =>
+                        onChangePleccativeView({
+                          ...pleccativeView,
+                          showStar: e.target.checked,
+                        })
+                      }
+                      className="h-3 w-3 accent-amber-400"
+                    />
+                    <span>Star</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1 select-none">
+                    <input
+                      type="checkbox"
+                      checked={pleccativeView.showLattice}
+                      onChange={(e) =>
+                        onChangePleccativeView({
+                          ...pleccativeView,
+                          showLattice: e.target.checked,
+                        })
+                      }
+                      className="h-3 w-3 accent-amber-400"
+                    />
+                    <span>Lattice</span>
+                  </label>
+                </div>
+                <label className="flex items-center gap-1.5 text-slate-400">
+                  <span className="select-none">Dual scale</span>
+                  <input
+                    type="number"
+                    step={0.25}
+                    min={0}
+                    max={10}
+                    aria-label="Pleccative dual tick scale"
+                    value={pleccativeView.dualScale}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      onChangePleccativeView({
+                        ...pleccativeView,
+                        dualScale: Number.isFinite(val) ? Math.max(0, Math.min(10, val)) : 1,
+                      });
+                    }}
+                    className="w-12 rounded border border-slate-800 bg-slate-900 px-1 py-0.5 text-right font-mono text-[9.5px] text-slate-100 tabular-nums outline-none transition focus:border-amber-400/70"
+                  />
+                </label>
+              </div>
+            )}
             {graphExpressions.length === 0 ? (
               <div className="rounded border border-slate-800/80 bg-slate-950/40 px-2.5 py-2 text-[10px] leading-relaxed text-slate-400">
                 No graph curves yet. Click <span className="font-medium text-cyan-300">Add</span> or open{' '}
@@ -1557,6 +1642,36 @@ export const CatastropheEquationsSection: React.FC<CatastropheEquationsSectionPr
                           </div>
                         )}
                       </div>
+
+                      {isSelectedGraph && compiled?.pleccativeDual && !rowError && (() => {
+                        const d = compiled.pleccativeDual;
+                        const basis6 = project6({ a: 0, b: 0, c: d });
+                        return (
+                          <div className="ml-5 flex flex-col gap-0.5 rounded border border-slate-800/90 bg-slate-950/80 px-1.5 py-1 font-mono text-[9px] text-slate-300 tabular-nums">
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="text-slate-500">z</span>
+                              <span className="truncate text-cyan-200">
+                                {formatComplexPart(d.zr, d.zi)}
+                              </span>
+                            </div>
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="text-slate-500">w (η)</span>
+                              <span className="truncate text-amber-200">
+                                {formatComplexPart(d.wr, d.wi)}
+                              </span>
+                            </div>
+                            <div className="flex items-baseline justify-between gap-2 border-t border-slate-800/70 pt-0.5">
+                              <span className="shrink-0 text-slate-500">u⁰..u⁵</span>
+                              <span
+                                className="truncate text-slate-300"
+                                title={`u-basis coefficients: ${formatPleccativeBasis6(basis6, 5)}`}
+                              >
+                                {formatPleccativeBasis6(basis6, 3)}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {rowError && (
                         <div className="flex items-center gap-1 pl-5 font-mono text-[9px] text-rose-400">

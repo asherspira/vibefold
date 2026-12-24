@@ -59,11 +59,17 @@ import {
   getLeadingOpBoundVars,
   type LeadingOperator,
 } from './leadingOperators.ts';
+import {
+  foldPleccativeConstant,
+  rewritePleccativeRealConstant,
+  type ComplexDual,
+} from './pleccativeDual.ts';
 
 export type { GraphDefinition, GraphScope, ResolvedDefinitions, CompiledParametric };
 export type { CompiledPointList, DragTarget, SplitTupleListResult };
 export type { CompiledGeometry };
 export type { LeadingOperator };
+export type { ComplexDual };
 export {
   DEFAULT_PARAMETRIC_T_MIN,
   DEFAULT_PARAMETRIC_T_MAX,
@@ -251,6 +257,13 @@ export interface CompiledGraphExpr {
   evaluateSlope?(vars: Readonly<Record<string, number>>): number;
   /** Sheet-wide resolved definitions (unmasked), used by leading-operator bound expressions. */
   resolvedDefinitions?: ResolvedDefinitions;
+  /** Optional folded Pleccative cube-root dual constant (z + w·η) attached to folded point rows. */
+  pleccativeDual?: ComplexDual;
+}
+
+export interface CompileGraphListOptions {
+  /** When true, enables pre-parse Pleccative constant folding (`ρ±`, `ω`, `η`, `i`). */
+  pleccativeView?: boolean;
 }
 
 export interface MathEvaluator {
@@ -327,7 +340,9 @@ const SYNTAX_KEYWORDS = new Set<string>([
 type ParseImplicitMulContext = Omit<
   ImplicitMulOptions,
   'isBuiltinIdentifier' | 'isBuiltinFunction'
->;
+> & {
+  pleccativeView?: boolean;
+};
 
 function isBuiltinFunctionName(name: string): boolean {
   if (name.length < 2) return false;
@@ -1013,7 +1028,8 @@ function parseWithPiecewise(
   src: string,
   mulCtx?: ParseImplicitMulContext
 ): { ast: MathNode | null; error: string | null } {
-  const syntax = rewriteGraphSyntax(src);
+  const preSrc = mulCtx?.pleccativeView ? rewritePleccativeRealConstant(src) : src;
+  const syntax = rewriteGraphSyntax(preSrc);
   if (syntax.error !== null) {
     return { ast: null, error: syntax.error };
   }
@@ -1727,10 +1743,12 @@ function attachSlope(
  * are visible to both earlier and later rows, including parametric and polar curves.
  */
 export function compileGraphList(
-  rows: readonly Pick<GraphExpression, 'id' | 'source' | 'tMin' | 'tMax' | 'leadingOps'>[]
+  rows: readonly Pick<GraphExpression, 'id' | 'source' | 'tMin' | 'tMax' | 'leadingOps'>[],
+  options?: CompileGraphListOptions
 ): Map<string, CompiledGraphExpr> {
   const result = new Map<string, CompiledGraphExpr>();
   if (rows.length === 0) return result;
+  const pleccativeView = options?.pleccativeView === true;
 
   const preclassified: PreclassifiedRow[] = [];
   const defCandidates: DefinitionCandidate[] = [];
@@ -1882,6 +1900,7 @@ export function compileGraphList(
       boundVars: rowBoundVars.size > 0 ? rowBoundVars : undefined,
       allowCoords: true,
       allowCurveParams: header.name === 'r',
+      pleccativeView,
     });
     if (rhsParsed.error === null && rhsParsed.ast) {
       const rhsInfo = inspectAst(rhsParsed.ast);
@@ -2011,6 +2030,7 @@ export function compileGraphList(
         definedNames: finalDefCandidateNames,
         allowCoords: true,
         allowCurveParams: false,
+        pleccativeView,
       }),
     inspectAst,
     isReservedName: isReservedDefinitionName,
@@ -2049,6 +2069,7 @@ export function compileGraphList(
           definedNames: rowDefs.definedNames,
           allowCoords: opts?.allowCoords ?? true,
           allowCurveParams: opts?.allowCurveParams ?? true,
+          pleccativeView,
         }),
       expressionLeaksOuterXY:
         boundVars.size > 0
@@ -2167,11 +2188,45 @@ export function compileGraphList(
       continue;
     }
 
+    if (pleccativeView && rel.lhs === null && rel.op === '=' && rel.error === null) {
+      const folded = foldPleccativeConstant(rel.rhs);
+      if (folded.folded) {
+        if (folded.error !== null || folded.value === null) {
+          const errExpr = makeErrorExpr(
+            folded.error ?? 'Invalid pleccative constant',
+            null
+          );
+          errExpr.resolvedDefinitions = resolvedDefs;
+          result.set(id, errExpr);
+          continue;
+        }
+        const v = folded.value;
+        const ptExpr: CompiledPointList = {
+          kind: 'point',
+          op: null,
+          symbols: [],
+          error: null,
+          vertexCount: 1,
+          evaluate: () => v.zr,
+          evaluateVertices: () => [[v.zr, v.zi]],
+          dragTargets: [
+            { kind: 'fixed', tupleIndex: 0, component: 0 },
+            { kind: 'fixed', tupleIndex: 0, component: 1 },
+          ],
+          resolvedDefinitions: resolvedDefs,
+          pleccativeDual: v,
+        };
+        result.set(id, ptExpr);
+        continue;
+      }
+    }
+
     const rowMulCtx: ParseImplicitMulContext = {
       boundVars: rowBoundOpt,
       definedNames: rowDefs.definedNames,
       allowCoords: true,
       allowCurveParams: item.isPolarRow === true,
+      pleccativeView,
     };
     const rhsParsed = parseAndLower(rel.rhs, rowMulCtx);
     if (rhsParsed.error !== null || !rhsParsed.ast) {

@@ -597,7 +597,7 @@ export const WarpPointMapCanvas: React.FC<WarpPointMapCanvasProps> = ({
       ctx.rect(plot.left, plot.top, plot.size, plot.size);
       ctx.clip();
 
-      // Exact marching-squares SDF zero-isosurface cross-section silhouette
+      // Exact marching-squares SDF zero-isosurface cross-section silhouette on the z = 0 control plane
       if (fittedMesh && fittedMesh.contourSegments.length > 0) {
         ctx.beginPath();
         for (let i = 0; i < fittedMesh.contourSegments.length; i++) {
@@ -612,15 +612,27 @@ export const WarpPointMapCanvas: React.FC<WarpPointMapCanvasProps> = ({
         ctx.stroke();
       } else {
         const pxRadius = (throatRadius / WARP_DOMAIN_SPAN) * plot.size;
+        const isOffPlane = Math.abs(activeCandidate.params.z) > 1e-3;
         ctx.beginPath();
         ctx.arc(fx, fy, Math.max(4, pxRadius), 0, Math.PI * 2);
-        ctx.fillStyle = `${fieldColor}16`;
+        ctx.fillStyle = isOffPlane ? `${fieldColor}0a` : `${fieldColor}16`;
         ctx.fill();
-        ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = `${fieldColor}cc`;
-        ctx.lineWidth = 1.6;
+        ctx.setLineDash(isOffPlane ? [2, 4] : [5, 4]);
+        ctx.strokeStyle = isOffPlane ? `${fieldColor}66` : `${fieldColor}cc`;
+        ctx.lineWidth = isOffPlane ? 1.2 : 1.6;
         ctx.stroke();
         ctx.setLineDash([]);
+        if (isOffPlane) {
+          ctx.font = '500 9px "IBM Plex Mono", ui-monospace, monospace';
+          ctx.fillStyle = `${fieldColor}bb`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(
+            `off z=0 (z=${formatPinCoord(activeCandidate.params.z)})`,
+            fx,
+            fy - Math.max(8, pxRadius) - 3
+          );
+        }
       }
 
       // Fitted center crosshair + local X-axis orientation tick

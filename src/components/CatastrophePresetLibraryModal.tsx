@@ -25,6 +25,7 @@ import {
   type GraphBounds,
   type GraphPlotKind,
 } from '../utils/mathGraphCore/graphCore';
+import { PLECCATIVE_ROOTS } from '../utils/mathGraphCore/pleccativeDual';
 import { sampleImplicitField } from '../utils/mathGraphCore/implicit';
 import {
   evaluateLeadingChain,
@@ -203,6 +204,8 @@ function drawGraphPresetPreview(
   };
 
   const { toSx, toSy } = drawPreviewGrid(ctx, w, h, bounds);
+  const isPleccativePreset =
+    preset.pleccativeView === true || preset.category === 'pleccative';
 
   const compiledMap = compileGraphList(
     preset.expressions.map((source, idx) => ({
@@ -213,12 +216,76 @@ function drawGraphPresetPreview(
       leadingOps: preset.leadingOpsByRow?.[idx]
         ? preset.leadingOpsByRow[idx]!.map((op) => ({ ...op }))
         : undefined,
-    }))
+    })),
+    { pleccativeView: isPleccativePreset }
   );
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  if (isPleccativePreset) {
+    const rayLen =
+      Math.max(
+        Math.hypot(bounds.minX, bounds.minY),
+        Math.hypot(bounds.maxX, bounds.maxY),
+        2
+      ) * 1.15;
+    for (const root of PLECCATIVE_ROOTS) {
+      ctx.beginPath();
+      ctx.moveTo(toSx(0), toSy(0));
+      ctx.lineTo(toSx(root.x * rayLen), toSy(root.y * rayLen));
+      if (root.cubeRootOf === 1) {
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.5)';
+        ctx.lineWidth = 1.3;
+      } else {
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.42)';
+        ctx.lineWidth = 1;
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (root.cubeRootOf === -1) {
+        ctx.beginPath();
+        ctx.arc(toSx(root.x), toSy(root.y), 4, 0, Math.PI * 2);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      }
+    }
+    preset.expressions.forEach((_, idx) => {
+      const compiled = compiledMap.get(`p-${idx}`);
+      const d = compiled?.pleccativeDual;
+      if (!d || Math.hypot(d.wr, d.wi) <= 1e-9) return;
+      const color = EQUATION_COLOR_PALETTE[idx % EQUATION_COLOR_PALETTE.length];
+      const x0 = toSx(d.zr);
+      const y0 = toSy(d.zi);
+      const x1 = toSx(d.zr + d.wr);
+      const y1 = toSy(d.zi + d.wi);
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1.5) return;
+      const ux = dx / len;
+      const uy = dy / len;
+      const hl = Math.min(7, Math.max(4, len * 0.35));
+      const hw = hl * 0.48;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x1 - ux * hl - uy * hw, y1 - uy * hl + ux * hw);
+      ctx.lineTo(x1 - ux * hl + uy * hw, y1 - uy * hl - ux * hw);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
+    });
+  }
 
   preset.expressions.forEach((_, idx) => {
     const compiled = compiledMap.get(`p-${idx}`);
@@ -694,7 +761,12 @@ export const CatastrophePresetLibraryModal: React.FC<
         leadingOps: selectedItem.preset.leadingOpsByRow?.[idx]
           ? selectedItem.preset.leadingOpsByRow[idx]!.map((op) => ({ ...op }))
           : undefined,
-      }))
+      })),
+      {
+        pleccativeView:
+          selectedItem.preset.pleccativeView === true ||
+          selectedItem.preset.category === 'pleccative',
+      }
     );
     const first = compiled.get('meta-0');
     return {

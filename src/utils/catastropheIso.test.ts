@@ -2,8 +2,19 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_ISO_LAYER_VISIBILITY,
+  ISO_COS30,
+  ISO_DEFAULT_PITCH_DEG,
+  ISO_DEFAULT_YAW_DEG,
+  ISO_DEFAULT_ZOOM,
   ISO_GAP_CSS_PX,
   ISO_LAYERS,
+  ISO_MAX_PITCH_DEG,
+  ISO_MAX_ZOOM,
+  ISO_MIN_PITCH_DEG,
+  ISO_MIN_ZOOM,
+  ISO_SIN30,
+  clampIsoPitchDeg,
+  clampIsoZoom,
   computeIsoStackMetrics,
   isoLayerHeightSlot,
   isoLayerVisibilityMask,
@@ -11,7 +22,9 @@ import {
   isometricLayerAnchor,
   isometricScale,
   isometricSourcePixel,
+  normalizeIsoYawDeg,
   projectControlPixelToIsoScreen,
+  resolveIsoCameraBasis,
   worldZToIsoZOffsetPx,
 } from './catastropheIso.ts';
 
@@ -60,40 +73,130 @@ describe('catastropheIso stack geometry & projection', () => {
     assert.ok(Math.abs(worldZToIsoZOffsetPx(4, ISO_GAP_CSS_PX, opts) - zTop) < 1e-6);
   });
 
-  it('round-trips projectControlPixelToIsoScreen through isometricSourcePixel', () => {
-    const w = 1200;
-    const h = 800;
-    const opts = { spread: 1.15, pairVectors: false };
-    const metrics = computeIsoStackMetrics(w, h, ISO_GAP_CSS_PX, opts);
-    const onlyLayer3 = ISO_LAYERS.map((_, i) => i === 3);
+  it('reproduces classic COS30/SIN30 projection identically at default camera pose', () => {
+    const w = 1280;
+    const h = 720;
+    const opts = {
+      spread: 1.0,
+      yawDeg: ISO_DEFAULT_YAW_DEG,
+      pitchDeg: ISO_DEFAULT_PITCH_DEG,
+      zoom: ISO_DEFAULT_ZOOM,
+    };
+    const scale = isometricScale(w, h, ISO_GAP_CSS_PX, opts);
+    const cam = resolveIsoCameraBasis(scale, opts);
+    assert.ok(Math.abs(cam.zScale - 1.0) < 1e-9);
+    assert.ok(Math.abs(cam.planeScale * cam.yawCos - scale * ISO_COS30) < 1e-9);
+    assert.ok(Math.abs(cam.planeScale * cam.yawSin * cam.pitchSin - scale * ISO_SIN30) < 1e-9);
 
-    const srcX = 640;
-    const srcYTop = 310;
-    const [sx, sy] = projectControlPixelToIsoScreen(
-      srcX,
-      srcYTop,
-      metrics.zOffsets[3],
-      w,
-      h,
-      metrics.scale
-    );
-
-    const hit = isometricSourcePixel(sx, sy, w, h, onlyLayer3, opts);
-    assert.ok(hit !== null);
-    assert.equal(hit.layerIndex, 3);
-    assert.ok(Math.abs(hit.x - srcX) < 1e-4);
-    assert.ok(Math.abs(hit.yTop - srcYTop) < 1e-4);
+    const srcX = 910;
+    const srcYTop = 215;
+    const zOff = 48;
+    const [sx, sy] = projectControlPixelToIsoScreen(srcX, srcYTop, zOff, w, h, scale, opts);
+    const dx = srcX - w * 0.5;
+    const dy = h - srcYTop - h * 0.5;
+    const classicX = w * 0.5 + (dx - dy) * scale * ISO_COS30;
+    const classicY = h - (h * 0.5 + (dx + dy) * scale * ISO_SIN30 + zOff);
+    assert.ok(Math.abs(sx - classicX) < 1e-6);
+    assert.ok(Math.abs(sy - classicY) < 1e-6);
   });
 
-  it('computes isometricLayerAnchor matching the right-hand corner of each sheet', () => {
+  it('round-trips projectControlPixelToIsoScreen through isometricSourcePixel across arbitrary yaw, pitch, and zoom', () => {
+    const w = 1200;
+    const h = 800;
+    const onlyLayer3 = ISO_LAYERS.map((_, i) => i === 3);
+    const poses = [
+      { spread: 1.15, yawDeg: 45, pitchDeg: ISO_DEFAULT_PITCH_DEG, zoom: 1.0 },
+      { spread: 1.0, yawDeg: 0, pitchDeg: 30, zoom: 1.5 },
+      { spread: 1.4, yawDeg: 90, pitchDeg: 65, zoom: 0.7 },
+      { spread: 0.8, yawDeg: 180, pitchDeg: 12, zoom: 2.25 },
+      { spread: 1.2, yawDeg: -135, pitchDeg: 80, zoom: 3.1 },
+    ];
+
+    for (const opts of poses) {
+      const metrics = computeIsoStackMetrics(w, h, ISO_GAP_CSS_PX, opts);
+      const srcX = 640;
+      const srcYTop = 310;
+      const [sx, sy] = projectControlPixelToIsoScreen(
+        srcX,
+        srcYTop,
+        metrics.zOffsets[3],
+        w,
+        h,
+        metrics.scale,
+        opts
+      );
+
+      const hit = isometricSourcePixel(sx, sy, w, h, onlyLayer3, opts);
+      assert.ok(hit !== null, `expected hit for pose ${JSON.stringify(opts)}`);
+      assert.equal(hit.layerIndex, 3);
+      assert.ok(Math.abs(hit.x - srcX) < 1e-4);
+      assert.ok(Math.abs(hit.yTop - srcYTop) < 1e-4);
+    }
+  });
+
+  it('tracks the rightmost projected corner in isometricLayerAnchor across 360-degree rotation and zoom', () => {
     const w = 1000;
     const h = 700;
-    const opts = { spread: 1.0, pairVectors: false };
-    const scale = isometricScale(w, h, ISO_GAP_CSS_PX, opts);
-    const z4 = isoLayerZOffsetPx(4, ISO_GAP_CSS_PX, opts);
-    const [expectedX, expectedY] = projectControlPixelToIsoScreen(w, h, z4, w, h, scale);
-    const anchor = isometricLayerAnchor(4, w, h, opts);
-    assert.ok(Math.abs(anchor.cornerX - expectedX) < 1e-6);
-    assert.ok(Math.abs(anchor.cornerY - expectedY) < 1e-6);
+
+    // Default pose matches classic right corner (w, h)
+    const defaultOpts = { spread: 1.0, pairVectors: false };
+    const defaultScale = isometricScale(w, h, ISO_GAP_CSS_PX, defaultOpts);
+    const z4 = isoLayerZOffsetPx(4, ISO_GAP_CSS_PX, defaultOpts);
+    const [expectedX, expectedY] = projectControlPixelToIsoScreen(
+      w,
+      h,
+      z4,
+      w,
+      h,
+      defaultScale,
+      defaultOpts
+    );
+    const defaultAnchor = isometricLayerAnchor(4, w, h, defaultOpts);
+    assert.ok(Math.abs(defaultAnchor.cornerX - expectedX) < 1e-6);
+    assert.ok(Math.abs(defaultAnchor.cornerY - expectedY) < 1e-6);
+
+    // Across arbitrary yaw angles and zoom levels, the anchor is always the maximum screen-X corner
+    for (const yawDeg of [-150, -60, 0, 45, 110, 175]) {
+      const opts = { spread: 1.0, yawDeg, pitchDeg: 40, zoom: 1.8 };
+      const scale = isometricScale(w, h, ISO_GAP_CSS_PX, opts);
+      const zLayer = isoLayerZOffsetPx(2, ISO_GAP_CSS_PX, opts);
+      const corners: [number, number][] = [
+        [0, 0],
+        [w, 0],
+        [w, h],
+        [0, h],
+      ];
+      let maxCornerX = -Infinity;
+      for (const [cx, cy] of corners) {
+        const [sx] = projectControlPixelToIsoScreen(cx, cy, zLayer, w, h, scale, opts);
+        if (sx > maxCornerX) maxCornerX = sx;
+      }
+      const anchor = isometricLayerAnchor(2, w, h, opts);
+      assert.ok(Math.abs(anchor.cornerX - maxCornerX) < 1e-6);
+    }
+
+    // Zoom scales distance from viewport center linearly
+    const anchor1x = isometricLayerAnchor(5, w, h, { spread: 1.0, zoom: 1.0 });
+    const anchor2x = isometricLayerAnchor(5, w, h, { spread: 1.0, zoom: 2.0 });
+    assert.ok(Math.abs((anchor2x.cornerX - w * 0.5) - 2 * (anchor1x.cornerX - w * 0.5)) < 1e-6);
+    assert.ok(Math.abs((anchor2x.cornerY - h * 0.5) - 2 * (anchor1x.cornerY - h * 0.5)) < 1e-6);
+  });
+
+  it('normalizes yaw and clamps pitch and zoom to safe bounds', () => {
+    assert.equal(normalizeIsoYawDeg(225), -135);
+    assert.equal(normalizeIsoYawDeg(-225), 135);
+    assert.equal(normalizeIsoYawDeg(180), 180);
+    assert.equal(normalizeIsoYawDeg(-180), 180);
+    assert.equal(normalizeIsoYawDeg(Number.NaN), ISO_DEFAULT_YAW_DEG);
+
+    assert.equal(clampIsoPitchDeg(0), ISO_MIN_PITCH_DEG);
+    assert.equal(clampIsoPitchDeg(90), ISO_MAX_PITCH_DEG);
+    assert.equal(clampIsoPitchDeg(42), 42);
+    assert.equal(clampIsoPitchDeg(Number.NaN), ISO_DEFAULT_PITCH_DEG);
+
+    assert.equal(clampIsoZoom(0.1), ISO_MIN_ZOOM);
+    assert.equal(clampIsoZoom(10), ISO_MAX_ZOOM);
+    assert.equal(clampIsoZoom(1.75), 1.75);
+    assert.equal(clampIsoZoom(Number.NaN), ISO_DEFAULT_ZOOM);
   });
 });

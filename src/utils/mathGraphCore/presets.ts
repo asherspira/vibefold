@@ -35,6 +35,7 @@ export interface PresetAttribution {
 
 export type GraphPresetCategory =
   | 'indexed-union'
+  | 'pleccative'
   | 'piecewise'
   | 'implicit'
   | 'inequality'
@@ -79,6 +80,8 @@ export interface GraphExpressionPreset {
   defaultParams?: Readonly<Record<string, number>>;
   /** Optional viewport framing used by live preview canvases. */
   previewBounds?: GraphPreviewBounds;
+  /** When true, enables Pleccative view (star, lattice, dual constant folding) on insert/preview. */
+  pleccativeView?: boolean;
   /** Optional source & license attribution (e.g. CC BY-SA 4.0). */
   attribution?: PresetAttribution;
 }
@@ -88,6 +91,11 @@ export const GRAPH_PRESET_CATEGORIES: readonly GraphPresetCategoryMeta[] = [
     id: 'indexed-union',
     label: 'Indexed Union (⋃)',
     description: 'Families of curves, envelopes, and nested geometry swept over a leading index.',
+  },
+  {
+    id: 'pleccative',
+    label: 'Pleccative Dual (u³ + 1 = ε)',
+    description: 'Cube-root dual algebra (u³ + 1 = ε), 6-ray isometric cube star, Eisenstein lattice, and dual ticks.',
   },
   {
     id: 'piecewise',
@@ -232,6 +240,58 @@ export const GRAPH_EXPRESSION_PRESETS: readonly GraphExpressionPreset[] = [
     expressions: ['y = frac(y / (x * a))'],
     defaultParams: { a: 0.3 },
     previewBounds: { xMin: -1.6, xMax: 1.6, yMin: -0.2, yMax: 1.3 },
+  },
+  {
+    id: 'pleccative-cube-roots-dual',
+    name: 'Cube Roots of −1 (Dual Ticks)',
+    category: 'pleccative',
+    description:
+      'The three cube roots of −1 with inward dual nudges of length 1/3 along u = ρ±(1 − η/3) and the real root (−1, 0).',
+    expressions: ['ρ+*(1 - η/3)', 'ρ-*(1 - η/3)', '(-1, 0)'],
+    pleccativeView: true,
+    previewBounds: { xMin: -2.2, xMax: 2.2, yMin: -1.5, yMax: 1.5 },
+  },
+  {
+    id: 'pleccative-isometric-cube-star',
+    name: 'Isometric Cube Star',
+    category: 'pleccative',
+    description:
+      'The 6-ray star and Eisenstein lattice ℤ[ω] paired with the unit circle %circ(0, 0, 1) passing through all six 6th roots of unity.',
+    expressions: ['%circ(0, 0, 1)'],
+    pleccativeView: true,
+    previewBounds: { xMin: -2.2, xMax: 2.2, yMin: -1.5, yMax: 1.5 },
+  },
+  {
+    id: 'pleccative-infinitesimal-neighbourhoods',
+    name: 'Infinitesimal Neighbourhoods |z³ + 1| = eps',
+    category: 'pleccative',
+    description:
+      'Level set of |z³ + 1| = eps showing three infinitesimal loops around the cube roots of −1 at 60°, 180°, and 300°.',
+    expressions: ['((x^3 - 3*x*y^2 + 1)^2 + (3*x^2*y - y^3)^2) = eps^2'],
+    defaultParams: { eps: 0.15 },
+    pleccativeView: true,
+    previewBounds: { xMin: -2.1, xMax: 2.1, yMin: -1.5, yMax: 1.5 },
+  },
+  {
+    id: 'pleccative-three-fold-symmetry',
+    name: '3-Fold Symmetry Re(z³) = c',
+    category: 'pleccative',
+    description:
+      'Real part level curve Re(z³) = x³ − 3xy² = c with three branches aligned along the 0°, 120°, and 240° isometric cube axes.',
+    expressions: ['x^3 - 3*x*y^2 = c'],
+    defaultParams: { c: 1 },
+    pleccativeView: true,
+    previewBounds: { xMin: -2.6, xMax: 2.6, yMin: -1.8, yMax: 1.8 },
+  },
+  {
+    id: 'pleccative-eisenstein-unit-circle',
+    name: 'Eisenstein Unit Circle & Fermat Cubic',
+    category: 'pleccative',
+    description:
+      'Unit circle x² + y² = 1 on the triangular Eisenstein lattice ℤ[ω] paired with the Fermat cubic x³ + y³ = 1 whose asymptote runs along the 180° ray.',
+    expressions: ['x^2 + y^2 = 1', 'x^3 + y^3 = 1'],
+    pleccativeView: true,
+    previewBounds: { xMin: -2.4, xMax: 2.4, yMin: -1.7, yMax: 1.7 },
   },
   ...MACTUTOR_GRAPH_PRESETS,
 ];

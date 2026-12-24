@@ -42,6 +42,7 @@ import {
 } from '../utils/sceneExportJson';
 import { MultiversePresetBar } from './explorer/MultiversePresetBar';
 import { SkyPanel, type UniverseSkyMeta } from './explorer/SkyPanel';
+import type { UniverseGridLinePreview } from './GridLineOverridesEditor';
 import { ThroatPanel } from './explorer/ThroatPanel';
 import { TouchNumberField } from './ui/TouchNumberField';
 import { Vec3Field } from './ui/Vec3Field';
@@ -72,6 +73,7 @@ interface MultiverseWorkspaceDrawerProps {
     warnings: string[]
   ) => void;
   onOpenJsonEditor?: () => void;
+  onPreviewGridLine?: (preview: UniverseGridLinePreview | null) => void;
   activeTheme: ResolvedPaletteTheme;
 }
 
@@ -115,6 +117,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
   keyframes,
   onImportGraph,
   onOpenJsonEditor,
+  onPreviewGridLine,
   activeTheme,
 }) => {
   const [expanded, setExpanded] = useState(false);
@@ -999,6 +1002,7 @@ export const MultiverseWorkspaceDrawer: React.FC<MultiverseWorkspaceDrawerProps>
                   onUpdateUniverse={updateUniverse}
                   onUpload={onUploadUniverseSky}
                   onClear={onClearUniverseSky}
+                  onPreviewGridLine={onPreviewGridLine}
                   activeTheme={activeTheme}
                 />
               </div>

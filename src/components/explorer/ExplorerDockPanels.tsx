@@ -43,6 +43,7 @@ import { TouchNumberField } from '../ui/TouchNumberField';
 import { MultiversePresetBar } from './MultiversePresetBar';
 import { ThroatPanel } from './ThroatPanel';
 import { SkyPanel, type UniverseSkyMeta } from './SkyPanel';
+import type { UniverseGridLinePreview } from '../GridLineOverridesEditor';
 import type { ExplorerParticleAimMode } from '../../utils/wormholeParticles3d';
 
 // ---------------------------------------------------------------------------
@@ -229,6 +230,7 @@ export interface SkyDockPanelProps {
   onUpdateUniverse: (universeId: string, patch: Partial<UniverseNode>) => void;
   onUploadUniverseSky: (universeId: string, file: File) => void;
   onClearUniverseSky: (universeId: string) => void;
+  onPreviewGridLine?: (preview: UniverseGridLinePreview | null) => void;
   activeTheme: ResolvedPaletteTheme;
 }
 
@@ -241,6 +243,7 @@ export const SkyDockPanel: React.FC<SkyDockPanelProps> = ({
   onUpdateUniverse,
   onUploadUniverseSky,
   onClearUniverseSky,
+  onPreviewGridLine,
   activeTheme,
 }) => {
   const resolvedUniverseId = resolveSkyUniverseId(selection, graph, activeUniverseIndex);
@@ -280,6 +283,7 @@ export const SkyDockPanel: React.FC<SkyDockPanelProps> = ({
         onUpdateUniverse={onUpdateUniverse}
         onUpload={onUploadUniverseSky}
         onClear={onClearUniverseSky}
+        onPreviewGridLine={onPreviewGridLine}
         activeTheme={activeTheme}
       />
     </div>

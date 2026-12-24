@@ -419,7 +419,7 @@ export function renderCatastropheIsoOverlay(params: IsoOverlayRenderParams): voi
   } = params;
 
   const metrics = computeIsoStackMetrics(width, height, ISO_GAP_CSS_PX, stackOptions);
-  const { scale } = metrics;
+  const { scale, camera } = metrics;
 
   const projectWorldAtZOff = (
     wx: number,
@@ -436,7 +436,15 @@ export function renderCatastropheIsoOverlay(params: IsoOverlayRenderParams): voi
       viewProj
     );
     if (!src) return null;
-    return projectControlPixelToIsoScreen(src[0], src[1], zOffPx, width, height, scale);
+    return projectControlPixelToIsoScreen(
+      src[0],
+      src[1],
+      zOffPx,
+      width,
+      height,
+      scale,
+      stackOptions
+    );
   };
 
   const projectWorld3D = (
@@ -622,10 +630,10 @@ export function renderCatastropheIsoOverlay(params: IsoOverlayRenderParams): voi
       }
     }
 
-    // Depth-sort rays back-to-front in isometric view so nearer curves draw cleanly on top
+    // Depth-sort rays back-to-front along the active isometric camera azimuth so nearer curves draw cleanly on top
     const sortedRays = [...rays].sort((a, b) => {
-      const depthA = -(a.startXY[0] + a.startXY[1]);
-      const depthB = -(b.startXY[0] + b.startXY[1]);
+      const depthA = -(a.startXY[0] * camera.yawSin + a.startXY[1] * camera.yawCos);
+      const depthB = -(b.startXY[0] * camera.yawSin + b.startXY[1] * camera.yawCos);
       return depthA - depthB;
     });
 
@@ -754,7 +762,15 @@ export function renderCatastropheIsoOverlay(params: IsoOverlayRenderParams): voi
         const zOff = isoLayerZOffsetPx(i, ISO_GAP_CSS_PX, stackOptions);
         if (zOff < minZOff) minZOff = zOff;
         if (zOff > maxZOff) maxZOff = zOff;
-        const pt = projectControlPixelToIsoScreen(src[0], src[1], zOff, width, height, scale);
+        const pt = projectControlPixelToIsoScreen(
+          src[0],
+          src[1],
+          zOff,
+          width,
+          height,
+          scale,
+          stackOptions
+        );
         const layerSample = plumbProbe.layers[i];
         ringNodes.push({
           layerIndex: i,
@@ -773,7 +789,8 @@ export function renderCatastropheIsoOverlay(params: IsoOverlayRenderParams): voi
           minZOff - 6,
           width,
           height,
-          scale
+          scale,
+          stackOptions
         );
         const topPt = projectControlPixelToIsoScreen(
           src[0],
@@ -781,7 +798,8 @@ export function renderCatastropheIsoOverlay(params: IsoOverlayRenderParams): voi
           maxZOff + 6,
           width,
           height,
-          scale
+          scale,
+          stackOptions
         );
 
         ctx.save();

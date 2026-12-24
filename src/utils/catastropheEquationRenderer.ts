@@ -57,6 +57,11 @@ import {
   MAX_UNION_KEYPOINT_BRANCHES,
   extractLeadingOpsRangeSymbols,
 } from './mathGraphCore/unionBranches';
+import {
+  PLECCATIVE_ROOTS,
+  SQRT3_2,
+  type PleccativeViewConfig,
+} from './mathGraphCore/pleccativeDual';
 
 export interface CachedGraphGeometryData {
   explicit?: SampledCurve;
@@ -1349,6 +1354,9 @@ function buildGraphRowCacheKey(
     bounds.maxY.toFixed(4),
     definitionsFingerprint,
     leadingKey,
+    compiled.pleccativeDual
+      ? `pd:${compiled.pleccativeDual.zr.toFixed(6)},${compiled.pleccativeDual.zi.toFixed(6)},${compiled.pleccativeDual.wr.toFixed(6)},${compiled.pleccativeDual.wi.toFixed(6)}`
+      : '',
   ];
 
   const seenSyms = new Set<string>();
@@ -2021,6 +2029,443 @@ function drawSampledGraphGeometry(
       ctx.setLineDash([]);
     }
   }
+}
+
+export interface DrawPleccativeOverlayOptions {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  controlCenter: readonly [number, number];
+  orthoScale: number;
+  viewProj: Mat3RowMajor;
+  viewProjInv: Mat3RowMajor;
+  gridDensity: number;
+  pleccativeView: PleccativeViewConfig;
+  expressions: readonly GraphExpression[];
+  compiledMap: ReadonlyMap<string, CompiledGraphExpr>;
+  isDark: boolean;
+}
+
+/**
+ * Clips the infinite line `nx * x + ny * y = c` against the axis-aligned bounds box.
+ * Returns the clipped endpoints `[x0, y0, x1, y1]` or `null` if outside.
+ */
+function clipLineToBounds(
+  nx: number,
+  ny: number,
+  c: number,
+  bounds: { minX: number; maxX: number; minY: number; maxY: number }
+): [number, number, number, number] | null {
+  // Direction along the line is d = (-ny, nx); base point on line is p0 = (nx*c, ny*c)
+  const dx = -ny;
+  const dy = nx;
+  const x0 = nx * c;
+  const y0 = ny * c;
+
+  let tMin = -Infinity;
+  let tMax = Infinity;
+
+  const clipAxis = (p: number, d: number, lo: number, hi: number): boolean => {
+    if (Math.abs(d) < 1e-12) {
+      return p >= lo && p <= hi;
+    }
+    let t1 = (lo - p) / d;
+    let t2 = (hi - p) / d;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    return tMin <= tMax;
+  };
+
+  if (!clipAxis(x0, dx, bounds.minX, bounds.maxX)) return null;
+  if (!clipAxis(y0, dy, bounds.minY, bounds.maxY)) return null;
+  if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax - tMin <= 1e-9) return null;
+
+  return [x0 + dx * tMin, y0 + dy * tMin, x0 + dx * tMax, y0 + dy * tMax];
+}
+
+function strokeProjectedWorldSegment(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  width: number,
+  height: number,
+  controlCenter: readonly [number, number],
+  orthoScale: number,
+  viewProj: Mat3RowMajor,
+  isAffine: boolean
+): void {
+  const steps = isAffine ? 1 : 24;
+  let started = false;
+  let prevX = 0;
+  let prevY = 0;
+  const maxJumpPx = Math.max(width, height) * 0.9;
+
+  for (let s = 0; s <= steps; s++) {
+    const u = s / steps;
+    const wx = x0 + (x1 - x0) * u;
+    const wy = y0 + (y1 - y0) * u;
+    const pt = controlToScreenProjected(
+      wx,
+      wy,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj
+    );
+    if (!pt) {
+      started = false;
+      continue;
+    }
+    if (started && Math.hypot(pt[0] - prevX, pt[1] - prevY) > maxJumpPx) {
+      started = false;
+    }
+    if (!started) {
+      ctx.moveTo(pt[0], pt[1]);
+      started = true;
+    } else {
+      ctx.lineTo(pt[0], pt[1]);
+    }
+    prevX = pt[0];
+    prevY = pt[1];
+  }
+}
+
+/**
+ * Renders the Pleccative cube-root dual algebra (`u³ + 1 = ε`) 2D overlay pass:
+ *  1. Optional triangular Eisenstein lattice ℤ[ω] clipped to visible bounds
+ *  2. Optional 6-ray star at k·60° (stronger 0°/120°/240° isometric cube axes,
+ *     ring markers on the 60°/180°/300° cube roots of −1, and root labels)
+ *  3. Dual tangent ticks (length `dualScale * |w|`) for visible folded constant rows
+ *
+ * Runs strictly when `pleccativeView.enabled` is true; zero overhead when off.
+ */
+export function drawPleccativeOverlay(opts: DrawPleccativeOverlayOptions): void {
+  const {
+    ctx,
+    width,
+    height,
+    controlCenter,
+    orthoScale,
+    viewProj,
+    viewProjInv,
+    gridDensity,
+    pleccativeView,
+    expressions,
+    compiledMap,
+    isDark,
+  } = opts;
+
+  if (!pleccativeView.enabled || width <= 0 || height <= 0) return;
+
+  const bounds = estimateVisibleControlBounds(
+    width,
+    height,
+    controlCenter,
+    orthoScale,
+    viewProjInv
+  );
+  const isAffine =
+    Math.abs(viewProj[6]) < 1e-9 && Math.abs(viewProj[7]) < 1e-9;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Optional triangular Eisenstein lattice ℤ[ω]
+  if (pleccativeView.showLattice) {
+    let step = 1 / Math.max(0.25, Number.isFinite(gridDensity) ? gridDensity : 1);
+    const span = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
+    // Keep line density responsive when zoomed far out
+    while (span / Math.max(step * SQRT3_2, 1e-6) > 110) {
+      step *= 2;
+    }
+    const spacing = step * SQRT3_2;
+
+    const normals: readonly [number, number][] = [
+      [0, 1],
+      [-SQRT3_2, 0.5],
+      [SQRT3_2, 0.5],
+    ];
+    const corners: readonly [number, number][] = [
+      [bounds.minX, bounds.minY],
+      [bounds.maxX, bounds.minY],
+      [bounds.minX, bounds.maxY],
+      [bounds.maxX, bounds.maxY],
+    ];
+
+    ctx.beginPath();
+    for (let f = 0; f < normals.length; f++) {
+      const [nx, ny] = normals[f];
+      let cMin = Infinity;
+      let cMax = -Infinity;
+      for (let ci = 0; ci < 4; ci++) {
+        const proj = nx * corners[ci][0] + ny * corners[ci][1];
+        if (proj < cMin) cMin = proj;
+        if (proj > cMax) cMax = proj;
+      }
+      const kLo = Math.floor(cMin / spacing);
+      const kHi = Math.ceil(cMax / spacing);
+      for (let k = kLo; k <= kHi; k++) {
+        const seg = clipLineToBounds(nx, ny, k * spacing, bounds);
+        if (!seg) continue;
+        strokeProjectedWorldSegment(
+          ctx,
+          seg[0],
+          seg[1],
+          seg[2],
+          seg[3],
+          width,
+          height,
+          controlCenter,
+          orthoScale,
+          viewProj,
+          isAffine
+        );
+      }
+    }
+    ctx.strokeStyle = isDark
+      ? 'rgba(148, 163, 184, 0.16)'
+      : 'rgba(51, 65, 85, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // 2. Optional 6-ray star (k·60°) + cube-root markers & labels
+  if (pleccativeView.showStar) {
+    const cornerDist = Math.max(
+      Math.hypot(bounds.minX, bounds.minY),
+      Math.hypot(bounds.maxX, bounds.minY),
+      Math.hypot(bounds.minX, bounds.maxY),
+      Math.hypot(bounds.maxX, bounds.maxY),
+      2
+    );
+    const rayLen = cornerDist * 1.15;
+
+    // 2a. u³ = -1 rays (60°, 180°, 300°) — softer dashed rays
+    ctx.beginPath();
+    for (let i = 0; i < PLECCATIVE_ROOTS.length; i++) {
+      const root = PLECCATIVE_ROOTS[i];
+      if (root.cubeRootOf !== -1) continue;
+      strokeProjectedWorldSegment(
+        ctx,
+        0,
+        0,
+        root.x * rayLen,
+        root.y * rayLen,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj,
+        isAffine
+      );
+    }
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = isDark
+      ? 'rgba(251, 191, 36, 0.42)'
+      : 'rgba(180, 83, 9, 0.45)';
+    ctx.lineWidth = 1.15;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 2b. u³ = 1 rays (0°, 120°, 240°) — stronger isometric cube axes
+    ctx.beginPath();
+    for (let i = 0; i < PLECCATIVE_ROOTS.length; i++) {
+      const root = PLECCATIVE_ROOTS[i];
+      if (root.cubeRootOf !== 1) continue;
+      strokeProjectedWorldSegment(
+        ctx,
+        0,
+        0,
+        root.x * rayLen,
+        root.y * rayLen,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj,
+        isAffine
+      );
+    }
+    ctx.strokeStyle = isDark
+      ? 'rgba(56, 189, 248, 0.58)'
+      : 'rgba(2, 132, 199, 0.62)';
+    ctx.lineWidth = 1.75;
+    ctx.stroke();
+
+    // 2c. Ring markers on the three u³ = -1 roots + crisp labels for all 6 roots
+    const originPx = controlToScreenProjected(
+      0,
+      0,
+      width,
+      height,
+      controlCenter,
+      orthoScale,
+      viewProj
+    );
+    ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let i = 0; i < PLECCATIVE_ROOTS.length; i++) {
+      const root = PLECCATIVE_ROOTS[i];
+      const rootPx = controlToScreenProjected(
+        root.x,
+        root.y,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      if (!rootPx) continue;
+      const [rx, ry] = rootPx;
+
+      if (root.cubeRootOf === -1) {
+        ctx.beginPath();
+        ctx.arc(rx, ry, 5.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isDark
+          ? 'rgba(2, 6, 23, 0.8)'
+          : 'rgba(255, 255, 255, 0.88)';
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
+
+        ctx.strokeStyle = isDark ? '#fbbf24' : '#b45309';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(rx, ry, 2.75, 0, Math.PI * 2);
+        ctx.fillStyle = isDark ? '#38bdf8' : '#0284c7';
+        ctx.fill();
+      }
+
+      // Offset label slightly outward along the screen-space ray direction
+      let ux = root.x;
+      let uy = -root.y;
+      if (originPx) {
+        const dx = rx - originPx[0];
+        const dy = ry - originPx[1];
+        const len = Math.hypot(dx, dy);
+        if (len > 1e-3) {
+          ux = dx / len;
+          uy = dy / len;
+        }
+      }
+      const lx = rx + ux * 15;
+      const ly = ry + uy * 15;
+      if (lx >= -30 && lx <= width + 30 && ly >= -20 && ly <= height + 20) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = isDark
+          ? 'rgba(2, 6, 23, 0.82)'
+          : 'rgba(255, 255, 255, 0.9)';
+        ctx.strokeText(root.label, lx, ly);
+        ctx.fillStyle =
+          root.cubeRootOf === 1
+            ? isDark
+              ? '#7dd3fc'
+              : '#0369a1'
+            : isDark
+              ? '#fcd34d'
+              : '#92400e';
+        ctx.fillText(root.label, lx, ly);
+      }
+    }
+  }
+
+  // 3. Dual part w as tangent arrow ticks on visible folded constant rows
+  const dualScale = Number.isFinite(pleccativeView.dualScale)
+    ? pleccativeView.dualScale
+    : 1;
+  if (Math.abs(dualScale) > 1e-9) {
+    for (let i = 0; i < expressions.length; i++) {
+      const expr = expressions[i];
+      if (!expr.visible) continue;
+      const compiled = compiledMap.get(expr.id);
+      if (!compiled || compiled.error !== null || !compiled.pleccativeDual) {
+        continue;
+      }
+      const d = compiled.pleccativeDual;
+      if (Math.hypot(d.wr, d.wi) <= 1e-9) continue;
+
+      const ox = expr.origin?.[0] ?? 0;
+      const oy = expr.origin?.[1] ?? 0;
+      const bx = ox + d.zr;
+      const by = oy + d.zi;
+      const tx = bx + dualScale * d.wr;
+      const ty = by + dualScale * d.wi;
+
+      const p0 = controlToScreenProjected(
+        bx,
+        by,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      const p1 = controlToScreenProjected(
+        tx,
+        ty,
+        width,
+        height,
+        controlCenter,
+        orthoScale,
+        viewProj
+      );
+      if (!p0 || !p1) continue;
+
+      const dx = p1[0] - p0[0];
+      const dy = p1[1] - p0[1];
+      const pxLen = Math.hypot(dx, dy);
+      if (pxLen < 1.5) continue;
+
+      const ux = dx / pxLen;
+      const uy = dy / pxLen;
+      const headLen = Math.min(9, Math.max(5.5, pxLen * 0.34));
+      const headHalfW = headLen * 0.48;
+      const shaftEndX = p1[0] - ux * (headLen * 0.72);
+      const shaftEndY = p1[1] - uy * (headLen * 0.72);
+
+      // Contrast halo + shaft
+      ctx.beginPath();
+      ctx.moveTo(p0[0], p0[1]);
+      ctx.lineTo(shaftEndX, shaftEndY);
+      ctx.strokeStyle = isDark
+        ? 'rgba(2, 6, 23, 0.7)'
+        : 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      ctx.strokeStyle = expr.color;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Arrowhead triangle
+      const leftX = p1[0] - ux * headLen - uy * headHalfW;
+      const leftY = p1[1] - uy * headLen + ux * headHalfW;
+      const rightX = p1[0] - ux * headLen + uy * headHalfW;
+      const rightY = p1[1] - uy * headLen - ux * headHalfW;
+
+      ctx.beginPath();
+      ctx.moveTo(p1[0], p1[1]);
+      ctx.lineTo(leftX, leftY);
+      ctx.lineTo(rightX, rightY);
+      ctx.closePath();
+      ctx.fillStyle = expr.color;
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
 }
 
 /**

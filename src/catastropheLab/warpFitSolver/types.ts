@@ -10,6 +10,8 @@ export type SymmetryMode = 'none' | 'radial4' | 'mirrorXY';
 
 export type ViewLayerMode = 'vectors-only' | 'fitted-grid';
 
+export type PlacementMode = 'replace' | 'append';
+
 export type WarpPolarityEstimate = 'unwarped' | WarpFieldType;
 
 export interface WarpPin {
@@ -52,12 +54,19 @@ export interface SolvedCandidate {
     distortionStrength: number;
     throatRadius: number;
   };
-  rmsError: number; // Root-mean-square distance error in world units
-  matchScore: number; // Normalized 0-100% display score
+  /** Pure Euclidean RMS landing error in world units across non-throat pins that landed on the control plane. */
+  rmsError: number;
+  /** Count of pins whose throat-crossing state disagreed with pin.expectThroat. */
+  throatMismatches: number;
+  /** Penalized optimization objective (Huber landing error + throat-mismatch penalty) used for ranking. */
+  objectiveLoss: number;
+  /** Heuristic 0–100% display score combining landing RMS and throat classification accuracy. */
+  matchScore: number;
   pinOutcomes: Array<{
     pinId: number;
     actualXY: [number, number];
     crossedThroat: boolean;
+    /** Pure geometric error in world units (Euclidean landing error, or radial throat gap if missed). */
     errorDist: number;
   }>;
 }

@@ -1,5 +1,6 @@
 // Composites the 7 Catastrophe Lab MRT sheets (isoFlat..isoVecTurn) into a
 // vertically exploded isometric glass-plate stack with:
+// - Interactive 3D orthographic rotation (azimuth yaw, elevation pitch) & zoom
 // - Per-layer dynamic Z offsets (Explode Spread 0.0x..2.0x & Pair Vectors to Sheets)
 // - Per-layer smooth opacity (Hover-to-Solo dimming to 15%)
 // - Optional vertex-displaced Riemann Sheet Fold joining Layer 0 & Layer 1 along det(J) = 0
@@ -11,7 +12,11 @@ layout(location = 0) out vec4 fragColor;
 
 uniform vec2 uResolution;
 uniform float uGap;
-uniform float uScale;
+uniform float uScale;        // edgeScale = baseScale * zoom
+uniform float uPlaneScale;   // baseScale * zoom * sqrt(3/2)
+uniform float uZScale;       // (cos(pitch) / cos(pitch0)) * zoom
+uniform vec2 uYawCosSin;     // (cos(yaw), sin(yaw))
+uniform vec2 uPitchSinCos;   // (sin(pitch), cos(pitch))
 uniform int uLayerMask;
 uniform int uSkipBaseLayers;
 uniform float uLayerZOff[7];
@@ -28,17 +33,14 @@ uniform vec3 uBgTop;
 uniform vec3 uGlassBase;
 uniform vec3 uRimColors[7];
 
-const float COS30 = 0.86602540378;
-const float SIN30 = 0.5;
-
 vec2 isoUvForZOff(vec2 fragPos, float zOff) {
   vec2 halfRes = uResolution * 0.5;
   float u = fragPos.x - halfRes.x;
   float v = fragPos.y - halfRes.y;
-  float a = u / max(uScale * COS30, 1e-4);
-  float b = (v - zOff) / max(uScale * SIN30, 1e-4);
-  float dx = 0.5 * (a + b);
-  float dy = 0.5 * (b - a);
+  float rx = u / max(uPlaneScale, 1e-4);
+  float ry = (v - zOff * uZScale) / max(uPlaneScale * uPitchSinCos.x, 1e-4);
+  float dx = rx * uYawCosSin.x + ry * uYawCosSin.y;
+  float dy = -rx * uYawCosSin.y + ry * uYawCosSin.x;
   return (vec2(dx, dy) + halfRes) / max(uResolution, vec2(1.0));
 }
 
@@ -159,6 +161,10 @@ precision highp float;
 
 uniform vec2 uResolution;
 uniform float uScale;
+uniform float uPlaneScale;
+uniform float uZScale;
+uniform vec2 uYawCosSin;
+uniform vec2 uPitchSinCos;
 uniform float uSeamZ;
 uniform float uHalfGap;
 uniform float uSheetRole; // 0.0 = Flat sheet (det J >= 0), 1.0 = Upside-down sheet (det J < 0)
@@ -166,9 +172,6 @@ uniform sampler2D uLayer0; // .a packs 0.5 + 0.5 * sign(detJ) * tanh(|detJ|)
 
 out vec2 vUv;
 out float vFoldH;
-
-const float COS30 = 0.86602540378;
-const float SIN30 = 0.5;
 
 void main() {
   vUv = uv;
@@ -189,12 +192,15 @@ void main() {
     zOff += 0.35;
   }
 
-  float u = (dxy.x - dxy.y) * uScale * COS30;
-  float v = (dxy.x + dxy.y) * uScale * SIN30 + zOff;
+  float rx = dxy.x * uYawCosSin.x - dxy.y * uYawCosSin.y;
+  float ry = dxy.x * uYawCosSin.y + dxy.y * uYawCosSin.x;
+  float u = rx * uPlaneScale;
+  float v = ry * uPitchSinCos.x * uPlaneScale + zOff * uZScale;
 
   vec2 ndc = vec2(u, v) / max(halfRes, vec2(1.0));
-  // Slight depth ordering so higher vertical sheets naturally sort in front
-  float depthZ = clamp(0.5 - zOff / max(uResolution.y, 1.0) * 0.25, -0.9, 0.9);
+  // Orthographic depth ordering: higher zOff & nearer front-edge (-ry) sit closer to camera
+  float camDist = (zOff * uZScale * uPitchSinCos.x - ry * uPitchSinCos.y * uPlaneScale) * 0.25;
+  float depthZ = clamp(0.5 - camDist / max(uResolution.y, 1.0), -0.9, 0.9);
   gl_Position = vec4(ndc, depthZ, 1.0);
 }
 `;

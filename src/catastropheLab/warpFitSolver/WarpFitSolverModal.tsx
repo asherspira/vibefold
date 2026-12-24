@@ -30,6 +30,7 @@ import {
 } from './pinUtils';
 import type {
   FieldTypeFilter,
+  PlacementMode,
   SdfScopeId,
   SolvedCandidate,
   SymmetryMode,
@@ -43,12 +44,14 @@ import { WarpPointMapCanvas } from './WarpPointMapCanvas';
 export interface WarpFitSolverModalProps {
   open: boolean;
   onClose: () => void;
+  /** Number of generators currently in the active Catastrophe Lab world. */
+  existingGeneratorCount?: number;
   /** Session-retained pins from the previous time the modal was closed. */
   lastSessionPins: readonly WarpPin[];
   /** Persist the current sketch to session memory whenever pins change or modal closes. */
   onSaveSessionPins: (pins: WarpPin[]) => void;
-  /** Write-once handoff callback invoked when the user clicks Place in World. */
-  onCommitCandidate?: (candidate: SolvedCandidate) => void;
+  /** Write-once handoff callback invoked when the user commits a solved candidate to the world. */
+  onCommitCandidate?: (candidate: SolvedCandidate, mode: PlacementMode) => void;
 }
 
 const FIELD_FILTER_OPTIONS: readonly { id: FieldTypeFilter; label: string }[] = [
@@ -108,6 +111,7 @@ function formatTransformSummary(params: SolvedCandidate['params']): string | nul
 export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
   open,
   onClose,
+  existingGeneratorCount = 0,
   lastSessionPins,
   onSaveSessionPins,
   onCommitCandidate,
@@ -124,6 +128,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
   const [optimizeZDepth, setOptimizeZDepth] = useState<boolean>(false);
   const [fixedZDepth, setFixedZDepth] = useState<number>(0);
   const [autoSolve, setAutoSolve] = useState<boolean>(false);
+  const [placementMode, setPlacementMode] = useState<PlacementMode>('replace');
   const [selectedCandidateIdx, setSelectedCandidateIdx] = useState<number | null>(null);
   const [resultsStale, setResultsStale] = useState<boolean>(false);
   const [fineTuneOpen, setFineTuneOpen] = useState<boolean>(false);
@@ -227,8 +232,10 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
         window.clearTimeout(autoSolveTimerRef.current);
         autoSolveTimerRef.current = null;
       }
+      if (candidates.length > 0) {
+        setResultsStale(true);
+      }
       if (!autoSolve) {
-        if (candidates.length > 0) setResultsStale(true);
         return;
       }
       const s = summarizeWarpPins(nextPins);
@@ -722,7 +729,10 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
               summary={summary}
               activeCandidate={selectedCandidate}
               onSelectPin={setSelectedPinId}
-              onPreviewPins={setPins}
+              onPreviewPins={(nextPins) => {
+                setPins(nextPins);
+                if (candidates.length > 0) setResultsStale(true);
+              }}
               onCommitPins={commitPins}
             />
 
@@ -1079,6 +1089,11 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                   </span>
                 </div>
 
+                <p className="rounded border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 text-[10px] leading-relaxed text-slate-400">
+                  Single-generator fit scored on an empty field. Multiple 3D parameter sets (e.g. z,
+                  radius, strength, scaleZ) can yield similar 2D warps.
+                </p>
+
                 {candidates.length === 0 ? (
                   <div className="flex flex-1 flex-col items-center justify-center rounded border border-dashed border-slate-800/90 bg-slate-950/40 px-3 py-5 text-center">
                     <p className="text-[11px] font-medium text-slate-300">
@@ -1086,7 +1101,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                     </p>
                     <p className="mt-1 text-[10px] leading-relaxed text-slate-500">
                       Sketch 6–20 warped pins on the canvas and run Solve SDF to
-                      rank the best matching SDF geometry, field type, and RMS error.
+                      rank the best matching SDF geometry, field type, and landing RMS.
                     </p>
                   </div>
                 ) : (
@@ -1119,15 +1134,27 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                               {FIELD_BADGE_LABEL[cand.fieldType]}
                             </span>
                             <span
+                              title="Heuristic fit score (0–100%, normalized from landing RMS and throat match rate)"
                               className={`shrink-0 font-mono text-[11px] font-semibold tabular-nums ${formatMatchScoreTone(
                                 cand.matchScore
                               )}`}
                             >
-                              {cand.matchScore.toFixed(1)}%
+                              Fit {cand.matchScore.toFixed(1)}%
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-slate-400">
-                            <span>RMS {cand.rmsError.toFixed(3)} u</span>
+                            <span title="Pure Euclidean RMS landing error across matched non-throat pins">
+                              Landing RMS {cand.rmsError.toFixed(3)} u
+                            </span>
+                            {cand.throatMismatches > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="text-rose-300">
+                                  {cand.throatMismatches} throat{' '}
+                                  {cand.throatMismatches === 1 ? 'miss' : 'misses'}
+                                </span>
+                              </>
+                            )}
                             <span>·</span>
                             <span>str {cand.params.distortionStrength.toFixed(2)}</span>
                             <span>·</span>
@@ -1143,7 +1170,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                     })}
 
                     {/* Collapsible Candidate Fine-Tune Drawer */}
-                    {selectedCandidate && !isSolving && (
+                    {selectedCandidate && !isSolving && !resultsStale && (
                       <div className="mt-1 rounded border border-slate-800/90 bg-slate-950/75">
                         <button
                           type="button"
@@ -1244,6 +1271,23 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                               </span>
                             </div>
                             <div className="flex items-center gap-2">
+                              <span className="w-12 shrink-0">Scale Z</span>
+                              <input
+                                type="range"
+                                min={SOLVER_BOUNDS.scaleMin}
+                                max={SOLVER_BOUNDS.scaleMax}
+                                step={0.05}
+                                value={selectedCandidate.params.scaleZ}
+                                onChange={(e) =>
+                                  handleFineTuneParam('scaleZ', Number(e.target.value))
+                                }
+                                className="h-1 flex-1 accent-cyan-400"
+                              />
+                              <span className="w-11 text-right tabular-nums text-slate-200">
+                                {selectedCandidate.params.scaleZ.toFixed(2)}×
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
                               <span className="w-12 shrink-0">Roll</span>
                               <input
                                 type="range"
@@ -1275,32 +1319,101 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
             </div>
 
             {/* Footer Actions */}
-            <footer className="flex items-center justify-end gap-2 border-t border-slate-800 bg-slate-950/90 px-4 py-3">
-              <button
-                type="button"
-                onClick={handleRequestClose}
-                className="whitespace-nowrap rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={!selectedCandidate || !onCommitCandidate}
-                onClick={() => {
-                  if (selectedCandidate && onCommitCandidate) {
-                    onCommitCandidate(selectedCandidate);
-                    handleRequestClose();
+            <footer className="flex flex-col gap-2 border-t border-slate-800 bg-slate-950/90 px-4 py-3">
+              {existingGeneratorCount > 0 && (
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="text-slate-400">
+                    World has {existingGeneratorCount}{' '}
+                    {existingGeneratorCount === 1 ? 'generator' : 'generators'}
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Placement mode"
+                    className="flex items-center rounded border border-slate-800 bg-slate-950 p-0.5 font-mono"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPlacementMode('replace')}
+                      aria-pressed={placementMode === 'replace'}
+                      title="Replace existing generators so the placed world matches this empty-field fit"
+                      className={`rounded px-1.5 py-0.5 transition ${
+                        placementMode === 'replace'
+                          ? 'bg-slate-800 text-cyan-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Replace (Exact)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPlacementMode('append')}
+                      aria-pressed={placementMode === 'append'}
+                      title="Append onto existing generators (combined fields will shift pin landings)"
+                      className={`rounded px-1.5 py-0.5 transition ${
+                        placementMode === 'append'
+                          ? 'bg-slate-800 text-amber-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Append
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleRequestClose}
+                  className="whitespace-nowrap rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !selectedCandidate ||
+                    !onCommitCandidate ||
+                    resultsStale ||
+                    isSolving ||
+                    isInterim
                   }
-                }}
-                className="whitespace-nowrap rounded border border-cyan-500/70 bg-cyan-600/80 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-cyan-500/85 disabled:cursor-not-allowed disabled:border-slate-800 disabled:bg-slate-900 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300"
-                title={
-                  selectedCandidate
-                    ? 'Add the selected fitted SDF generator to the active Catastrophe Lab world'
-                    : 'Solve and select a candidate SDF before placing it in the world'
-                }
-              >
-                Place in World
-              </button>
+                  onClick={() => {
+                    if (
+                      selectedCandidate &&
+                      onCommitCandidate &&
+                      !resultsStale &&
+                      !isSolving &&
+                      !isInterim
+                    ) {
+                      const mode: PlacementMode =
+                        existingGeneratorCount > 0 ? placementMode : 'replace';
+                      onCommitCandidate(selectedCandidate, mode);
+                      handleRequestClose();
+                    }
+                  }}
+                  className="whitespace-nowrap rounded border border-cyan-500/70 bg-cyan-600/80 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-cyan-500/85 disabled:cursor-not-allowed disabled:border-slate-800 disabled:bg-slate-900 disabled:text-slate-500 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300"
+                  title={
+                    isSolving || isInterim
+                      ? 'Wait for the solver to finish before placing in the world'
+                      : resultsStale
+                        ? 'Sketch or solver settings changed — click Re-Solve SDF to refresh the fit'
+                        : !selectedCandidate
+                          ? 'Solve and select a candidate SDF before placing it in the world'
+                          : existingGeneratorCount > 0 && placementMode === 'append'
+                            ? 'Append this generator to existing world generators (combined warp will differ from empty-field fit)'
+                            : existingGeneratorCount > 0
+                              ? 'Replace existing generators with this single fitted SDF so world landings match the inverse model'
+                              : 'Place the selected fitted SDF generator into the Catastrophe Lab world'
+                  }
+                >
+                  {existingGeneratorCount > 0
+                    ? placementMode === 'replace'
+                      ? 'Replace World'
+                      : 'Append to World'
+                    : 'Place in World'}
+                </button>
+              </div>
             </footer>
           </aside>
         </div>

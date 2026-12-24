@@ -18,6 +18,12 @@ export interface IsoStackOptions {
   pairVectors?: boolean;
   /** When true, joins Flat sheet & Upside-down sheet smoothly along Crease (det J = 0). */
   riemannFold?: boolean;
+  /** Azimuth rotation around the vertical Z axis in degrees (default 45° = classic isometric). */
+  yawDeg?: number;
+  /** Elevation tilt above the horizontal plane in degrees (8°..85°, default ~35.264° = true isometric). */
+  pitchDeg?: number;
+  /** Isometric camera zoom multiplier (0.45..4.5, default 1.0). */
+  zoom?: number;
 }
 
 /** Vertical separation between stacked isometric sheets (~1 cm at 96 DPI) at spread = 1.0x. */
@@ -71,12 +77,92 @@ export const ISO_LAYERS: readonly IsoLayerMeta[] = [
 
 export const ISO_COS30 = Math.cos(Math.PI / 6); // 0.8660254037844387
 export const ISO_SIN30 = 0.5;
+
+/** Classic isometric azimuth (45°) and true isometric elevation (asin(1/√3) ≈ 35.264°). */
+export const ISO_DEFAULT_YAW_DEG = 45;
+export const ISO_DEFAULT_PITCH_DEG = (Math.asin(1 / Math.sqrt(3)) * 180) / Math.PI;
+export const ISO_MIN_PITCH_DEG = 8;
+export const ISO_MAX_PITCH_DEG = 85;
+export const ISO_DEFAULT_ZOOM = 1.0;
+export const ISO_MIN_ZOOM = 0.45;
+export const ISO_MAX_ZOOM = 4.5;
+
+const ISO_SQRT_3_2 = Math.sqrt(1.5);
+const ISO_DEFAULT_COS_PITCH = Math.sqrt(2 / 3);
+
 const LAYER_COUNT = ISO_LAYERS.length;
 const UNPAIRED_CENTER_LAYER = (LAYER_COUNT - 1) * 0.5; // 3.0
 const PAIRED_PLANE_COUNT = 5;
 const PAIRED_CENTER_LAYER = (PAIRED_PLANE_COUNT - 1) * 0.5; // 2.0
 
 export const DEFAULT_ISO_LAYER_VISIBILITY: readonly boolean[] = ISO_LAYERS.map(() => true);
+
+/** Wraps an angle in degrees cleanly into (-180, 180]. */
+export function normalizeIsoYawDeg(yawDeg: number): number {
+  if (!Number.isFinite(yawDeg)) return ISO_DEFAULT_YAW_DEG;
+  let a = ((yawDeg + 180) % 360 + 360) % 360 - 180;
+  if (a <= -180) a += 360;
+  return a;
+}
+
+export function clampIsoPitchDeg(pitchDeg: number): number {
+  if (!Number.isFinite(pitchDeg)) return ISO_DEFAULT_PITCH_DEG;
+  return Math.max(ISO_MIN_PITCH_DEG, Math.min(ISO_MAX_PITCH_DEG, pitchDeg));
+}
+
+export function clampIsoZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return ISO_DEFAULT_ZOOM;
+  return Math.max(ISO_MIN_ZOOM, Math.min(ISO_MAX_ZOOM, zoom));
+}
+
+export interface IsoCameraBasis {
+  yawDeg: number;
+  pitchDeg: number;
+  zoom: number;
+  yawCos: number;
+  yawSin: number;
+  pitchSin: number;
+  pitchCos: number;
+  /** Factor multiplying `(dx, dy)` rotated coordinates (`baseScale * zoom * sqrt(3/2)`). */
+  planeScale: number;
+  /** Effective rim/edge scale (`baseScale * zoom`). */
+  edgeScale: number;
+  /** Factor multiplying vertical `zOffsetPx` (`(cos(pitch) / cos(pitch_0)) * zoom`). */
+  zScale: number;
+}
+
+/**
+ * Resolves the orthographic projection basis for any `(yawDeg, pitchDeg, zoom)`.
+ * At default values (`yawDeg = 45`, `pitchDeg = asin(1/√3)`, `zoom = 1.0`),
+ * this reproduces the classic `COS30 / SIN30` isometric projection identically.
+ */
+export function resolveIsoCameraBasis(
+  baseScale: number,
+  opts?: IsoStackOptions
+): IsoCameraBasis {
+  const yawDeg = normalizeIsoYawDeg(opts?.yawDeg ?? ISO_DEFAULT_YAW_DEG);
+  const pitchDeg = clampIsoPitchDeg(opts?.pitchDeg ?? ISO_DEFAULT_PITCH_DEG);
+  const zoom = clampIsoZoom(opts?.zoom ?? ISO_DEFAULT_ZOOM);
+  const yawRad = (yawDeg * Math.PI) / 180;
+  const pitchRad = (pitchDeg * Math.PI) / 180;
+  const yawCos = Math.cos(yawRad);
+  const yawSin = Math.sin(yawRad);
+  const pitchSin = Math.sin(pitchRad);
+  const pitchCos = Math.cos(pitchRad);
+  const edgeScale = baseScale * zoom;
+  return {
+    yawDeg,
+    pitchDeg,
+    zoom,
+    yawCos,
+    yawSin,
+    pitchSin,
+    pitchCos,
+    planeScale: edgeScale * ISO_SQRT_3_2,
+    edgeScale,
+    zScale: (pitchCos / ISO_DEFAULT_COS_PITCH) * zoom,
+  };
+}
 
 /**
  * Packs a per-layer visibility array (length 7) into a 7-bit integer bitmask
@@ -106,8 +192,8 @@ export function isoLayerHeightSlot(layerIndex: number, pairVectors: boolean = fa
 }
 
 /**
- * Computes the vertical pixel offset (positive = upward on screen) for layer `layerIndex`
- * given base `gapPx` (CSS px or device px) and stack options.
+ * Computes the vertical pixel offset (positive = upward on screen at default camera)
+ * for layer `layerIndex` given base `gapPx` (CSS px or device px) and stack options.
  */
 export function isoLayerZOffsetPx(
   layerIndex: number,
@@ -125,8 +211,8 @@ export function isoLayerZOffsetPx(
 }
 
 /**
- * Computes the uniform isometric scale factor so all stacked sheets fit cleanly
- * inside a viewport of dimensions `(width, height)` with spacing `gap`.
+ * Computes the base uniform isometric fit scale factor so all stacked sheets fit cleanly
+ * inside a viewport of dimensions `(width, height)` with spacing `gap` at zoom = 1.0x.
  */
 export function isometricScale(
   width: number,
@@ -153,6 +239,7 @@ export interface IsoStackMetrics {
   spread: number;
   scale: number;
   zOffsets: number[];
+  camera: IsoCameraBasis;
 }
 
 export function computeIsoStackMetrics(
@@ -165,6 +252,7 @@ export function computeIsoStackMetrics(
   const safeH = Math.max(1, height);
   const spread = Math.max(0, Math.min(2.0, opts?.spread ?? 1.0));
   const scale = isometricScale(safeW, safeH, gapPx, opts);
+  const camera = resolveIsoCameraBasis(scale, opts);
   const zOffsets: number[] = [];
   for (let i = 0; i < LAYER_COUNT; i++) {
     zOffsets.push(isoLayerZOffsetPx(i, gapPx, opts));
@@ -176,6 +264,7 @@ export function computeIsoStackMetrics(
     spread,
     scale,
     zOffsets,
+    camera,
   };
 }
 
@@ -189,12 +278,16 @@ export function projectControlPixelToIsoScreen(
   zOffsetPx: number,
   width: number,
   height: number,
-  scale: number
+  scale: number,
+  opts?: IsoStackOptions
 ): [number, number] {
   const dx = srcX - width * 0.5;
   const dy = height - srcYTop - height * 0.5;
-  const u = (dx - dy) * scale * ISO_COS30;
-  const v = (dx + dy) * scale * ISO_SIN30 + zOffsetPx;
+  const cam = resolveIsoCameraBasis(scale, opts);
+  const rx = dx * cam.yawCos - dy * cam.yawSin;
+  const ry = dx * cam.yawSin + dy * cam.yawCos;
+  const u = rx * cam.planeScale;
+  const v = ry * cam.pitchSin * cam.planeScale + zOffsetPx * cam.zScale;
   return [width * 0.5 + u, height * 0.5 - v];
 }
 
@@ -216,15 +309,15 @@ export function worldZToIsoZOffsetPx(
 }
 
 export interface IsometricLayerAnchor {
-  /** Exact top-down CSS pixel coordinates of the sheet's right-hand isometric vertex. */
+  /** Exact top-down CSS pixel coordinates of the sheet's rightmost isometric vertex. */
   cornerX: number;
   cornerY: number;
 }
 
 /**
  * Computes the exact top-down CSS pixel position of layer `layerIndex`'s
- * right-hand isometric corner (`dx = +W/2, dy = -H/2`), matching
- * `CATASTROPHE_ISO_FRAGMENT_SHADER`.
+ * rightmost projected corner (at default yaw = 45°, `dx = +W/2, dy = -H/2`),
+ * matching `CATASTROPHE_ISO_FRAGMENT_SHADER` across all yaw, pitch, and zoom values.
  */
 export function isometricLayerAnchor(
   layerIndex: number,
@@ -235,15 +328,36 @@ export function isometricLayerAnchor(
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
   const gap = ISO_GAP_CSS_PX;
-  const s = isometricScale(safeW, safeH, gap, opts);
-  const dx = safeW * 0.5;
-  const dy = -safeH * 0.5;
-  const u = (dx - dy) * s * ISO_COS30;
+  const baseScale = isometricScale(safeW, safeH, gap, opts);
+  const cam = resolveIsoCameraBasis(baseScale, opts);
   const zOff = isoLayerZOffsetPx(layerIndex, gap, opts);
-  const v = (dx + dy) * s * ISO_SIN30 + zOff;
+
+  const halfW = safeW * 0.5;
+  const halfH = safeH * 0.5;
+  const corners: readonly [number, number][] = [
+    [halfW, -halfH],
+    [halfW, halfH],
+    [-halfW, halfH],
+    [-halfW, -halfH],
+  ];
+
+  let bestU = -Infinity;
+  let bestV = 0;
+  for (let c = 0; c < corners.length; c++) {
+    const [dx, dy] = corners[c];
+    const rx = dx * cam.yawCos - dy * cam.yawSin;
+    const ry = dx * cam.yawSin + dy * cam.yawCos;
+    const u = rx * cam.planeScale;
+    const v = ry * cam.pitchSin * cam.planeScale + zOff * cam.zScale;
+    if (u > bestU + 1e-6) {
+      bestU = u;
+      bestV = v;
+    }
+  }
+
   return {
-    cornerX: safeW * 0.5 + u,
-    cornerY: safeH * 0.5 - v,
+    cornerX: safeW * 0.5 + bestU,
+    cornerY: safeH * 0.5 - bestV,
   };
 }
 
@@ -256,7 +370,7 @@ export interface IsometricHit {
 /**
  * Maps a top-down CSS pixel coordinate `(lx, ly)` on the isometric stack back
  * to the corresponding source pixel `(x, yTop)` on the control plane, testing
- * visible sheets from highest Z-offset to lowest.
+ * visible sheets from highest Z-offset to lowest under the active camera orientation.
  */
 export function isometricSourcePixel(
   lx: number,
@@ -269,12 +383,14 @@ export function isometricSourcePixel(
   const safeW = Math.max(1, width);
   const safeH = Math.max(1, height);
   const gap = ISO_GAP_CSS_PX;
-  const s = isometricScale(safeW, safeH, gap, opts);
+  const baseScale = isometricScale(safeW, safeH, gap, opts);
+  const cam = resolveIsoCameraBasis(baseScale, opts);
 
   // Convert top-down CSS pixel into bottom-up centered coordinates matching GLSL
   const u = lx - safeW * 0.5;
   const v = safeH - ly - safeH * 0.5;
-  const a = u / (s * ISO_COS30);
+  const rx = u / Math.max(cam.planeScale, 1e-6);
+  const invPlaneSinP = 1 / Math.max(cam.planeScale * cam.pitchSin, 1e-6);
 
   // Order visible layers top-to-bottom by actual Z offset
   const order = [0, 1, 2, 3, 4, 5, 6].sort((ia, ib) => {
@@ -288,9 +404,9 @@ export function isometricSourcePixel(
     const i = order[k];
     if (visibleLayers && visibleLayers[i] === false) continue;
     const zOff = isoLayerZOffsetPx(i, gap, opts);
-    const b = (v - zOff) / (s * ISO_SIN30);
-    const dx = 0.5 * (a + b);
-    const dy = 0.5 * (b - a);
+    const ry = (v - zOff * cam.zScale) * invPlaneSinP;
+    const dx = rx * cam.yawCos + ry * cam.yawSin;
+    const dy = -rx * cam.yawSin + ry * cam.yawCos;
     const srcX = safeW * 0.5 + dx;
     const srcYBottom = safeH * 0.5 + dy;
     if (srcX >= 0 && srcX <= safeW && srcYBottom >= 0 && srcYBottom <= safeH) {
