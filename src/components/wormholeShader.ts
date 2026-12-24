@@ -12,6 +12,8 @@
 // upright across the threshold instead of flipping the far sky upside down.
 
 import { buildGlslLibrary } from 'sdf-core';
+import { isPolyhedronShape } from '../utils/polyhedra/polyhedronLibrary.ts';
+import { GLSL_POLYHEDRON } from '../utils/polyhedra/polyhedronGlsl.ts';
 
 type SdfCorePrimitiveName =
   | 'sphere'
@@ -277,7 +279,7 @@ export function normalizeActiveShapeIds(shapeIds: readonly number[]): number[] {
   const unique = new Set<number>();
   for (let i = 0; i < shapeIds.length; i++) {
     const raw = Math.round(shapeIds[i]);
-    unique.add(raw >= 0 && raw <= 33 ? raw : 0);
+    unique.add(raw >= 0 && (raw <= 33 || isPolyhedronShape(raw)) ? raw : 0);
   }
   if (unique.size === 0) unique.add(0);
   return Array.from(unique).sort((a, b) => a - b);
@@ -290,9 +292,14 @@ function buildSdfSectionGlsl(activeShapeIds: readonly number[]): string {
   let hasCuboid = false;
   const helpers = new Set<ComposedHelperId>();
   const switchCases: string[] = [];
+  let hasPolyhedron = false;
 
   for (let i = 0; i < activeShapeIds.length; i++) {
     const id = activeShapeIds[i];
+    if (isPolyhedronShape(id)) {
+      hasPolyhedron = true;
+      continue;
+    }
     const spec = SHAPE_SHADER_SPECS[id];
     if (!spec) continue;
     for (let p = 0; p < spec.primitives.length; p++) {
@@ -329,8 +336,11 @@ function buildSdfSectionGlsl(activeShapeIds: readonly number[]): string {
     if (helpers.has('pipeCross')) parts.push(GLSL_HELPER_PIPE_CROSS);
   }
 
-  const hasNonSphere = hasCuboid || switchCases.length > 0;
+  parts.push(GLSL_POLYHEDRON);
+
+  const hasNonSphere = hasCuboid || switchCases.length > 0 || hasPolyhedron;
   const cuboidLine = hasCuboid ? '  if (shape == 1) return sdBox(p, vec3(1.2, 0.72, 0.9) * r * s);\n' : '';
+  const polyLine = hasPolyhedron ? '  if (shape >= 64) return sMin * sdPolyhedron(q, shape, r);\n' : '';
   const body =
     switchCases.length > 0
       ? `  switch (shape) {\n${switchCases.join('\n')}\n    default: return sMin * sdSphere(q, r);\n  }`
@@ -342,7 +352,7 @@ float sdMouth(vec3 p, int shape, float radius, vec3 shapeScale) {
   vec3 s = max(shapeScale, vec3(0.05));
 ${cuboidLine}  vec3 q = p / s;
   float sMin = min(s.x, min(s.y, s.z));
-${body}
+${polyLine}${body}
 }
 `);
 
@@ -424,6 +434,11 @@ uniform int uUniverseCount;
 uniform int uMouthCount;
 uniform highp sampler2D uUniverseData;      // width = 5, height = max(1, uUniverseCount), RGBA32F
 uniform highp sampler2D uMouthData;         // width = 4, height = max(1, uMouthCount), RGBA32F
+uniform highp sampler2D uPolyData;          // packed polyhedron triangles / radial maps
+uniform int uPolyActiveCount;
+uniform int uPolyTexWidth;
+uniform int uPolyTexHeight;
+uniform int uRadialPassThrough;
 uniform highp sampler2D uGridLineOverrides; // width = 112, height = max(1, uUniverseCount), RGBA8
 uniform highp sampler2DArray uSkyArray;     // RGBA16F equirectangular sky layers (bottom-up v=0..1)
 uniform vec3 uThemePal[36];                 // Active palette RGB01 table (sky, sheets, regimes, arrows, folds, metric, diag)
@@ -901,8 +916,8 @@ MouthParams fetchMouth(int mIdx) {
   m.quat = t1;
   m.scale = max(t2.xyz, vec3(0.05));
   int packedShapeField = int(floor(t2.w + 0.5));
-  m.fieldType = packedShapeField / 64;
-  m.shape = packedShapeField - m.fieldType * 64;
+  m.fieldType = packedShapeField / 4096;
+  m.shape = packedShapeField - m.fieldType * 4096;
   m.gravityRatio = t3.x;
   m.universeIdx = int(floor(t3.y + 0.5));
   m.destUniverseIdx = int(floor(t3.z + 0.5));
@@ -1684,11 +1699,17 @@ void main() {
       // mouths share the same throat shape/radius/scale so exitLocal sits on the
       // exact partner surface with zero vertical flip.
       vec3 exitLocalRay = reflect(hitLocalRay, hitLocalN);
-      exitLocalRay.z = -exitLocalRay.z;
+      vec3 exitLocalPos = vec3(hitLocalPos.x, hitLocalPos.y, -hitLocalPos.z);
+      if (hitMouth.shape >= 64) {
+        exitLocalPos = gluePolyPoint(hitMouth.shape, hitLocalPos);
+        exitLocalRay = gluePolyDir(hitMouth.shape, hitLocalPos, hitLocalRay, hitLocalN);
+      } else {
+        exitLocalRay.z = -exitLocalRay.z;
+      }
       vec3 exitLocalN = vec3(hitLocalN.x, hitLocalN.y, -hitLocalN.z);
       float cosOut = clamp(dot(exitLocalRay, exitLocalN), 0.0, 1.0);
       float exitStep = mix(0.28, 0.06, smoothstep(0.15, 0.65, cosOut));
-      vec3 exitLocal = vec3(hitLocalPos.x, hitLocalPos.y, -hitLocalPos.z) + exitLocalRay * hitEffectiveR * exitStep;
+      vec3 exitLocal = exitLocalPos + exitLocalRay * hitEffectiveR * exitStep;
       float left = sdMouth(exitLocal, hitMouth.shape, hitMouth.radius, hitMouth.scale);
       if (left < hitEpsBest) {
         vec3 nExit = sdfMouthNormal(exitLocal, hitMouth.shape, hitMouth.radius, hitMouth.scale);

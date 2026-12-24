@@ -36,6 +36,11 @@ import {
   type MultiverseGraph,
 } from './wormholeMultiverse.ts';
 import { wormholeSdf, type WormholeShapeId } from './wormholeSdf.ts';
+import {
+  getLoadedPolyhedron,
+  isPolyhedronShape,
+  polyhedronLoadGeneration,
+} from './polyhedra/polyhedronLibrary.ts';
 
 export interface IsoOverlayRenderParams {
   ctx: CanvasRenderingContext2D;
@@ -347,9 +352,12 @@ function getSdfWireframeMesh(
   radius: number,
   scale: readonly [number, number, number]
 ): WireframeMesh {
-  const key = `${shape}:${radius.toFixed(3)}:${scale[0].toFixed(2)},${scale[1].toFixed(2)},${scale[2].toFixed(2)}`;
+  const key = `${shape}:${radius.toFixed(3)}:${scale[0].toFixed(2)},${scale[1].toFixed(2)},${scale[2].toFixed(2)}:p${polyhedronLoadGeneration()}`;
   const cached = wireframeCache.get(key);
   if (cached) return cached;
+  if (isPolyhedronShape(shape) && !getLoadedPolyhedron(shape)) {
+    return buildSphereWireframe(radius, scale[0], scale[1], scale[2]);
+  }
 
   let mesh: WireframeMesh;
   if (shape === 0) {

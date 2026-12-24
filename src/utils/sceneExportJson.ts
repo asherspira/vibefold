@@ -212,7 +212,7 @@ function describeShape(shapeId: WormholeEdge['shape']) {
     id: shapeId,
     name: wormholeShapeIdToName(shapeId),
     label: meta?.label ?? wormholeShapeIdToName(shapeId),
-    category: meta?.category ?? 'Core',
+    category: meta?.category ?? (shapeId >= 64 ? 'Polyhedra' : 'Core'),
   };
 }
 

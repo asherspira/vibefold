@@ -180,7 +180,18 @@ export function useWarpFitSolver(): UseWarpFitSolverReturn {
 
       window.setTimeout(() => {
         if (jobId !== activeJobIdRef.current) return;
+        void (async () => {
         try {
+          const polyIds = constraints.candidateSdfIds
+            .map((id) => Number(id))
+            .filter((id) => Number.isInteger(id) && id >= 64);
+          if (polyIds.length > 0) {
+            const { ensurePolyhedraForShapes, loadPolyhedronIndex } = await import(
+              '../../utils/polyhedra/polyhedronLibrary.ts'
+            );
+            await loadPolyhedronIndex();
+            await ensurePolyhedraForShapes(polyIds);
+          }
           const res = solveWarpToSdf(clonedPins, constraints, {
             onProgress: (p) => {
               if (jobId === activeJobIdRef.current) setProgress(p);
@@ -208,6 +219,7 @@ export function useWarpFitSolver(): UseWarpFitSolverReturn {
           setIsSolving(false);
           setProgress(null);
         }
+        })();
       }, 0);
     },
     [ensureIdleWorker]

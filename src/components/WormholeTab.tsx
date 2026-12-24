@@ -62,6 +62,13 @@ import {
   type WormholeShapeId,
 } from '../utils/wormholeSdf';
 import {
+  ensurePolyhedraForShapes,
+  polyhedronLoadGeneration,
+  subscribePolyhedronLibrary,
+} from '../utils/polyhedra/polyhedronLibrary.ts';
+import { getRadialGluePassThrough } from '../utils/polyhedra/polyhedronGlue.ts';
+import { packActivePolyhedra } from '../utils/polyhedra/polyhedronGpu.ts';
+import {
   applyPaletteThemeToDocument,
   getPaletteTheme,
   loadSavedPaletteId,
@@ -654,6 +661,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [catastropheGraph, setCatastropheGraph] = useState<MultiverseGraph>(() =>
     createBlankCatastropheLabGraph()
   );
+  const [polyEpoch, setPolyEpoch] = useState(0);
+  useEffect(() => subscribePolyhedronLibrary(() => setPolyEpoch(polyhedronLoadGeneration())), []);
   const [selectedGeneratorId, setSelectedGeneratorId] = useState<string | null>(null);
   const [orthoScale, setOrthoScale] = useState<number>(4.0);
   const [controlCenter, setControlCenter] = useState<[number, number]>([0, 0]);
@@ -1068,6 +1077,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const dirtyRef = useRef(true);
   const isoCompositeDirtyRef = useRef(false);
   const overlayDirtyRef = useRef(true);
+  const polyEpochRef = useRef(0);
   const targetGridVersionRef = useRef(0);
   const lastPaintedCellCountRef = useRef(paintedCellCount);
   const lastExcludedPaintedCellCountRef = useRef(excludedPaintedCellCount);
@@ -1177,7 +1187,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     paintedCellCount !== lastPaintedCellCountRef.current ||
     excludedPaintedCellCount !== lastExcludedPaintedCellCountRef.current ||
     isoOverlayChanged ||
-    isoRayConfigChanged;
+    isoRayConfigChanged ||
+    polyEpoch !== polyEpochRef.current;
 
   const mathTelemetryStateChanged =
     mathHudOpen !== mathHudOpenRef.current ||
@@ -1277,7 +1288,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     isoCompositeDirtyRef.current = true;
     telemetryDirtyRef.current = true;
   }
-  if (isoRayConfigChanged) {
+  if (isoRayConfigChanged || polyEpoch !== polyEpochRef.current) {
     isoRayDirtyRef.current = true;
   }
   if (mathTelemetryStateChanged) {
@@ -1288,6 +1299,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   }
   if (overlay2dChanged) {
     particleOverlayDirtyRef.current = true;
+    polyEpochRef.current = polyEpoch;
   }
 
   // Apply the active photographic palette to :root CSS custom properties & dark/light class
@@ -1496,6 +1508,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uMouthCount: { value: packedGraph.mouthCount },
       uUniverseData: { value: universeDataTex },
       uMouthData: { value: mouthDataTex },
+      uPolyData: { value: createFloatTableTexture(new Float32Array(16), 1, 1) },
+      uPolyActiveCount: { value: 0 },
+      uPolyTexWidth: { value: 1 },
+      uPolyTexHeight: { value: 1 },
+      uRadialPassThrough: { value: 0 },
       uGridLineOverrides: { value: gridOverrideTex },
       uSkyArray: { value: skyArrayManager.getTexture() },
       uThemePal: { value: createThemePalVecs() },
@@ -1513,12 +1530,35 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     let activeShapeIds = extractActiveShapeIds(
       appModeRef.current === 'catastrophe' ? catastropheGraphRef.current : graphRef.current
     );
+    let lastPolyGeneration = -1;
+    const refreshPolyTexture = (shapeIds: readonly number[]) => {
+      const packedPoly = packActivePolyhedra(shapeIds);
+      const prev = uniforms.uPolyData.value as THREE.DataTexture;
+      prev.dispose();
+      uniforms.uPolyData.value = createFloatTableTexture(
+        packedPoly.data,
+        packedPoly.width,
+        packedPoly.height
+      );
+      uniforms.uPolyActiveCount.value = packedPoly.activeCount;
+      uniforms.uPolyTexWidth.value = packedPoly.width;
+      uniforms.uPolyTexHeight.value = packedPoly.height;
+      uniforms.uRadialPassThrough.value = getRadialGluePassThrough() ? 1 : 0;
+      lastPolyGeneration = polyhedronLoadGeneration();
+    };
+    refreshPolyTexture(activeShapeIds);
+    void ensurePolyhedraForShapes(activeShapeIds);
+    const unsubscribePoly = subscribePolyhedronLibrary(() => {
+      dirtyRef.current = true;
+      particleOverlayDirtyRef.current = true;
+      isoRayDirtyRef.current = true;
+    });
 
     const getSpecializedMaterial = (
       shapeIds: readonly number[],
       isometricLayers: boolean
     ): THREE.ShaderMaterial => {
-      const key = `${isometricLayers ? 'iso' : 'flat'}:${shapeIds.join(',')}`;
+      const key = `${isometricLayers ? 'iso' : 'flat'}:${shapeIds.join(',')}:p${polyhedronLoadGeneration()}`;
       const existing = specializedMaterials.get(key);
       if (existing) {
         // Refresh LRU order
@@ -5255,6 +5295,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
         packedGraph = nextPacked;
         activeShapeIds = extractActiveShapeIds(activeSourceGraph);
+        void ensurePolyhedraForShapes(activeShapeIds);
+        refreshPolyTexture(activeShapeIds);
         lastPackedGraph = activeSourceGraph;
         lastPackedMode = appModeRef.current;
         lastPackedSkyVersion = activeSkyVersion;
@@ -5268,6 +5310,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       uniforms.uUniverseCount.value = packedGraph.universeCount;
       uniforms.uMouthCount.value = packedGraph.mouthCount;
       uniforms.uSkyArray.value = skyArrayManager.getTexture();
+      if (polyhedronLoadGeneration() !== lastPolyGeneration) {
+        refreshPolyTexture(activeShapeIds);
+      }
+      uniforms.uRadialPassThrough.value = getRadialGluePassThrough() ? 1 : 0;
 
       // Pack active 3D rolling particles for Wormhole Explorer raymarching
       const activeBalls = isCatastrophe ? [] : explorerParticlesRef.current;
@@ -6066,6 +6112,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     return () => {
       disposed = true;
+      unsubscribePoly();
       renderAbortRef.current?.abort();
       renderAbortRef.current = null;
       isPlayingAnimRef.current = false;

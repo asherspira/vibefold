@@ -34,10 +34,11 @@ import {
   X,
 } from 'lucide-react';
 import {
-  WORMHOLE_SHAPE_CATEGORIES,
   WORMHOLE_SHAPES,
   type WormholeShapeId,
 } from '../utils/wormholeSdf';
+import { PolyhedronShapePicker } from './polyhedra/PolyhedronShapePicker';
+import { isPolyhedronShape, getPolyhedronMeta, polyhedronSlugFromShape } from '../utils/polyhedra/polyhedronLibrary.ts';
 import {
   CATASTROPHE_PRESETS,
   createCatastropheGenerator,
@@ -2035,8 +2036,12 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
                   SDF Geometry
                 </span>
                 <span className="font-mono text-[9px] text-slate-500">
-                  {WORMHOLE_SHAPES[selectedGen.shape]?.category ?? 'Core'} ·{' '}
-                  {selectedGen.shape + 1}/{WORMHOLE_SHAPES.length}
+                  {isPolyhedronShape(selectedGen.shape)
+                    ? getPolyhedronMeta(selectedGen.shape)?.category ?? 'Polyhedra'
+                    : WORMHOLE_SHAPES[selectedGen.shape]?.category ?? 'Core'} ·{' '}
+                  {isPolyhedronShape(selectedGen.shape)
+                    ? polyhedronSlugFromShape(selectedGen.shape)
+                    : `${selectedGen.shape + 1}/${WORMHOLE_SHAPES.length}`}
                 </span>
               </div>
               <div className="flex items-center gap-1">
@@ -2054,27 +2059,16 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
                 >
                   ‹
                 </button>
-                <select
-                  aria-label="SDF Geometry"
+                <PolyhedronShapePicker
                   value={selectedGen.shape}
-                  onChange={(e) =>
+                  onChange={(shape) =>
                     updateGenerator(selectedGen.id, (gen) => ({
                       ...gen,
-                      shape: Number(e.target.value) as WormholeShapeId,
+                      shape,
                     }))
                   }
-                  className="min-w-0 flex-1 rounded border border-cyan-500/40 bg-slate-900/90 px-1.5 py-1 text-[10px] font-semibold text-cyan-100 outline-none transition hover:border-cyan-400/80 focus:border-cyan-400"
-                >
-                  {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
-                    <optgroup key={category} label={category} className="bg-slate-950 text-slate-300">
-                      {WORMHOLE_SHAPES.filter((s) => s.category === category).map((s) => (
-                        <option key={s.id} value={s.id} className="bg-slate-900 text-slate-100">
-                          {s.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
+                  selectClassName="min-w-0 flex-1 rounded border border-cyan-500/40 bg-slate-900/90 px-1.5 py-1 text-[10px] font-semibold text-cyan-100 outline-none transition hover:border-cyan-400/80 focus:border-cyan-400"
+                />
                 <button
                   type="button"
                   aria-label="Next SDF geometry"
@@ -2090,7 +2084,9 @@ export const CatastrophePanel: React.FC<CatastrophePanelProps> = ({
                 </button>
               </div>
               <p className="text-[9px] leading-snug text-slate-500">
-                {WORMHOLE_SHAPES[selectedGen.shape]?.title}
+                {isPolyhedronShape(selectedGen.shape)
+                  ? getPolyhedronMeta(selectedGen.shape)?.name ?? 'Hart polyhedron throat'
+                  : WORMHOLE_SHAPES[selectedGen.shape]?.title}
               </p>
             </div>
 

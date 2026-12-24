@@ -22,10 +22,9 @@ import {
   X,
 } from 'lucide-react';
 import {
-  WORMHOLE_SHAPE_CATEGORIES,
   WORMHOLE_SHAPES,
-  type WormholeShapeId,
 } from '../utils/wormholeSdf';
+import { PolyhedronShapePicker } from './polyhedra/PolyhedronShapePicker';
 import {
   createCatastropheGenerator,
   eulerDegFromQuaternion,
@@ -724,7 +723,7 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
       const fieldMeta =
         MOUTH_FIELD_TYPES.find((f) => f.id === (gen.fieldType ?? 0)) ??
         MOUTH_FIELD_TYPES[0];
-      const shapeMeta = WORMHOLE_SHAPES[gen.shape];
+      const shapeMeta = WORMHOLE_SHAPES[gen.shape] ?? { label: `poly ${gen.shape}`, category: 'Polyhedra' };
       return [
         gen.id,
         gen.name,
@@ -1574,35 +1573,16 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                         </select>
                       </td>
                       <td className="border-r border-slate-800 px-1 py-1">
-                        <select
+                        <PolyhedronShapePicker
                           value={gen.shape}
-                          aria-label={`Row ${rowIdx + 1} SDF Shape`}
-                          onChange={(e) =>
+                          onChange={(shape) =>
                             updateGenerator(gen.id, (g) => ({
                               ...g,
-                              shape: Number(e.target.value) as WormholeShapeId,
+                              shape,
                             }))
                           }
-                          className="w-full rounded border border-transparent bg-slate-950/70 px-1 py-0.5 text-[10px] text-slate-200 outline-none transition hover:border-slate-700 focus:border-cyan-500/80"
-                        >
-                          {WORMHOLE_SHAPE_CATEGORIES.map((category) => (
-                            <optgroup
-                              key={category}
-                              label={category}
-                              className="bg-slate-950 text-slate-300"
-                            >
-                              {WORMHOLE_SHAPES.filter((s) => s.category === category).map((s) => (
-                                <option
-                                  key={s.id}
-                                  value={s.id}
-                                  className="bg-slate-900 text-slate-100"
-                                >
-                                  {s.label}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))}
-                        </select>
+                          selectClassName="w-full rounded border border-transparent bg-slate-950/70 px-1 py-0.5 text-[10px] text-slate-200 outline-none transition hover:border-slate-700 focus:border-cyan-500/80"
+                        />
                       </td>
                       <td className="border-r border-slate-800/70 px-1 py-1 text-right">
                         <GridNumberCell

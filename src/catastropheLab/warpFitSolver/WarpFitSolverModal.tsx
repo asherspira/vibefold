@@ -17,6 +17,18 @@ import {
   X,
 } from 'lucide-react';
 import { WORMHOLE_SHAPES } from '../../utils/wormholeSdf';
+import { getPolyhedronMeta, isPolyhedronShape } from '../../utils/polyhedra/polyhedronLibrary.ts';
+import { HartCreditCaption, PolyhedronBadges, PolyhedronSourceLine } from '../../components/polyhedra/PolyhedronBadges';
+import { SolverShapeGroups } from './SolverShapeGroups';
+import {
+  DEFAULT_SOLVER_GROUPS,
+  candidateSdfIdsFromGroups,
+  polyhedraTicked,
+  type SolverGroupSelection,
+} from './polyhedraSolverGroups';
+import { getCachedPolyhedronIndex, loadPolyhedronIndex, ensurePolyhedraForShapes } from '../../utils/polyhedra/polyhedronLibrary.ts';
+import { parseShapeId } from './evaluator';
+import { setRadialGluePassThrough, getRadialGluePassThrough } from '../../utils/polyhedra/polyhedronGlue.ts';
 import { SOLVER_BOUNDS, reevaluateCandidate } from './evaluator';
 import {
   RECOMMENDED_PIN_MAX,
@@ -25,13 +37,11 @@ import {
   buildSolverConstraints,
   createSeedPatternPins,
   formatPinCoord,
-  getCandidateSdfIdsForScope,
   summarizeWarpPins,
 } from './pinUtils';
 import type {
   FieldTypeFilter,
   PlacementMode,
-  SdfScopeId,
   SolvedCandidate,
   SymmetryMode,
   ViewLayerMode,
@@ -123,7 +133,8 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
   const [symmetry, setSymmetry] = useState<SymmetryMode>('none');
   const [viewLayer, setViewLayer] = useState<ViewLayerMode>('vectors-only');
   const [fieldFilter, setFieldFilter] = useState<FieldTypeFilter>('auto');
-  const [sdfScope, setSdfScope] = useState<SdfScopeId>('all-core');
+  const [shapeGroups, setShapeGroups] = useState<SolverGroupSelection>(DEFAULT_SOLVER_GROUPS);
+  const [radialPassThrough, setRadialPassThrough] = useState<boolean>(getRadialGluePassThrough());
   const [allowAniso, setAllowAniso] = useState<boolean>(true);
   const [optimizeZDepth, setOptimizeZDepth] = useState<boolean>(false);
   const [fixedZDepth, setFixedZDepth] = useState<number>(0);
@@ -151,14 +162,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
   const userToggledViewLayerRef = useRef<boolean>(false);
   const summary = useMemo(() => summarizeWarpPins(pins), [pins]);
 
-  const scopeCounts = useMemo(
-    () => ({
-      core: getCandidateSdfIdsForScope('all-core').length,
-      fast: getCandidateSdfIdsForScope('fast-subset').length,
-      all: WORMHOLE_SHAPES.length,
-    }),
-    []
-  );
+  const candidateCount = candidateSdfIdsFromGroups(shapeGroups, getCachedPolyhedronIndex()).length;
 
   const selectedPin = useMemo(
     () => pins.find((p) => p.id === selectedPinId) ?? null,
@@ -194,7 +198,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
     (
       targetPins: readonly WarpPin[],
       filter: FieldTypeFilter,
-      scope: SdfScopeId,
+      groups: SolverGroupSelection,
       aniso: boolean,
       zVal: number,
       optZ: boolean
@@ -213,8 +217,24 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
       setValidationHint(null);
       setResultsStale(false);
       setSelectedCandidateIdx(0);
-      const constraints = buildSolverConstraints(filter, scope, zVal, aniso, optZ);
-      runSolve(targetPins, constraints);
+      const start = async () => {
+        let index = getCachedPolyhedronIndex();
+        if (polyhedraTicked(groups)) {
+          index = await loadPolyhedronIndex();
+          const ids = candidateSdfIdsFromGroups(groups, index)
+            .map((id) => parseShapeId(id))
+            .filter((id) => isPolyhedronShape(id));
+          await ensurePolyhedraForShapes(ids);
+        }
+        const constraints = buildSolverConstraints(filter, 'all-core', zVal, aniso, optZ);
+        constraints.candidateSdfIds = candidateSdfIdsFromGroups(groups, index);
+        if (constraints.candidateSdfIds.length === 0) {
+          setValidationHint('Tick at least one shape group before solving.');
+          return;
+        }
+        runSolve(targetPins, constraints);
+      };
+      void start();
     },
     [runSolve]
   );
@@ -223,7 +243,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
     (
       nextPins: readonly WarpPin[],
       filter: FieldTypeFilter,
-      scope: SdfScopeId,
+      groups: SolverGroupSelection,
       aniso: boolean,
       zVal: number,
       optZ: boolean
@@ -243,7 +263,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
 
       autoSolveTimerRef.current = window.setTimeout(() => {
         autoSolveTimerRef.current = null;
-        triggerSolve(nextPins, filter, scope, aniso, zVal, optZ);
+        triggerSolve(nextPins, filter, groups, aniso, zVal, optZ);
       }, 320);
     },
     [autoSolve, candidates.length, triggerSolve]
@@ -269,7 +289,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
         scheduleAutoSolve(
           nextPins,
           fieldFilter,
-          sdfScope,
+          shapeGroups,
           allowAniso,
           fixedZDepth,
           optimizeZDepth
@@ -288,7 +308,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
       optimizeZDepth,
       pins,
       scheduleAutoSolve,
-      sdfScope,
+      shapeGroups,
     ]
   );
 
@@ -304,7 +324,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
         scheduleAutoSolve(
           restored,
           fieldFilter,
-          sdfScope,
+          shapeGroups,
           allowAniso,
           fixedZDepth,
           optimizeZDepth
@@ -324,7 +344,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
     optimizeZDepth,
     pins,
     scheduleAutoSolve,
-    sdfScope,
+    shapeGroups,
   ]);
 
   const handleRedo = useCallback(() => {
@@ -339,7 +359,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
         scheduleAutoSolve(
           restored,
           fieldFilter,
-          sdfScope,
+          shapeGroups,
           allowAniso,
           fixedZDepth,
           optimizeZDepth
@@ -359,7 +379,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
     optimizeZDepth,
     pins,
     scheduleAutoSolve,
-    sdfScope,
+    shapeGroups,
   ]);
 
   const handleSeedPattern = (pattern: WarpSeedPattern) => {
@@ -412,31 +432,31 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
   const handleFieldFilterChange = (nextFilter: FieldTypeFilter) => {
     setFieldFilter(nextFilter);
     setValidationHint(null);
-    scheduleAutoSolve(pins, nextFilter, sdfScope, allowAniso, fixedZDepth, optimizeZDepth);
+    scheduleAutoSolve(pins, nextFilter, shapeGroups, allowAniso, fixedZDepth, optimizeZDepth);
   };
 
-  const handleSdfScopeChange = (nextScope: SdfScopeId) => {
-    setSdfScope(nextScope);
+  const handleShapeGroupsChange = (next: SolverGroupSelection) => {
+    setShapeGroups(next);
     setValidationHint(null);
-    scheduleAutoSolve(pins, fieldFilter, nextScope, allowAniso, fixedZDepth, optimizeZDepth);
+    scheduleAutoSolve(pins, fieldFilter, next, allowAniso, fixedZDepth, optimizeZDepth);
   };
 
   const handleAnisoChange = (nextAniso: boolean) => {
     setAllowAniso(nextAniso);
     setValidationHint(null);
-    scheduleAutoSolve(pins, fieldFilter, sdfScope, nextAniso, fixedZDepth, optimizeZDepth);
+    scheduleAutoSolve(pins, fieldFilter, shapeGroups, nextAniso, fixedZDepth, optimizeZDepth);
   };
 
   const handleOptimizeZChange = (nextOptZ: boolean) => {
     setOptimizeZDepth(nextOptZ);
     setValidationHint(null);
-    scheduleAutoSolve(pins, fieldFilter, sdfScope, allowAniso, fixedZDepth, nextOptZ);
+    scheduleAutoSolve(pins, fieldFilter, shapeGroups, allowAniso, fixedZDepth, nextOptZ);
   };
 
   const handleFixedZChange = (nextZ: number) => {
     setFixedZDepth(nextZ);
     setValidationHint(null);
-    scheduleAutoSolve(pins, fieldFilter, sdfScope, allowAniso, nextZ, optimizeZDepth);
+    scheduleAutoSolve(pins, fieldFilter, shapeGroups, allowAniso, nextZ, optimizeZDepth);
   };
 
   const handleFineTuneParam = (
@@ -796,32 +816,22 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                 </div>
               </div>
 
-              {/* SDF Scope Selector + 3D Tilt & Stretch Option */}
+              {/* Shape groups + 3D Tilt & Stretch Option */}
               <div className="flex flex-col gap-2">
-                <div className="flex flex-col gap-1.5">
-                  <label
-                    htmlFor="warp-solver-sdf-scope"
-                    className="text-[10px] font-semibold uppercase tracking-wider text-slate-400"
-                  >
-                    SDF Scope
-                  </label>
-                  <select
-                    id="warp-solver-sdf-scope"
-                    value={sdfScope}
-                    onChange={(e) => handleSdfScopeChange(e.target.value as SdfScopeId)}
-                    className="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none transition focus:border-cyan-500/70"
-                  >
-                    <option value="all-core">
-                      All Core SDFs ({scopeCounts.core} primitives)
-                    </option>
-                    <option value="fast-subset">
-                      Fast Subset ({scopeCounts.fast} analytic shapes)
-                    </option>
-                    <option value="all-catalog">
-                      Full SDF Catalog ({scopeCounts.all} shapes)
-                    </option>
-                  </select>
-                </div>
+                <SolverShapeGroups groups={shapeGroups} onChange={handleShapeGroupsChange} />
+                <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-slate-300">
+                  <span>Radial glue: pass direction through (debug)</span>
+                  <input
+                    type="checkbox"
+                    checked={radialPassThrough}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setRadialPassThrough(next);
+                      setRadialGluePassThrough(next);
+                    }}
+                    className="h-3.5 w-3.5 accent-cyan-400"
+                  />
+                </label>
 
                 <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-slate-300">
                   <span>Optimize 3D tilt &amp; axis stretch</span>
@@ -1004,7 +1014,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                       triggerSolve(
                         pins,
                         fieldFilter,
-                        sdfScope,
+                        shapeGroups,
                         allowAniso,
                         fixedZDepth,
                         optimizeZDepth
@@ -1029,7 +1039,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                         triggerSolve(
                           pins,
                           fieldFilter,
-                          sdfScope,
+                          shapeGroups,
                           allowAniso,
                           fixedZDepth,
                           optimizeZDepth
@@ -1045,7 +1055,9 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                     <div className="flex items-baseline justify-between gap-2 font-mono text-[10px]">
                       <span className="truncate text-slate-300">{progress.detail}</span>
                       <span className="shrink-0 tabular-nums text-cyan-300">
-                        {progress.percent}%
+                        {progress.shapesTotal
+                          ? `${progress.shapesDone ?? 0}/${progress.shapesTotal}`
+                          : `${progress.percent}%`}
                       </span>
                     </div>
                     <div className="h-1 w-full overflow-hidden rounded bg-slate-800">
@@ -1054,6 +1066,12 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                         style={{ width: `${Math.max(4, Math.min(100, progress.percent))}%` }}
                       />
                     </div>
+                    {progress.bestLabel && (
+                      <p className="font-mono text-[10px] text-slate-400">
+                        Best so far: {progress.bestLabel}
+                        {progress.bestScore !== undefined ? ` · ${progress.bestScore.toFixed(1)}` : ''}
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -1108,9 +1126,11 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                   <div className="flex flex-col gap-1.5">
                     {candidates.slice(0, 3).map((cand, idx) => {
                       const active = selectedCandidateIdx === idx;
+                      const shapeId = parseShapeId(cand.sdfId);
                       const shapeMeta = WORMHOLE_SHAPES.find(
                         (s) => String(s.id) === cand.sdfId
                       );
+                      const polyMeta = isPolyhedronShape(shapeId) ? getPolyhedronMeta(shapeId) : null;
                       const transformLine = formatTransformSummary(cand.params);
                       const zSuffix =
                         Math.abs(cand.params.z) > 0.015
@@ -1130,7 +1150,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                         >
                           <div className="flex items-baseline justify-between gap-2">
                             <span className="truncate text-xs font-medium">
-                              #{idx + 1} {shapeMeta?.label ?? cand.sdfId} ·{' '}
+                              #{idx + 1} {polyMeta?.name ?? shapeMeta?.label ?? cand.sdfId} ·{' '}
                               {FIELD_BADGE_LABEL[cand.fieldType]}
                             </span>
                             <span
@@ -1165,6 +1185,12 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                             {zSuffix})
                             {transformLine ? ` · ${transformLine}` : ''}
                           </div>
+                          {polyMeta && (
+                            <div className="flex flex-col gap-0.5">
+                              <PolyhedronBadges model={polyMeta} />
+                              <PolyhedronSourceLine model={polyMeta} />
+                            </div>
+                          )}
                         </button>
                       );
                     })}
@@ -1414,6 +1440,7 @@ export const WarpFitSolverModal: React.FC<WarpFitSolverModalProps> = ({
                     : 'Place in World'}
                 </button>
               </div>
+              <HartCreditCaption />
             </footer>
           </aside>
         </div>
