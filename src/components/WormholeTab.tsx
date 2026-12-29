@@ -9,13 +9,16 @@ import {
   EyeOff,
   GitBranch,
   Layers,
+  LayoutGrid,
   Orbit,
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
+import { ShapeBrowserModal } from './polyhedra/ShapeBrowserModal';
 import {
   buildWormholeFragmentShader,
   normalizeActiveShapeIds,
+  shaderShapeCacheKey,
   WORMHOLE_VERTEX_SHADER,
 } from './wormholeShader';
 import {
@@ -63,11 +66,15 @@ import {
 } from '../utils/wormholeSdf';
 import {
   ensurePolyhedraForShapes,
+  isPolyhedronShape,
   polyhedronLoadGeneration,
   subscribePolyhedronLibrary,
 } from '../utils/polyhedra/polyhedronLibrary.ts';
 import { getRadialGluePassThrough } from '../utils/polyhedra/polyhedronGlue.ts';
-import { packActivePolyhedra } from '../utils/polyhedra/polyhedronGpu.ts';
+import {
+  allActivePolyhedraUseConvexFastPath,
+  packActivePolyhedra,
+} from '../utils/polyhedra/polyhedronGpu.ts';
 import {
   applyPaletteThemeToDocument,
   getPaletteTheme,
@@ -1326,9 +1333,33 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     const container = containerRef.current;
     if (!container) return;
 
+    const canvas = document.createElement('canvas');
+    const contextAttrs: WebGLContextAttributes = {
+      antialias: false,
+      alpha: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+    };
+    const gl =
+      (canvas.getContext('webgl2', contextAttrs) as WebGL2RenderingContext | null) ??
+      (canvas.getContext('webgl2', {
+        ...contextAttrs,
+        powerPreference: 'default',
+      }) as WebGL2RenderingContext | null);
+
+    if (!gl) {
+      setShaderError(
+        'WebGL2 context could not be created (the browser may have temporarily blocked WebGL after a GPU reset). Reload the page to restore hardware rendering.'
+      );
+      return;
+    }
+
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
+        canvas,
+        context: gl,
         antialias: false,
         alpha: false,
         depth: false,
@@ -1336,7 +1367,9 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         powerPreference: 'high-performance',
       });
     } catch {
-      setShaderError('WebGL is unavailable in this browser.');
+      setShaderError(
+        'WebGL2 renderer failed to initialize. Reload the page to retry.'
+      );
       return;
     }
 
@@ -1349,8 +1382,8 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     renderer.autoClear = false;
     renderer.setClearColor(0x000000, 1);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.debug.onShaderError = (gl, program) => {
-      const log = gl.getProgramInfoLog(program) || 'Wormhole shader failed to link.';
+    renderer.debug.onShaderError = (glCtx, program) => {
+      const log = glCtx.getProgramInfoLog(program) || 'Wormhole shader failed to link.';
       console.error(log);
       setShaderError(log);
     };
@@ -1358,6 +1391,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     renderer.domElement.className = 'block h-full w-full touch-none select-none';
     renderer.domElement.style.touchAction = 'none';
 
+    let contextLost = false;
     let skyVersion = 0;
     let lastPackedMode: 'explorer' | 'catastrophe' | null = null;
     let lastPackedGraph: MultiverseGraph | null = null;
@@ -1376,10 +1410,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
 
     const onContextLost = (event: Event) => {
       event.preventDefault();
+      contextLost = true;
       perfMonitorRef.current.markIdleOrPaused();
       setShaderError('WebGL context lost. Waiting for GPU recovery…');
     };
     const onContextRestored = () => {
+      contextLost = false;
       setShaderError(null);
       perfMonitorRef.current.markIdleOrPaused();
       disposeSpecializedMaterials();
@@ -1532,6 +1568,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     );
     let lastPolyGeneration = -1;
     const refreshPolyTexture = (shapeIds: readonly number[]) => {
+      const hasPoly = shapeIds.some((id) => isPolyhedronShape(id));
+      if (!hasPoly && uniforms.uPolyActiveCount.value === 0) {
+        uniforms.uRadialPassThrough.value = getRadialGluePassThrough() ? 1 : 0;
+        lastPolyGeneration = polyhedronLoadGeneration();
+        return;
+      }
       const packedPoly = packActivePolyhedra(shapeIds);
       const prev = uniforms.uPolyData.value as THREE.DataTexture;
       prev.dispose();
@@ -1549,16 +1591,18 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     refreshPolyTexture(activeShapeIds);
     void ensurePolyhedraForShapes(activeShapeIds);
     const unsubscribePoly = subscribePolyhedronLibrary(() => {
-      dirtyRef.current = true;
-      particleOverlayDirtyRef.current = true;
-      isoRayDirtyRef.current = true;
+      if (activeShapeIds.some((id) => isPolyhedronShape(id))) {
+        dirtyRef.current = true;
+        particleOverlayDirtyRef.current = true;
+        isoRayDirtyRef.current = true;
+      }
     });
 
     const getSpecializedMaterial = (
       shapeIds: readonly number[],
       isometricLayers: boolean
     ): THREE.ShaderMaterial => {
-      const key = `${isometricLayers ? 'iso' : 'flat'}:${shapeIds.join(',')}:p${polyhedronLoadGeneration()}`;
+      const key = shaderShapeCacheKey(shapeIds, isometricLayers);
       const existing = specializedMaterials.get(key);
       if (existing) {
         // Refresh LRU order
@@ -4932,6 +4976,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     };
 
     const applySize = () => {
+      if (contextLost || renderer.getContext().isContextLost()) return;
       const width = container.clientWidth || 1;
       const height = container.clientHeight || 1;
       const pixelRatio = computeEffectivePixelRatio(
@@ -5313,6 +5358,12 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (polyhedronLoadGeneration() !== lastPolyGeneration) {
         refreshPolyTexture(activeShapeIds);
       }
+      const hasHeavyBvhPoly =
+        activeShapeIds.some((id) => isPolyhedronShape(id)) &&
+        !allActivePolyhedraUseConvexFastPath(activeShapeIds);
+      if (hasHeavyBvhPoly) {
+        uniforms.uMaxSteps.value = Math.min(uniforms.uMaxSteps.value, 84);
+      }
       uniforms.uRadialPassThrough.value = getRadialGluePassThrough() ? 1 : 0;
 
       // Pack active 3D rolling particles for Wormhole Explorer raymarching
@@ -5448,6 +5499,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
     applyKeyframeRef.current = (kf) => applyKeyframePose(kf, true);
 
     const renderViewportPasses = (includeOverlay: boolean) => {
+      if (contextLost || renderer.getContext().isContextLost()) return;
       const useIso =
         appModeRef.current === 'catastrophe' &&
         catastropheIsoRef.current &&
@@ -5600,6 +5652,10 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       if (disposed) return;
       frameId = requestAnimationFrame(renderFrame);
 
+      if (contextLost || renderer.getContext().isContextLost()) {
+        perfMonitorRef.current.markIdleOrPaused();
+        return;
+      }
       if (isRenderingMovieRef.current) {
         perfMonitorRef.current.markIdleOrPaused();
         return;
@@ -6162,6 +6218,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       particleTrailsHandle.dispose();
       universeDataTex.dispose();
       mouthDataTex.dispose();
+      (uniforms.uPolyData.value as THREE.DataTexture | null)?.dispose();
       gridOverrideTex.dispose();
       particleDataTex.dispose();
       skyArrayManager.dispose();
@@ -6334,6 +6391,11 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   };
 
   const handleChangeActivePopover = (nextId: string | null) => {
+    if (nextId === 'shapes') {
+      setShapeBrowserOpen(true);
+      setActivePopover(null);
+      return;
+    }
     if (nextId === 'animate') {
       setAnimatePopoverOpen(true);
     }
@@ -7305,6 +7367,7 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
   const [vectorExportTarget, setVectorExportTarget] = useState<'explorer' | 'catastrophe' | null>(
     null
   );
+  const [shapeBrowserOpen, setShapeBrowserOpen] = useState(false);
 
   const initialCatastropheVectorLayers = useMemo<CatastropheVectorLayerFlags>(
     () => ({
@@ -7708,6 +7771,13 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
           onUpdateWormhole={updateWormholeById}
         />
       ),
+    },
+    {
+      id: 'shapes',
+      label: 'Shapes',
+      icon: <LayoutGrid className="h-4 w-4" />,
+      indicatorActive: shapeBrowserOpen,
+      customSurface: true,
     },
     {
       id: 'sky',
@@ -8314,7 +8384,40 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         />
       ),
     },
+    {
+      id: 'shapes',
+      label: 'Shapes',
+      icon: <LayoutGrid className="h-4 w-4" />,
+      indicatorActive: shapeBrowserOpen,
+      customSurface: true,
+    },
   ];
+
+  const activeBrowserWormhole = useMemo(() => {
+    if (isCatastropheMode) {
+      return (
+        catastropheGraph.wormholes.find((w) => w.id === selectedGeneratorId) ??
+        catastropheGraph.wormholes[0] ??
+        null
+      );
+    }
+    const selId =
+      workspaceSelection &&
+      (workspaceSelection.type === 'wormhole' || workspaceSelection.type === 'mouth')
+        ? workspaceSelection.id
+        : null;
+    return (
+      (selId ? graph.wormholes.find((w) => w.id === selId) : null) ??
+      graph.wormholes[0] ??
+      null
+    );
+  }, [
+    isCatastropheMode,
+    catastropheGraph.wormholes,
+    selectedGeneratorId,
+    workspaceSelection,
+    graph.wormholes,
+  ]);
 
   return (
     <DragFadeContext.Provider value={dragFadeContextValue}>
@@ -8629,6 +8732,31 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
         onOpenJsonEditor={() => setJsonEditorTarget('explorer')}
         onPreviewGridLine={handlePreviewGridLine}
         activeTheme={activeTheme}
+      />
+
+      {/* SDF & Polyhedra Visual Thumbnail Browser */}
+      <ShapeBrowserModal
+        open={shapeBrowserOpen}
+        selectedShapeId={activeBrowserWormhole?.shape ?? 0}
+        accent={isCatastropheMode ? 'cyan' : 'fuchsia'}
+        targetLabel={activeBrowserWormhole?.name}
+        onSelectShape={(shapeId) => {
+          if (!activeBrowserWormhole) return;
+          if (isCatastropheMode) {
+            handleChangeCatastropheGraph({
+              ...catastropheGraph,
+              wormholes: catastropheGraph.wormholes.map((w) =>
+                w.id === activeBrowserWormhole.id ? { ...w, shape: shapeId } : w
+              ),
+            });
+          } else {
+            updateWormholeById(activeBrowserWormhole.id, (wh) => ({
+              ...wh,
+              shape: shapeId,
+            }));
+          }
+        }}
+        onClose={() => setShapeBrowserOpen(false)}
       />
 
       {/* Inline Dual-Mode Scene JSON Editor Modal (Tree + CodeMirror 6) */}
@@ -9348,8 +9476,15 @@ export const WormholeTab: React.FC<WormholeTabProps> = ({
       {/* Sheet probe card is stacked inside the unified top-right telemetry container above */}
 
       {shaderError && (
-        <div className="absolute bottom-20 right-4 z-20 max-w-sm rounded-lg border border-red-500/50 bg-red-950/95 p-3 text-[11px] text-red-100">
-          {shaderError}
+        <div className="absolute bottom-20 right-4 z-20 max-w-sm rounded-lg border border-red-500/50 bg-red-950/95 p-3 text-[11px] text-red-100 shadow-xl">
+          <div>{shaderError}</div>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-2 rounded border border-red-400/50 bg-red-900/80 px-2.5 py-1 text-[10px] font-medium text-red-50 transition hover:bg-red-800/90"
+          >
+            Reload Page
+          </button>
         </div>
       )}
     </div>

@@ -1,0 +1,44 @@
+{
+  "name": "grid-core",
+  "version": "0.1.0",
+  "description": "Zero-dependency vanilla JavaScript ESM data grid with 12 extensible cell types, nested matrix editor, and standalone CSS.",
+  "type": "module",
+  "main": "./index.js",
+  "module": "./index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./index.js"
+    },
+    "./core": {
+      "types": "./types/src/core/index.d.ts",
+      "import": "./src/core/index.js"
+    },
+    "./dom": {
+      "types": "./types/src/dom/index.d.ts",
+      "import": "./src/dom/index.js"
+    },
+    "./grid-core.css": "./grid-core.css"
+  },
+  "files": [
+    "VERSION",
+    "CHANGELOG.md",
+    "README.md",
+    "index.js",
+    "grid-core.css",
+    "src/",
+    "types/"
+  ],
+  "scripts": {
+    "test": "node --test test/core.test.mjs test/dom.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include='src/core/**' --test-coverage-lines=90 --test-coverage-branches=85 --test-coverage-functions=90 test/core.test.mjs",
+    "types:emit": "tsc -p tsconfig.types.json",
+    "types:check": "node scripts/check-types.mjs",
+    "sync:vendor": "node scripts/sync-vendor.mjs"
+  },
+  "dependencies": {},
+  "sideEffects": [
+    "./grid-core.css"
+  ]
+}

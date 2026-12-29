@@ -13,7 +13,11 @@
 
 import { buildGlslLibrary } from 'sdf-core';
 import { isPolyhedronShape } from '../utils/polyhedra/polyhedronLibrary.ts';
-import { GLSL_POLYHEDRON } from '../utils/polyhedra/polyhedronGlsl.ts';
+import {
+  GLSL_POLYHEDRON,
+  GLSL_POLYHEDRON_CONVEX,
+} from '../utils/polyhedra/polyhedronGlsl.ts';
+import { allActivePolyhedraUseConvexFastPath } from '../utils/polyhedra/polyhedronGpu.ts';
 
 type SdfCorePrimitiveName =
   | 'sphere'
@@ -285,7 +289,39 @@ export function normalizeActiveShapeIds(shapeIds: readonly number[]): number[] {
   return Array.from(unique).sort((a, b) => a - b);
 }
 
-function buildSdfSectionGlsl(activeShapeIds: readonly number[]): string {
+/**
+ * Canonical cache key for specialized fragment shaders. Polyhedron shape IDs
+ * (>= 64) collapse into two shader tiers:
+ * - 'polyC': zero-stack convex half-space shader (all 92 Johnson solids, Platonic,
+ *   Archimedean, Catalan, prisms, antiprisms, and other convex solids <= 128 faces).
+ * - 'polyM': full BVH + Barnes-Hut winding shader for non-convex / open meshes.
+ */
+export function shaderShapeCacheKey(
+  activeShapeIds: readonly number[],
+  isometricLayers: boolean
+): string {
+  const normalized = normalizeActiveShapeIds(activeShapeIds);
+  const polyToken = allActivePolyhedraUseConvexFastPath(normalized) ? 'polyC' : 'polyM';
+  const tokens: string[] = [];
+  let addedPoly = false;
+  for (let i = 0; i < normalized.length; i++) {
+    const id = normalized[i];
+    if (isPolyhedronShape(id)) {
+      if (!addedPoly) {
+        tokens.push(polyToken);
+        addedPoly = true;
+      }
+    } else {
+      tokens.push(String(id));
+    }
+  }
+  return `${isometricLayers ? 'iso' : 'flat'}:${tokens.join(',')}`;
+}
+
+function buildSdfSectionGlsl(
+  activeShapeIds: readonly number[],
+  convexPolyOnly: boolean
+): string {
   const primitives = new Set<SdfCorePrimitiveName>(['sphere']);
   let needsOperations = false;
   let needsYUpToZUp = false;
@@ -336,9 +372,12 @@ function buildSdfSectionGlsl(activeShapeIds: readonly number[]): string {
     if (helpers.has('pipeCross')) parts.push(GLSL_HELPER_PIPE_CROSS);
   }
 
-  parts.push(GLSL_POLYHEDRON);
+  if (hasPolyhedron) {
+    parts.push(convexPolyOnly ? GLSL_POLYHEDRON_CONVEX : GLSL_POLYHEDRON);
+  }
 
   const hasNonSphere = hasCuboid || switchCases.length > 0 || hasPolyhedron;
+  const needsFiniteDiffNormal = hasCuboid || switchCases.length > 0;
   const cuboidLine = hasCuboid ? '  if (shape == 1) return sdBox(p, vec3(1.2, 0.72, 0.9) * r * s);\n' : '';
   const polyLine = hasPolyhedron ? '  if (shape >= 64) return sMin * sdPolyhedron(q, shape, r);\n' : '';
   const body =
@@ -366,7 +405,33 @@ vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
   return vec3(0.0, 0.0, 1.0);
 }
 `);
+  } else if (!needsFiniteDiffNormal) {
+    // Pure analytical normal path (spheres + any polyhedra — zero 4-tap finite differences)
+    parts.push(`
+vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
+  vec3 s = max(shapeScale, vec3(0.05));
+  if (shape >= 64) {
+    float dummyGap;
+    vec3 polyN;
+    evalPolyAnalytical(p, shape, radius, s, dummyGap, polyN);
+    return polyN;
+  }
+  vec3 g = p / (s * s);
+  float glen = length(g);
+  if (glen > 1e-6) return g / glen;
+  return vec3(0.0, 0.0, 1.0);
+}
+`);
   } else {
+    const polyAnalyticalCheck = hasPolyhedron
+      ? `  if (shape >= 64) {
+    float dummyGap;
+    vec3 polyN;
+    evalPolyAnalytical(p, shape, radius, s, dummyGap, polyN);
+    return polyN;
+  }
+`
+      : '';
     parts.push(`
 vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
   vec3 s = max(shapeScale, vec3(0.05));
@@ -377,15 +442,16 @@ vec3 sdfMouthNormal(vec3 p, int shape, float radius, vec3 shapeScale) {
     if (glen > 1e-6) return g / glen;
     return vec3(0.0, 0.0, 1.0);
   }
-  float sMin = min(s.x, min(s.y, s.z));
+${polyAnalyticalCheck}  float sMin = min(s.x, min(s.y, s.z));
   float e = max(radius * sMin * 1.5e-3, 1e-4);
-  // 4-tap tetrahedral gradient (replaces 6-tap central difference, 33% fewer SDF evals)
-  const vec2 k = vec2(1.0, -1.0);
-  vec3 g =
-    k.xyy * sdMouth(p + k.xyy * e, shape, radius, s) +
-    k.yyx * sdMouth(p + k.yyx * e, shape, radius, s) +
-    k.yxy * sdMouth(p + k.yxy * e, shape, radius, s) +
-    k.xxx * sdMouth(p + k.xxx * e, shape, radius, s);
+  // 4-tap tetrahedral gradient in a compact loop to avoid 4x shader inlining bloat
+  vec3 g = vec3(0.0);
+  for (int tap = 0; tap < 4; tap++) {
+    vec3 dir = tap == 0
+      ? vec3(1.0, -1.0, -1.0)
+      : (tap == 1 ? vec3(-1.0, -1.0, 1.0) : (tap == 2 ? vec3(-1.0, 1.0, -1.0) : vec3(1.0, 1.0, 1.0)));
+    g += dir * sdMouth(p + dir * e, shape, radius, s);
+  }
   float glen = length(g);
   if (glen > 1e-6) return g / glen;
   float plen = length(p);
@@ -967,21 +1033,7 @@ void evalMouthField(
   }
 
   localPos = quatRotateInv(m.quat, worldOffset);
-  float exactGap = sdMouth(localPos, m.shape, m.radius, m.scale);
-  float hitEps = max(effectiveR * 0.02, 1e-4);
-
-  // Cusp / Fold Shear (fieldType == 1) does not use outwardN in evalMouthAccel;
-  // skip the 4-tap gradient unless within crossing epsilon.
-  if (m.fieldType == 1 && exactGap >= hitEps) {
-    float lLen = length(localPos);
-    localN = lLen > 1e-5 ? localPos / lLen : vec3(0.0, 0.0, 1.0);
-    outwardN = dist > 1e-4 ? worldOffset / dist : vec3(0.0, 0.0, 1.0);
-    gap = exactGap;
-    isExactNear = true;
-    return;
-  }
-
-  localN = sdfMouthNormal(localPos, m.shape, m.radius, m.scale);
+/*EVAL_MOUTH_NEAR*/
   vec3 exactN = quatRotate(m.quat, localN);
 
   if (useFar && dist > farStart) {
@@ -1700,12 +1752,7 @@ void main() {
       // exact partner surface with zero vertical flip.
       vec3 exitLocalRay = reflect(hitLocalRay, hitLocalN);
       vec3 exitLocalPos = vec3(hitLocalPos.x, hitLocalPos.y, -hitLocalPos.z);
-      if (hitMouth.shape >= 64) {
-        exitLocalPos = gluePolyPoint(hitMouth.shape, hitLocalPos);
-        exitLocalRay = gluePolyDir(hitMouth.shape, hitLocalPos, hitLocalRay, hitLocalN);
-      } else {
-        exitLocalRay.z = -exitLocalRay.z;
-      }
+/*POLY_GLUE_BRANCH*/
       vec3 exitLocalN = vec3(hitLocalN.x, hitLocalN.y, -hitLocalN.z);
       float cosOut = clamp(dot(exitLocalRay, exitLocalN), 0.0, 1.0);
       float exitStep = mix(0.28, 0.06, smoothstep(0.15, 0.65, cosOut));
@@ -2238,12 +2285,68 @@ export function buildWormholeFragmentShader(
   isometricLayers: boolean
 ): string {
   const normalized = normalizeActiveShapeIds(activeShapeIds);
-  const cacheKey = `${isometricLayers ? 'iso' : 'flat'}:${normalized.join(',')}`;
+  const cacheKey = shaderShapeCacheKey(normalized, isometricLayers);
   const cached = specializedShaderCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
-  const sdfSection = buildSdfSectionGlsl(normalized);
+  const hasPolyhedron = normalized.some((id) => isPolyhedronShape(id));
+  const convexPolyOnly = hasPolyhedron && allActivePolyhedraUseConvexFastPath(normalized);
+  const sdfSection = buildSdfSectionGlsl(normalized, convexPolyOnly);
+
+  let evalMouthNearGlsl: string;
+  if (!hasPolyhedron) {
+    evalMouthNearGlsl = `  float exactGap = sdMouth(localPos, m.shape, m.radius, m.scale);
+  float hitEps = max(effectiveR * 0.02, 1e-4);
+  if (m.fieldType == 1 && exactGap >= hitEps) {
+    float lLen = length(localPos);
+    localN = lLen > 1e-5 ? localPos / lLen : vec3(0.0, 0.0, 1.0);
+    outwardN = dist > 1e-4 ? worldOffset / dist : vec3(0.0, 0.0, 1.0);
+    gap = exactGap;
+    isExactNear = true;
+    return;
+  }
+  localN = sdfMouthNormal(localPos, m.shape, m.radius, m.scale);`;
+  } else {
+    evalMouthNearGlsl = `  float exactGap;
+  float hitEps = max(effectiveR * 0.02, 1e-4);
+  if (m.shape >= 64) {
+    evalPolyAnalytical(localPos, m.shape, m.radius, m.scale, exactGap, localN);
+    if (m.fieldType == 1 && exactGap >= hitEps) {
+      float lLen = length(localPos);
+      localN = lLen > 1e-5 ? localPos / lLen : vec3(0.0, 0.0, 1.0);
+      outwardN = dist > 1e-4 ? worldOffset / dist : vec3(0.0, 0.0, 1.0);
+      gap = exactGap;
+      isExactNear = true;
+      return;
+    }
+  } else {
+    exactGap = sdMouth(localPos, m.shape, m.radius, m.scale);
+    if (m.fieldType == 1 && exactGap >= hitEps) {
+      float lLen = length(localPos);
+      localN = lLen > 1e-5 ? localPos / lLen : vec3(0.0, 0.0, 1.0);
+      outwardN = dist > 1e-4 ? worldOffset / dist : vec3(0.0, 0.0, 1.0);
+      gap = exactGap;
+      isExactNear = true;
+      return;
+    }
+    localN = sdfMouthNormal(localPos, m.shape, m.radius, m.scale);
+  }`;
+  }
+
+  const polyGlueGlsl = hasPolyhedron
+    ? `      if (hitMouth.shape >= 64) {
+        vec3 sGlue = max(hitMouth.scale, vec3(0.05));
+        vec3 qHit = hitLocalPos / sGlue;
+        exitLocalPos = gluePolyPoint(hitMouth.shape, qHit) * sGlue;
+        exitLocalRay = gluePolyDir(hitMouth.shape, qHit, hitLocalRay, hitLocalN);
+      } else {
+        exitLocalRay.z = -exitLocalRay.z;
+      }`
+    : '      exitLocalRay.z = -exitLocalRay.z;';
+
   const glsl = WORMHOLE_FRAGMENT_SOURCE.replace('/*SDF_LIBRARY_AND_EVAL*/', sdfSection)
+    .replace('/*EVAL_MOUTH_NEAR*/', evalMouthNearGlsl)
+    .replace('/*POLY_GLUE_BRANCH*/', polyGlueGlsl)
     .replace('/*ISO_DECLS*/', isometricLayers ? ISO_LAYER_DECLS : '')
     .replace('/*ISO_CLEAR*/', isometricLayers ? ISO_LAYER_CLEAR : '')
     .replace('/*ISO_CLEAR_CALL*/', isometricLayers ? 'clearIsoLayers();' : '')

@@ -116,6 +116,15 @@ export interface LoadedPolyhedron {
   bvhOrder: Uint32Array;
   radialMap: Float32Array | null;
   radialFaceSize: number;
+  /** Outward unit half-space planes [nx, ny, nz, d, ...] for closed convex solids or convex unions. */
+  convexPlanes: Float32Array | null;
+  convexPlaneCount: number;
+  /** Plane count per convex component (length 1 for single convex solid, 2..32 for convex compounds). */
+  convexComponentSizes: Uint16Array | null;
+  /** True when all convex plane offsets d > 0 (exact analytical ray-surface distance r(d)). */
+  convexOriginInside: boolean;
+  /** Deduplicated polygon boundary edge segments [ax,ay,az, bx,by,bz, ...] for clean wireframes. */
+  faceEdges: Float32Array | null;
 }
 
 export const HART_VP_URL = 'https://www.georgehart.com/virtual-polyhedra/vp.html';

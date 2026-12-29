@@ -238,6 +238,11 @@ export function buildPolyhedronBvh(mesh: {
     bvhOrder: order,
     radialMap: null,
     radialFaceSize: 0,
+    convexPlanes: null,
+    convexPlaneCount: 0,
+    convexComponentSizes: null,
+    convexOriginInside: false,
+    faceEdges: null,
   };
 
   const build = (start: number, count: number): number => {
@@ -282,6 +287,159 @@ export function buildPolyhedronBvh(mesh: {
   return { nodes, order };
 }
 
+function triangulateConcaveFace(
+  vertices: number[][],
+  face: number[],
+  out: number[]
+): void {
+  const n = face.length;
+  // Newell normal for the polygon plane
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+  for (let i = 0; i < n; i++) {
+    const a = vertices[face[i]];
+    const b = vertices[face[(i + 1) % n]];
+    nx += (a[1] - b[1]) * (a[2] + b[2]);
+    ny += (a[2] - b[2]) * (a[0] + b[0]);
+    nz += (a[0] - b[0]) * (a[1] + b[1]);
+  }
+  const nl = Math.hypot(nx, ny, nz);
+  if (nl < 1e-12) {
+    for (let k = 1; k < n - 1; k++) out.push(face[0], face[k], face[k + 1]);
+    return;
+  }
+  nx /= nl;
+  ny /= nl;
+  nz /= nl;
+
+  // Build right-handed orthonormal basis (u, v, n) so u x v = n
+  let ux: number;
+  let uy: number;
+  let uz: number;
+  if (Math.abs(nx) < 0.9) {
+    // cross((1,0,0), n) = (0, -nz, ny)
+    const l = Math.hypot(nz, ny) || 1;
+    ux = 0;
+    uy = -nz / l;
+    uz = ny / l;
+  } else {
+    // cross((0,1,0), n) = (nz, 0, -nx)
+    const l = Math.hypot(nz, nx) || 1;
+    ux = nz / l;
+    uy = 0;
+    uz = -nx / l;
+  }
+  let vx = ny * uz - nz * uy;
+  let vy = nz * ux - nx * uz;
+  let vz = nx * uy - ny * ux;
+
+  // Project vertices onto 2D plane
+  const origin = vertices[face[0]];
+  const px = new Float64Array(n);
+  const py = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = vertices[face[i]];
+    const dx = v[0] - origin[0];
+    const dy = v[1] - origin[1];
+    const dz = v[2] - origin[2];
+    px[i] = dx * ux + dy * uy + dz * uz;
+    py[i] = dx * vx + dy * vy + dz * vz;
+  }
+
+  // Ensure positive (CCW) signed 2D area
+  let area2 = 0;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    area2 += px[i] * py[j] - px[j] * py[i];
+  }
+  if (area2 < 0) {
+    vx = -vx;
+    vy = -vy;
+    vz = -vz;
+    for (let i = 0; i < n; i++) py[i] = -py[i];
+    area2 = -area2;
+  }
+  const eps = Math.max(area2 * 1e-9, 1e-12);
+
+  // Convex fast path: if every turn is CCW, fan triangulation is exact and O(n)
+  let isConvex = true;
+  for (let i = 0; i < n; i++) {
+    const a = i;
+    const b = (i + 1) % n;
+    const c = (i + 2) % n;
+    const cross = (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a]);
+    if (cross < -eps) {
+      isConvex = false;
+      break;
+    }
+  }
+  if (isConvex) {
+    for (let k = 1; k < n - 1; k++) out.push(face[0], face[k], face[k + 1]);
+    return;
+  }
+
+  // Planar ear-clipping for simple concave polygons
+  const ring: number[] = [];
+  for (let i = 0; i < n; i++) ring.push(i);
+
+  const cross2d = (a: number, b: number, c: number) =>
+    (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a]);
+
+  const pointInTri = (q: number, a: number, b: number, c: number) => {
+    const d1 = cross2d(a, b, q);
+    const d2 = cross2d(b, c, q);
+    const d3 = cross2d(c, a, q);
+    return d1 >= -eps && d2 >= -eps && d3 >= -eps;
+  };
+
+  let guard = n * n;
+  while (ring.length > 3 && guard-- > 0) {
+    let clipped = false;
+    const m = ring.length;
+    for (let i = 0; i < m; i++) {
+      const prev = ring[(i + m - 1) % m];
+      const curr = ring[i];
+      const next = ring[(i + 1) % m];
+      if (cross2d(prev, curr, next) <= eps) continue;
+
+      let containsOther = false;
+      for (let j = 0; j < m; j++) {
+        const q = ring[j];
+        if (q === prev || q === curr || q === next) continue;
+        // Skip geometrically coincident vertices in pinched rings
+        if (
+          Math.hypot(px[q] - px[prev], py[q] - py[prev]) < 1e-9 ||
+          Math.hypot(px[q] - px[curr], py[q] - py[curr]) < 1e-9 ||
+          Math.hypot(px[q] - px[next], py[q] - py[next]) < 1e-9
+        ) {
+          continue;
+        }
+        if (pointInTri(q, prev, curr, next)) {
+          containsOther = true;
+          break;
+        }
+      }
+      if (!containsOther) {
+        out.push(face[prev], face[curr], face[next]);
+        ring.splice(i, 1);
+        clipped = true;
+        break;
+      }
+    }
+    if (!clipped) break;
+  }
+
+  if (ring.length === 3) {
+    out.push(face[ring[0]], face[ring[1]], face[ring[2]]);
+  } else if (ring.length > 3) {
+    // Fallback for self-intersecting star faces where no simple ear exists
+    for (let k = 1; k < ring.length - 1; k++) {
+      out.push(face[ring[0]], face[ring[k]], face[ring[k + 1]]);
+    }
+  }
+}
+
 export function triangulateFaces(vertices: number[][], faces: number[][]): {
   positions: Float32Array;
   indices: Uint32Array;
@@ -292,20 +450,14 @@ export function triangulateFaces(vertices: number[][], faces: number[][]): {
     positions[i * 3 + 1] = vertices[i][1];
     positions[i * 3 + 2] = vertices[i][2];
   }
-  let triCount = 0;
-  for (const face of faces) {
-    if (face.length >= 3) triCount += face.length - 2;
-  }
-  const indices = new Uint32Array(triCount * 3);
-  let w = 0;
+  const out: number[] = [];
   for (const face of faces) {
     if (face.length < 3) continue;
-    const i0 = face[0];
-    for (let k = 1; k < face.length - 1; k++) {
-      indices[w++] = i0;
-      indices[w++] = face[k];
-      indices[w++] = face[k + 1];
+    if (face.length === 3) {
+      out.push(face[0], face[1], face[2]);
+    } else {
+      triangulateConcaveFace(vertices, face, out);
     }
   }
-  return { positions, indices };
+  return { positions, indices: new Uint32Array(out) };
 }

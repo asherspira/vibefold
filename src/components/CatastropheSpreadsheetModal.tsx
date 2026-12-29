@@ -99,6 +99,15 @@ import {
 } from '../utils/catastropheSpreadsheet';
 import type { CatastropheLayersState } from './CatastrophePanel';
 import { CatastropheVectorFieldSheet } from './CatastropheVectorFieldSheet';
+import { isGridEventTarget } from '../../packages/grid-core/index.js';
+import {
+  GeneratorsSharedGrid,
+  GraphsSharedGrid,
+  MatricesSharedGrid,
+  ParametersSharedGrid,
+  ParticlesSharedGrid,
+  RegimesSharedGrid,
+} from './sharedGrid/CatastropheSharedGrids';
 
 export type DataGridTabId =
   | 'generators'
@@ -528,6 +537,7 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
   const [expanded, setExpanded] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<DataGridTabId>('generators');
   const [showControlSpace, setShowControlSpace] = useState<boolean>(true);
+  const [useSharedGrid, setUseSharedGrid] = useState<boolean>(true);
   const [selectedVectorSourceId, setSelectedVectorSourceId] =
     useState<VectorFieldSourceId>('painted');
   const [particleSnapshotTick, setParticleSnapshotTick] = useState<number>(0);
@@ -537,16 +547,19 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
     [mathParameters]
   );
 
-  // Escape closes modal unless editing an input/select
+  // Escape closes modal on Stage 3 (after grid-core popover & inline edit stages)
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
       const el = document.activeElement as HTMLElement | null;
       if (
         el &&
         (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA')
       ) {
+        return;
+      }
+      if (isGridEventTarget(e) && document.querySelector('[data-grid-core-popover]')) {
         return;
       }
       onClose();
@@ -1155,6 +1168,19 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
 
           <button
             type="button"
+            onClick={() => setUseSharedGrid((v) => !v)}
+            className={`flex items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-medium transition ${
+              useSharedGrid
+                ? 'border-cyan-500/60 bg-cyan-950/40 text-cyan-200'
+                : 'border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+            title="Switch between grid-core shared engine and legacy table"
+          >
+            <span>{useSharedGrid ? 'grid-core' : 'Legacy Table'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowControlSpace((v) => !v)}
             className={`flex items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-[10px] font-medium transition ${
               showControlSpace
@@ -1375,6 +1401,19 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                 </button>
               </div>
             </div>
+          ) : useSharedGrid ? (
+            <GeneratorsSharedGrid
+              graph={graph}
+              axisDomains={axisDomains}
+              viewport={viewport}
+              xColTitle={xColTitle}
+              yColTitle={yColTitle}
+              onSelectGenerator={onSelectGenerator}
+              onUpdateGenerator={updateGenerator}
+              onUpdateGeneratorPosition={updateGeneratorPosition}
+              onDuplicateGenerator={handleDuplicateRow}
+              onDeleteGenerator={handleDeleteRow}
+            />
           ) : (
             <table className="w-max min-w-full border-collapse text-left font-mono text-[10.5px]">
               <thead className="sticky top-0 z-10 bg-slate-950">
@@ -1853,6 +1892,18 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                 </button>
               </div>
             </div>
+          ) : useSharedGrid ? (
+            <GraphsSharedGrid
+              graphExpressions={graphExpressions}
+              compiledGraphExpressions={compiledGraphExpressions}
+              axisDomains={axisDomains}
+              xColTitle={xColTitle}
+              yColTitle={yColTitle}
+              onSelectGraphExpression={onSelectGraphExpression}
+              onUpdateGraphExpression={onUpdateGraphExpression}
+              onDuplicateGraphExpression={onDuplicateGraphExpression}
+              onDeleteGraphExpression={onDeleteGraphExpression}
+            />
           ) : (
             <table className="w-max min-w-full border-collapse text-left font-mono text-[10.5px]">
               <thead className="sticky top-0 z-10 bg-slate-950">
@@ -2410,6 +2461,19 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                     <span>Browse Presets</span>
                   </button>
                 </div>
+              </div>
+            ) : useSharedGrid ? (
+              <div className="min-h-0 flex-1 overflow-hidden">
+                <MatricesSharedGrid
+                  matrixEquations={matrixEquations}
+                  compiledEquations={compiledEquations}
+                  paramValues={paramValues}
+                  axisDomains={axisDomains}
+                  onSelectEquation={onSelectEquation}
+                  onUpdateEquation={onUpdateEquation}
+                  onDuplicateEquation={onDuplicateEquation}
+                  onDeleteEquation={onDeleteEquation}
+                />
               </div>
             ) : (
               <div className="min-h-0 flex-1 overflow-auto">
@@ -2984,6 +3048,11 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                 or View Projection to auto-create parameters here.
               </p>
             </div>
+          ) : useSharedGrid ? (
+            <ParametersSharedGrid
+              mathParameters={mathParameters}
+              onChangeMathParameter={onChangeMathParameter}
+            />
           ) : (
             <table className="w-max min-w-full border-collapse text-left font-mono text-[10.5px]">
               <thead className="sticky top-0 z-10 bg-slate-950">
@@ -3224,6 +3293,17 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                   <Waves className="h-3.5 w-3.5" />
                   <span>Spawn Wavefront (24)</span>
                 </button>
+              </div>
+            ) : useSharedGrid ? (
+              <div className="min-h-0 flex-1 overflow-hidden">
+                <ParticlesSharedGrid
+                  getParticlesSnapshot={getParticlesSnapshot}
+                  particleCount={particleCount}
+                  particlesRunning={particlesRunning}
+                  snapshotTick={particleSnapshotTick}
+                  graph={graph}
+                  axisDomains={axisDomains}
+                />
               </div>
             ) : (
               <div className="min-h-0 flex-1 overflow-auto">
@@ -3466,8 +3546,13 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-auto">
-              <table className="w-max min-w-full border-collapse text-left font-mono text-[10.5px]">
+            {useSharedGrid ? (
+              <div className="min-h-0 flex-1 overflow-hidden">
+                <RegimesSharedGrid graph={graph} onChangeGraph={onChangeGraph} />
+              </div>
+            ) : (
+              <div className="min-h-0 flex-1 overflow-auto">
+                <table className="w-max min-w-full border-collapse text-left font-mono text-[10.5px]">
                 <thead className="sticky top-0 z-10 bg-slate-950">
                   <tr className="border-b border-slate-800 bg-slate-900/80 text-[9px] font-semibold uppercase tracking-wider text-slate-400">
                     <th className="w-8 border-r border-slate-800/70 px-2 py-1.5 text-center">#</th>
@@ -3552,6 +3637,7 @@ export const CatastropheSpreadsheetModal: React.FC<CatastropheSpreadsheetModalPr
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         )}
       </div>

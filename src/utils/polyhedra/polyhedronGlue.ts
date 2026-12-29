@@ -127,6 +127,40 @@ export function buildRadialCubeMap(mesh: LoadedPolyhedron, faceSize = RADIAL_FAC
 }
 
 export function sampleRadialMap(mesh: LoadedPolyhedron, dx: number, dy: number, dz: number): number {
+  if (mesh.convexPlanes && mesh.convexPlaneCount > 0 && mesh.convexOriginInside) {
+    const planes = mesh.convexPlanes;
+    const compSizes = mesh.convexComponentSizes;
+    if (compSizes && compSizes.length > 1) {
+      let maxCompT = 0;
+      let offset = 0;
+      for (let c = 0; c < compSizes.length; c++) {
+        const count = compSizes[c];
+        let bestT = Infinity;
+        for (let i = 0; i < count; i++) {
+          const b = (offset + i) * 4;
+          const denom = planes[b] * dx + planes[b + 1] * dy + planes[b + 2] * dz;
+          if (denom > 1e-8) {
+            const t = planes[b + 3] / denom;
+            if (t < bestT) bestT = t;
+          }
+        }
+        offset += count;
+        if (bestT < Infinity && bestT > maxCompT) maxCompT = bestT;
+      }
+      if (maxCompT > 0) return maxCompT;
+    } else {
+      let bestT = Infinity;
+      for (let i = 0; i < mesh.convexPlaneCount; i++) {
+        const b = i * 4;
+        const denom = planes[b] * dx + planes[b + 1] * dy + planes[b + 2] * dz;
+        if (denom > 1e-8) {
+          const t = planes[b + 3] / denom;
+          if (t < bestT) bestT = t;
+        }
+      }
+      if (bestT < Infinity) return bestT;
+    }
+  }
   const map = mesh.radialMap;
   const n = mesh.radialFaceSize;
   if (!map || n <= 0) return radialDistanceAlong(mesh, dx, dy, dz);

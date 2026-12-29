@@ -120,7 +120,7 @@ export const CatastropheIsoToolbar: React.FC<CatastropheIsoToolbarProps> = ({
         aria-label="Probe ray colour legend"
         className="pointer-events-none absolute top-14 left-4 right-4 z-20 flex justify-center xl:top-4 xl:left-[32.5rem] xl:right-40"
       >
-        <div className="flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-0.5 rounded-lg border border-slate-700/80 bg-[var(--theme-panel)]/92 px-2.5 py-1 text-[10px] text-slate-300 shadow-lg backdrop-blur-sm">
+        <div className="flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-0.5 rounded-lg border border-slate-700/80 bg-[var(--theme-panel)]/95 px-2.5 py-1 text-[10px] text-slate-300 shadow-lg">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
             {RAY_LEGEND_ITEMS.map((item) => {
               const stroke = rayParityStrokeColor(item.parity, isDark);
@@ -176,7 +176,7 @@ export const CatastropheIsoToolbar: React.FC<CatastropheIsoToolbarProps> = ({
       <div className="pointer-events-none absolute bottom-4 left-[9.75rem] right-4 z-30 flex justify-end xl:justify-center">
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-700/90 bg-[var(--theme-panel)]/95 px-2 py-1 text-[11px] text-slate-200 shadow-xl backdrop-blur-sm xl:flex-nowrap"
+          className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-slate-700/90 bg-[var(--theme-panel)]/96 px-2 py-1 text-[11px] text-slate-200 shadow-xl xl:flex-nowrap"
         >
           {/* Segmented Mode Toggle: Forward | Inverse (Area) | Ray Curtain */}
           <div

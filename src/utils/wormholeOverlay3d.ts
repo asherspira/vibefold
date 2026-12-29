@@ -87,6 +87,16 @@ function signedPow(v: number, p: number): number {
 function createUnitShapeWireframeGeometry(shape: WormholeShapeId): THREE.BufferGeometry {
   if (isPolyhedronShape(shape)) {
     const mesh = getLoadedPolyhedron(shape);
+    if (mesh && mesh.faceEdges && mesh.faceEdges.length > 0) {
+      const positions = new Float32Array(mesh.faceEdges.length);
+      const scale = mesh.unitScale;
+      for (let i = 0; i < mesh.faceEdges.length; i++) {
+        positions[i] = mesh.faceEdges[i] * scale;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      return geo;
+    }
     if (mesh && mesh.triangleCount > 0) {
       const positions = new Float32Array(mesh.triangleCount * 6 * 3);
       let w = 0;
